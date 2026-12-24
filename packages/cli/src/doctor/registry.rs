@@ -190,7 +190,7 @@ const ONBOARDING: &[DoctorProfile] = &[DoctorProfile::Onboarding];
 
 /// Every check, in the report's order.
 #[rustfmt::skip]
-pub static ENTRIES: [CheckEntry; 48] = [
+pub static ENTRIES: [CheckEntry; 49] = [
     // Processes.
     CheckEntry { id: "process.roles", area: Area::Process, subjects: &[RELAY, FORGER, Subject::Indexer], sources: &[S::Process, S::Files], statuses: &[P, W, F, U], profiles: DEFAULT, run: checks::process::roles },
     CheckEntry { id: "process.core-role", area: Area::Process, subjects: &[HOST], sources: &[S::Process], statuses: &[K], profiles: DEFAULT, run: checks::process::core_role },
