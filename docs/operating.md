@@ -1737,7 +1737,7 @@ These options are also in the `heartwood-p2p` entry of `app.json`; none has an e
 
 | What | Default | Option |
 | --- | --- | --- |
-| The addresses a candidate peer must match to be taken as a peer, as the kernel's address globs (`203.0.113.*`) or addresses in any spelling (`2001:DB8::7`, `::ffff:203.0.113.7`); any other entry (a CIDR block such as `203.0.113.0/24`, a range, a name) matches no one and stops the start | every address (`["*"]`) | `whitelist` |
+| The addresses a candidate peer must match to be taken as a peer, as the kernel's address globs (`203.0.113.*`) or addresses in any spelling (`2001:DB8::7`, `::ffff:203.0.113.7`); any other entry (a CIDR block such as `203.0.113.0/24`, a range, a name) matches no one and stops the start. An IPv6 glob is written as the address is written (`2001:db8::*`): one with zeros written out before the first `::` (`2001:db8:0:0:*`), a group with a leading zero (`2001:0db8:*`) or a dotted part (`::ffff:203.0.113.*`, written `203.0.113.*`) stops the start too | every address (`["*"]`) | `whitelist` |
 | The addresses never taken as a peer, read as `whitelist`. Both lists judge the candidate peers the node would take into its peer list; they do not refuse an incoming connection, which the connection limits and bans govern | none | `blacklist` |
 | How long a new peer's ping may take, and the ping of a full check of the peer list, in milliseconds | 60,000 (60 s) | `verifyTimeout` |
 | How long a `getBlocks` request that names no timeout of its own may take, in milliseconds | 30,000 (30 s) | `getBlocksTimeout` |

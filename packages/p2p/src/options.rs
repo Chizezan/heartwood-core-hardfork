@@ -458,6 +458,14 @@ fn address_globs(key: &str, entries: Vec<String>) -> Result<Vec<String>, Options
         }
         let glob = trimmed.to_ascii_lowercase();
         let is_glob = glob.starts_with(['!', '.']) || glob.contains(['*', '?', '[', ']']);
+        if let Some(form) = is_glob.then(|| unwritten_ipv6(&glob)).flatten() {
+            let why = format!(
+                "entry {entry:?} is an IPv6 glob in a form no peer address is written in ({form}), \
+                 so it would match no peer; write it as the address is written, such as \
+                 \"2001:db8::*\""
+            );
+            return Err(invalid(key, &why));
+        }
         if is_glob && heartwood_kernel::ip::is_supported_entry(&glob) {
             return Ok(glob);
         }
@@ -468,6 +476,33 @@ fn address_globs(key: &str, entries: Vec<String>) -> Result<Vec<String>, Options
         Err(invalid(key, &why))
     };
     entries.into_iter().map(read).collect()
+}
+
+/// Why the IPv6 glob `glob` (lower case) matches no address in the text a peer's address is
+/// compared in ([`is_valid_peer::process`]: the first zero group starts the `::`, a group has no
+/// leading zero, no IPv6 address has a dotted part, an IPv4-mapped one is written as IPv4), or
+/// `None` when it may match one. Only the plain parts are read: a group of hex digits between
+/// two `:` (or an end), with nothing but such groups before a `0` group; a negated glob, and one
+/// with a class or a zone, is left alone.
+fn unwritten_ipv6(glob: &str) -> Option<&'static str> {
+    if glob.starts_with('!') || !glob.contains(':') || glob.contains(['[', '%']) {
+        return None;
+    }
+    if glob.contains('.') {
+        return Some("an IPv4-mapped address is written as IPv4, \"203.0.113.*\"");
+    }
+    let hex = |group: &str| !group.is_empty() && group.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut plain = true;
+    for group in glob.split(':') {
+        if hex(group) && group.len() > 1 && group.starts_with('0') {
+            return Some("a group is written without leading zeros");
+        }
+        if plain && group == "0" {
+            return Some("the first zero groups are written as \"::\"");
+        }
+        plain &= hex(group);
+    }
+    None
 }
 
 fn invalid(key: &str, reason: &str) -> OptionsError {
@@ -879,6 +914,51 @@ mod tests {
                 let error = read(key, entry).unwrap_err();
                 assert_eq!(error.key, key, "{entry:?}");
                 assert!(error.reason.contains("203.0.113.*"), "{entry:?}");
+            }
+        }
+        // An IPv6 glob is kept when it is written as the peer's address is written; one in another
+        // form (zeros written out before the first `::`, a group with a leading zero, a dotted
+        // tail) matches no peer, stops the start and is named, with the form that works.
+        for key in ["whitelist", "blacklist"] {
+            for entry in [
+                "2001:db8::*",
+                "*:0:*",
+                "2001:db8::1:0:*",
+                "fe80::*",
+                "::ffff:*",
+            ] {
+                assert_eq!(read(key, entry).unwrap(), [entry], "{key} {entry:?}");
+            }
+            for entry in [
+                "2001:db8:0:0:*",
+                "2001:DB8:0:*",
+                "0:*",
+                "2001:0db8:*",
+                "2001:db8::00:*",
+                "*:0DB8:*",
+                "::ffff:203.0.113.*",
+                "2001:db8::203.0.113.*",
+            ] {
+                let error = read(key, entry).unwrap_err();
+                assert_eq!(error.key, key, "{entry:?}");
+                assert!(error.reason.contains(&format!("{entry:?}")), "{entry:?}");
+                assert!(error.reason.contains("2001:db8::*"), "{entry:?}");
+            }
+            // None of those globs matches a peer's address: an address of each form they mean.
+            for address in [
+                "2001:db8::7",
+                "2001:db8:0:0:1:1:1:1",
+                "203.0.113.7",
+                "::ffff:203.0.113.7",
+            ] {
+                let peer = is_valid_peer::process(address).unwrap();
+                for glob in ["2001:db8:0:0:*", "2001:0db8:*", "::ffff:203.0.113.*"] {
+                    let list = [glob.to_owned()];
+                    assert!(
+                        !heartwood_kernel::ip::is_blacklisted(&list, &peer),
+                        "{glob} {peer}"
+                    );
+                }
             }
         }
         // The kept text matches the peer's address as the address rules write it.
