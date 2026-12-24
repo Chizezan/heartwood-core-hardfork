@@ -2434,7 +2434,13 @@ heartwood update --network testnet --reinstall             download, check and i
 4. **The download.** The files come from
    `https://github.com/iceroot-network/heartwood-core/releases/download/<tag>/` over HTTPS (TLS 1.3),
    with at most 3 redirects and only to `github.com` or `release-assets.githubusercontent.com`. The
-   archive may be at most 64 MiB and its files together at most 128 MiB. They are written to
+   archive may be at most 64 MiB and its files together at most 128 MiB. Each request ends within a
+   total time: 60 seconds up to the end of the answer's headers, then 60 seconds and one second for
+   each 32 KiB of the file's announced length (a line of 32 KiB/s, about 256 kbit/s, meets it; a
+   64 MiB archive gets 34 minutes and 8 seconds), with at most 30 seconds of silence between two
+   reads. A site that sends slower ends the update with `... did not come within N s, the time a
+   line of 32 KiB/s needs: nothing was changed; ...`, before anything is stopped and with the lock
+   released; `--release-dir` takes files you downloaded another way. They are written to
    `<binary>.d/update/<tag>/`, each as `<name>.part` renamed only once its size and
    hash are checked; any failure, a full disk included, removes that directory before anything is
    stopped.
