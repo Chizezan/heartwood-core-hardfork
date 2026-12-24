@@ -1661,8 +1661,14 @@ fn restart_all_names_a_relay_its_unit_still_starts_apart_from_the_roles_left_sto
     let left = stderr
         .lines()
         .find(|line| line.starts_with("left stopped:"));
-    let both = [format!("left stopped: {forger}, {relay}"), format!("left stopped: {relay}, {forger}")];
-    assert!(left.is_some_and(|left| both.iter().any(|b| b == left)), "{stderr}");
+    let both = [
+        format!("left stopped: {forger}, {relay}"),
+        format!("left stopped: {relay}, {forger}"),
+    ];
+    assert!(
+        left.is_some_and(|left| both.iter().any(|b| b == left)),
+        "{stderr}"
+    );
 }
 
 /// `command` run through a Perl program that first sets SIGCHLD to be ignored, as a job runner
@@ -1724,6 +1730,66 @@ fn a_role_started_by_a_program_that_ignores_sigchld_is_started_again_after_a_cra
     }
     let again = again.expect("the node was not started again");
     assert_eq!(again["restarts"], 1, "{again}");
+}
+
+/// `start --no-daemon` from a program that ignores SIGCHLD (a job runner that keeps the role in the
+/// foreground): the supervisor starts with the signal at its default, so a node killed as a crash
+/// kills it is started again, and a clean `stop` ends the command with exit status 0 and leaves the
+/// role `stopped`. The command, which inherits the ignored signal, cannot learn its supervisor's end
+/// from the kernel (ECHILD); the supervisor's record says how it ended. A role whose supervisor
+/// gives up on it ends the command with exit status 1, the role `errored`.
+#[test]
+fn start_no_daemon_from_a_program_that_ignores_sigchld_restarts_after_a_crash_and_ends_well() {
+    let home = Home::new("no-daemon-sigchld", "m32");
+    let foreground = home.command(&["relay", "start", "--no-daemon"]);
+    let Some(mut start) = ignoring_sigchld(&foreground) else {
+        eprintln!("skipped, SIGCHLD ignored by the caller: perl is not installed");
+        return;
+    };
+    let mut child = start
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    home.online("relay");
+    let pid = home.pid("relay");
+    let killed = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    assert!(killed.unwrap().success());
+    let mut again = None;
+    for _ in 0..200 {
+        let state = home.state("relay").unwrap();
+        assert_ne!(
+            state["status"], "errored",
+            "the supervisor gave up: {state}"
+        );
+        if state["status"] == "online" && state["pid"].as_u64().is_some_and(|p| p != pid) {
+            again = Some(state);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let again = again.expect("the node was not started again");
+    assert_eq!(again["restarts"], 1, "{again}");
+    ok(&home.run(&["relay", "stop", "-q"]));
+    let mut exit = None;
+    for _ in 0..800 {
+        exit = child.try_wait().unwrap();
+        if exit.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let exit = exit.expect("the command did not end after the stop");
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert!(exit.success(), "{exit}: {stderr}");
+    assert_eq!(home.status("relay"), "stopped");
+    // A node that ends at every start: the supervisor gives up, and the command fails.
+    let mut dies = home.command(&["relay", "start", "--no-daemon"]);
+    dies.env("HEARTWOOD_TEST_STUB_NODE", "die");
+    let out = ignoring_sigchld(&dies).unwrap().output().unwrap();
+    refused(&out, 1, "errored");
+    assert_eq!(home.status("relay"), "errored");
 }
 
 /// `start --no-daemon` under another manager (supervisord, runit, a script, a container): a
