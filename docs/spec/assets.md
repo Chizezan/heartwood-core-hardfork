@@ -981,7 +981,7 @@ caller, so the rules stay free of clocks and I/O.
 | `slot` | the block's slot, from its header | for `TIME_LOCK_CLAIM`, the slot of the tip plus 1, the earliest slot the next block can have; for `TIME_LOCK_TRANSFER`, the last slot of the round of the pool's clock slot, never below the slot of the tip plus 1 (the bound of the collation, so a transfer that the collation would leave out is refused at admission as `unlock_not_in_future`) | for `TIME_LOCK_CLAIM`, the slot of the tip plus 1; for `TIME_LOCK_TRANSFER`, the last slot of the round of the relay clock's slot, above which no slot the forger can sign lies (the collation request does not carry the forger's validator); a transfer that was admitted under an earlier clock slot and whose unlock slot is not after that slot stays in the pool and is left out of the candidate | `TIME_LOCK_TRANSFER`, `TIME_LOCK_CLAIM` |
 | `height` | H | tip + 1 | tip + 1 | `HTLC_LOCK`, `SWAP` |
 | `finalized_height` | the finalized height computed over the chain up to and including the parent block | the tip's finalized height | the tip's finalized height | `HTLC_CLAIM`, `HTLC_REFUND` |
-| `paused` | whether the block is paused: its own round less the round of the last advance of the finalized height as stored after its parent, against the pause threshold | the same test with the round of the current slot by the node's clock and the last-advance round at its tip | the same test with the round of the block being built | the pause filter |
+| `paused` | whether the block is paused: its own round less the round of the last advance of the finalized height as stored after its parent, against the pause threshold | the same test with the round of the current slot by the node's clock and the last-advance round at its tip | the relay's pool applies the same test again when it chooses the candidates, with the round of the current slot by its clock (never one before the tip's round) and the last-advance round at its tip; the forger applies no pause test and puts in the block what it is given | the pause filter |
 | `chain` | the chain binding: chain id and genesis hash | the same | the same | `ASSET_CREATE`, `SWAP` (and the signing messages of every transaction) |
 | in force | whether each feature of section 7, with the parameters of its entry, has taken effect at the block: its entry is in force from the first block at or after the entry's height that opens a round (section 7) | judged for the next block: the block at height tip + 1 in the slot of the tip plus 1 | judged for the block being built, at its own slot; the collation re-checks every pool transaction | the decoder (`reserved_type`, `asset_not_accepted`), the fee floor and the rules that read a parameter |
 
@@ -1200,11 +1200,13 @@ burned instead of credited, which raises ROOT's `issued` and `burned` by the sha
   this node's pool, not of a block: a block that carries such a transaction is judged by the rules of the operation
   alone.
 - **An exit of ROOT** is refused at admission with the same code as in a block (`root_cannot_exit`).
-- **Collation.** A forger builds the next block by applying pool transactions to a scratch state in order and
-  skipping any that fail, with the context of the block being built (section 10): its actual slot, height
-  tip + 1, the tip's finalized height and the pause test with the round of the block it assembles. A swap and a maker transaction
-  that race never both enter a block, and no transaction admitted under `slot(tip) + 1` enters a block whose
-  actual slot refuses it.
+- **Collation.** The relay's pool chooses the transactions of the next block for the forger by applying pool
+  transactions to a scratch state in order and skipping any that fail, with the context of the block being built
+  (section 10): its actual slot, height tip + 1, the tip's finalized height and the pause test with the round of the
+  current slot by the relay's clock (never one before the tip's round) and the last-advance round at its tip. The
+  forger applies no pause test of its own and puts in the block what it is given, cut only at the block's limits.
+  A swap and a maker transaction that race never both enter a block, and no transaction admitted under
+  `slot(tip) + 1` enters a block whose actual slot refuses it.
 
 ## 14. Digest, records and undo
 

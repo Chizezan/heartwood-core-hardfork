@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `docs/spec/assets.md` says that the relay's pool applies the pause test when it chooses a block's transactions, with the round of its clock's slot (never one before the tip's) and the last-advance round at its tip, and that the forger applies none and puts in the block what it is given. Before, sections 10 and 13 said that the forger judged the pause with the round of the block it builds. Nothing in the node changes.
 - The description of the `heartwood-transactions` crate names the fourteen base operations and the thirteen asset operations it holds. Before, it said "the thirteen operations", the count from before finality evidence and the asset release.
 - `heartwood env set` refuses a `--key` that reads as a number (`"key" must be a string`), as `env get` does. Before, it wrote the number's text: `env set --key 0x10 --value hello` wrote `16=hello`. A `--value` with a leading zero after a minus sign is kept as it is given, as one without the sign is never read as a number: `--value -007` sets `-007` (before, `-7`), and `env get --key -007` looks the key up instead of refusing it.
 - The refusal of a `snapshot rollback` that removes more blocks than `databaseRollback.maxBlockRewind` allows names the `relay` profile of `app.json`, where the bound is read (`... of the heartwood-blockchain entry in the relay profile of app.json allows; ...`). Before, it named only the `heartwood-blockchain` entry, which a host that runs a core has in two profiles.
