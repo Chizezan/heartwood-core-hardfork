@@ -991,7 +991,11 @@ CHECKS=(
     # by digest and the early refusals that take a client's share, together; it measures 14,107, nothing trimmed.
     # heartwood-indexer goes from 14,150 to 14,200 for the journal a broken-off first start leaves beside the index,
     # rolled back before the start's check; it measures 14,152, nothing trimmed.
-    "heartwood-indexer:packages/indexer/src:14200"
+    # heartwood-indexer goes from 14,200 to 14,650 for the reward-sharing measurement kept from block to block (the
+    # intervals, weights and payment tails a later block continues from, the bound of the memory, the fixed-point sums
+    # over runs of snapshots and the range reads); it measures 14,597, and 14,601 with the open pull requests, nothing
+    # trimmed.
+    "heartwood-indexer:packages/indexer/src:14650"
     "heartwood-api in-memory listings:packages/api/src/search:"
     "heartwood-api store listings:packages/api/src/controllers/validator_history.rs packages/api/src/controllers/rounds.rs packages/api/src/controllers/votes.rs packages/api/src/controllers/blockchain.rs packages/api/src/resources/missed_block.rs packages/api/src/resources/round.rs packages/api/src/resources/fee_statistics.rs:"
     # heartwood-core goes from 5,050 to 5,100: the relay builds the TLS side of its listener and its

@@ -2,8 +2,10 @@
 //! plain facts of [`crate::measure`], [`crate::terms`], [`crate::declarations`] and
 //! [`crate::reliability`].
 //!
-//! Nothing here is stored as a result: a measurement is computed from the rows at the moment it is
-//! asked for, so a block taken back by a reorganisation takes every figure that depended on it with
+//! Nothing here is stored in the index as a result: a measurement is computed from the rows. The
+//! routes keep the reward-sharing measurement of the newest block they were asked at in memory
+//! and read only the rows after it; a kept measurement whose block is no longer in the chain is
+//! dropped, so a block taken back by a reorganisation takes every figure that depended on it with
 //! it, and the figures after the replacing blocks are the ones the new chain makes.
 
 use std::collections::BTreeMap;
@@ -13,7 +15,7 @@ use heartwood_kernel::{RoundScheme, SlotOrigin};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::declarations::{self, Declared};
-use crate::measure::{Payment, SnapshotAt, WeightLog};
+use crate::measure::{Payment, SnapshotAt, WeightLog, count};
 use crate::terms::Declaration;
 use crate::writer::{IndexError, Tip, read16, read32};
 
@@ -188,18 +190,38 @@ pub fn terms_of(
     Ok(out)
 }
 
-/// The validator's blocks up to `height` as (time, forger payout), oldest first. The genesis
-/// block is nobody's forging.
+/// The first block at or below `height` whose time is at least `time`: block times grow with the
+/// height, so every block of such a time is at or above it.
+pub fn first_at(
+    connection: &Connection,
+    time: i64,
+    height: u32,
+) -> Result<Option<u32>, IndexError> {
+    let found: Option<i64> = connection
+        .query_row(
+            "SELECT height FROM blocks WHERE timestamp >= ?1 AND height <= ?2
+             ORDER BY timestamp, height LIMIT 1",
+            params![time, i64::from(height)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    found.map(|at| small(at, "a height")).transpose()
+}
+
+/// The validator's blocks from `from` up to `height` as (time, forger payout), oldest first. The
+/// genesis block is nobody's forging.
 pub fn blocks_of(
     connection: &Connection,
     validator: &[u8; 32],
+    from: u32,
     height: u32,
 ) -> Result<Vec<(i64, u128)>, IndexError> {
     let mut statement = connection.prepare(
-        "SELECT timestamp, forger_payout FROM blocks WHERE producer = ?1 AND height > 1 AND height <= ?2
-         ORDER BY height",
+        "SELECT timestamp, forger_payout FROM blocks
+         WHERE producer = ?1 AND height > 1 AND height >= ?2 AND height <= ?3 ORDER BY height",
     )?;
-    let rows = statement.query_map(params![validator.as_slice(), i64::from(height)], |row| {
+    let bounds = params![validator.as_slice(), i64::from(from), i64::from(height)];
+    let rows = statement.query_map(bounds, |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
     })?;
     let mut out = Vec::new();
@@ -207,6 +229,7 @@ pub fn blocks_of(
         let (time, payout) = row?;
         out.push((seconds(time)?, read16(&payout)?));
     }
+    count(out.len());
     Ok(out)
 }
 
@@ -226,13 +249,14 @@ pub fn counts_by_slot(milestones: &Milestones, at: u32) -> bool {
     matches!(scheme, RoundScheme::BySlot { .. })
 }
 
-/// The rounds whose snapshot is at or below `height`, oldest first. The time of a snapshot is the time of the block
+/// The rounds whose snapshot is from `from` up to `height`, oldest first. The time of a snapshot is the time of the block
 /// after which it was taken (`indexer.md` sections 2.9 and 6.4): the block a row is stored with
 /// on a chain by height, and that block's parent on a chain by slot, where the row stays with the
 /// block that opened the round. The height stays the stored one, where the snapshot's voters are
 /// logged; the genesis block (round 1) has no parent and keeps its own time.
 pub fn rounds(
     connection: &Connection,
+    from: u32,
     height: u32,
     milestones: &Milestones,
 ) -> Result<Vec<Round>, IndexError> {
@@ -240,9 +264,9 @@ pub fn rounds(
         "SELECT r.round, r.height, b.timestamp, p.timestamp FROM snapshot_rounds r
          JOIN blocks b ON b.height = r.height
          LEFT JOIN blocks p ON p.height = r.height - 1
-         WHERE r.height <= ?1 ORDER BY r.round",
+         WHERE r.height >= ?1 AND r.height <= ?2 ORDER BY r.round",
     )?;
-    let rows = statement.query_map([i64::from(height)], |row| {
+    let rows = statement.query_map([i64::from(from), i64::from(height)], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, i64>(1)?,
@@ -266,7 +290,29 @@ pub fn rounds(
             },
         });
     }
+    count(out.len());
     Ok(out)
+}
+
+/// The latest round whose snapshot is at or below `height` in `table` (rounds go up with the
+/// height of their snapshot).
+fn latest_in(connection: &Connection, table: &str, height: u32) -> Result<Option<u32>, IndexError> {
+    let found: Option<i64> = connection
+        .query_row(
+            &format!(
+                "SELECT r.round FROM {table} r JOIN blocks b ON b.height = r.height
+                 WHERE r.height <= ?1 ORDER BY r.height DESC, r.round DESC LIMIT 1"
+            ),
+            [i64::from(height)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    found.map(|round| small(round, "a round")).transpose()
+}
+
+/// The latest round whose snapshot is at or below `height`.
+pub fn latest_round(connection: &Connection, height: u32) -> Result<Option<u32>, IndexError> {
+    latest_in(connection, "snapshot_rounds", height)
 }
 
 /// The validator's place in one round's snapshot.
@@ -286,55 +332,62 @@ pub struct Place {
     pub funded_voters: u32,
 }
 
-/// The validator's places by round, for the rounds at or below `height`.
-pub fn places(
+/// The validator's place in the snapshot of `round`, when that round is at or below `height`.
+pub fn place(
     connection: &Connection,
     validator: &[u8; 32],
+    round: u32,
     height: u32,
-) -> Result<BTreeMap<u32, Place>, IndexError> {
-    let mut statement = connection.prepare(
-        "SELECT round, rank, seated, vote_weight, voters, self_funded, funded_voters
-         FROM round_snapshots WHERE validator = ?1 AND height <= ?2",
-    )?;
-    let rows = statement.query_map(params![validator.as_slice(), i64::from(height)], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, Vec<u8>>(3)?,
-            row.get::<_, i64>(4)?,
-            row.get::<_, Vec<u8>>(5)?,
-            row.get::<_, i64>(6)?,
-        ))
-    })?;
-    let mut out = BTreeMap::new();
-    for row in rows {
-        let (round, rank, seated, weight, voters, own, funded) = row?;
-        out.insert(
-            small(round, "a round")?,
-            Place {
-                rank: small(rank, "a rank")?,
-                seated: seated == 1,
-                weight: read16(&weight)?,
-                voters: small(voters, "a count")?,
-                self_funded: read16(&own)?,
-                funded_voters: small(funded, "a count")?,
+) -> Result<Option<Place>, IndexError> {
+    let found = connection
+        .query_row(
+            "SELECT rank, seated, vote_weight, voters, self_funded, funded_voters
+             FROM round_snapshots WHERE validator = ?1 AND round = ?2 AND height <= ?3
+             ORDER BY height DESC LIMIT 1",
+            params![validator.as_slice(), i64::from(round), i64::from(height)],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
             },
-        );
-    }
-    Ok(out)
+        )
+        .optional()?;
+    let Some((rank, seated, weight, voters, own, funded)) = found else {
+        return Ok(None);
+    };
+    Ok(Some(Place {
+        rank: small(rank, "a rank")?,
+        seated: seated == 1,
+        weight: read16(&weight)?,
+        voters: small(voters, "a count")?,
+        self_funded: read16(&own)?,
+        funded_voters: small(funded, "a count")?,
+    }))
 }
 
-/// The changes of what the voters give the validator, up to `height`.
+/// The changes of what the voters give the validator above `after` up to `height`.
 pub fn weight_log(
     connection: &Connection,
     validator: &[u8; 32],
+    after: u32,
     height: u32,
 ) -> Result<WeightLog, IndexError> {
-    let mut statement = connection.prepare(
-        "SELECT height, voter, weight FROM snapshot_voters WHERE validator = ?1 AND height <= ?2",
-    )?;
-    let rows = statement.query_map(params![validator.as_slice(), i64::from(height)], |row| {
+    // the whole log by the validator's index; a stretch of heights by the heights
+    let sql = if after == 0 {
+        "SELECT height, voter, weight FROM snapshot_voters
+         WHERE validator = ?1 AND height > ?2 AND height <= ?3"
+    } else {
+        "SELECT height, voter, weight FROM snapshot_voters
+         WHERE +validator = ?1 AND height > ?2 AND height <= ?3"
+    };
+    let mut statement = connection.prepare(sql)?;
+    let bounds = params![validator.as_slice(), i64::from(after), i64::from(height)];
+    let rows = statement.query_map(bounds, |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, Vec<u8>>(1)?,
@@ -346,30 +399,36 @@ pub fn weight_log(
         let (at, voter, weight) = row?;
         out.push((small(at, "a height")?, read32(&voter)?, read16(&weight)?));
     }
+    count(out.len());
     Ok(WeightLog::new(out))
 }
 
-/// The ROOT outputs of transfers from each of `payers` to another account, up to `height`, in a
-/// block at or after `from`, in the order of the received table (block, position, output).
+/// The ROOT outputs of transfers from each of `payers` to another account, above the height
+/// `after` up to `height`, in a block at or after the time `from`, in the order of the received
+/// table (block, position, output).
 pub fn payments(
     connection: &Connection,
     payers: &[[u8; 32]],
-    from: i64,
+    (after, from): (u32, i64),
     height: u32,
 ) -> Result<BTreeMap<[u8; 32], Vec<Payment>>, IndexError> {
     let mut statement = connection.prepare(
         "SELECT b.timestamp, r.address, r.amount FROM received r
          JOIN blocks b ON b.height = r.height
-         WHERE r.sender = ?1 AND r.kind = 'transfer' AND r.asset = ?2 AND r.height <= ?3
-           AND b.timestamp >= ?4 AND r.address <> ?1
+         WHERE r.sender = ?1 AND r.kind = 'transfer' AND r.asset = ?2 AND r.height > ?3
+           AND r.height <= ?4 AND b.timestamp >= ?5 AND r.address <> ?1
          ORDER BY r.height, r.ordinal",
     )?;
+    // a block of that time is at or above the first block of it
+    let lowest = first_at(connection, from.max(0), height)?
+        .map_or(after, |first| after.max(first.saturating_sub(1)));
     let mut out = BTreeMap::new();
     for payer in payers {
         let rows = statement.query_map(
             params![
                 payer.as_slice(),
                 ROOT.as_slice(),
+                i64::from(lowest),
                 i64::from(height),
                 from.max(0)
             ],
@@ -390,6 +449,7 @@ pub fn payments(
                 amount: read16(&amount)?,
             });
         }
+        count(list.len());
         out.insert(*payer, list);
     }
     Ok(out)
@@ -521,13 +581,23 @@ pub fn produced_in(
     low: i64,
     high: i64,
 ) -> Result<u64, IndexError> {
-    let count: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM blocks WHERE producer = ?1 AND height > 1 AND height <= ?2
-           AND timestamp >= ?3 AND timestamp <= ?4",
-        params![validator.as_slice(), i64::from(height), low, high],
+    // every block of a time at or above `low` is at or above the first such block
+    let Some(first) = first_at(connection, low, height)? else {
+        return Ok(0);
+    };
+    let produced: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM blocks WHERE producer = ?1 AND height > 1 AND height >= ?2
+           AND height <= ?3 AND timestamp >= ?4 AND timestamp <= ?5",
+        params![
+            validator.as_slice(),
+            i64::from(first),
+            i64::from(height),
+            low,
+            high
+        ],
         |row| row.get(0),
     )?;
-    Ok(count.unsigned_abs())
+    Ok(produced.unsigned_abs())
 }
 
 /// The count of slots scheduled to the validator that were missed, with a start time in
@@ -575,14 +645,19 @@ pub(crate) fn seat_history(
         "WITH periods AS (
              SELECT r.round, r.height, b.timestamp AS start,
                     LEAD(b.timestamp) OVER (ORDER BY r.round) AS stop
-             FROM {rounds} r JOIN blocks b ON b.height = r.height WHERE r.height <= ?1
+             FROM {rounds} r JOIN blocks b ON b.height = r.height
+             WHERE r.height <= ?1 AND r.round >= ?4
          )
          SELECT s.validator, p.start, p.stop FROM periods p
          JOIN {roster} ON s.height = p.height AND s.round = p.round
          WHERE (p.stop IS NULL OR p.stop > ?2) AND (?3 IS NULL OR s.validator = ?3) {eligible}"
     ))?;
     let (low, high) = crate::reliability::bounds(i64::from(at.timestamp), days);
-    let mut rows = statement.query(params![at.height, low, validator])?;
+    // a period that reaches into the window starts at the last round opened by its start or later
+    let opened = first_at(connection, low.saturating_add(1), at.height)?;
+    let before = opened.map_or(at.height, |first| first.saturating_sub(1));
+    let from = latest_in(connection, rounds, before)?.unwrap_or(0);
+    let mut rows = statement.query(params![at.height, low, validator, from])?;
     let mut histories = BTreeMap::<_, SeatHistory>::new();
     while let Some(row) = rows.next()? {
         let history = histories.entry(row.get::<_, [u8; 32]>(0)?).or_default();
