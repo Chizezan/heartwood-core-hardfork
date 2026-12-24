@@ -50,7 +50,9 @@ What the doctor reads of this node, and what it says it cannot:
   and its "forged a new block" lines in the window name. `slots.status` asks the relay's
   `/validator` for each: a validator resigned temporarily (for inactivity too) or for good is a
   `fail`, since it holds no seat and forges nothing while its forger runs on; the advice names the
-  revoke and, for a resignation for inactivity, the earliest height it is accepted at.
+  revoke and, for a resignation for inactivity, the earliest height it is accepted at. The forger
+  itself warns once, at its start and whenever one of its validators loses its seat, when the
+  relay's round seats a validator of it nowhere.
 - `forger.one-key-one-forger` always answers `unknown`: the node writes no line when a key signs
   on another node.
 - `net.reachable` cannot see this host from outside and answers `unknown`, except when the

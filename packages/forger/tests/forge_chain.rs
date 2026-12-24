@@ -1796,6 +1796,70 @@ async fn a_round_far_ahead_of_the_clock_does_not_park_the_slot_loop() {
     );
 }
 
+/// A validator of this forger that the relay's round does not seat (resigned, or ranked below the
+/// seats) is told once with one warning, at the start: the loop reads the round at every slot and
+/// says it again only when a validator loses a seat it held. The seated ones forge as before.
+#[tokio::test(start_paused = true)]
+async fn a_held_validator_without_a_seat_is_told_once_at_the_start() {
+    let lines = capture_lines();
+    let net = Arc::new(Net::new(3, 2, Limits::default()));
+    let clock: Arc<dyn Clock> = Arc::new(LoopClock {
+        base_ms: 8_100,
+        start: tokio::time::Instant::now(),
+    });
+    let relay = ChainRelay::with_clock(&net, clock.clone());
+    let scratch = Scratch::new("no-seat");
+    let mut validators = hold_all(&net);
+    let unseated = net.others[0].address;
+    validators.push(ForgeValidator {
+        address: unseated,
+        keys: vec![ValidatorKey::new(
+            Arc::new(HeldKey {
+                secret: AnySecretKey::MlDsa65(MlDsaSeed::generate().expect("a seed")),
+            }),
+            Schedule::new(0),
+        )],
+    });
+    let service = ForgerService::new(ForgerParts {
+        link: relay.clone(),
+        chain: chain_of(&net),
+        validators,
+        milestones: Arc::new(milestones(3, Limits::default(), 5)),
+        record: Some(open_record(&scratch, &net)),
+        clock,
+        epoch_ms: 0,
+        delay: Duration::ZERO,
+    })
+    .expect("a service");
+    service.boot().await;
+    let (trigger, shutdown) = ShutdownSignal::new();
+    {
+        let run = service.run(shutdown);
+        tokio::pin!(run);
+        // Seven slots: more than two rounds of three seats.
+        tokio::select! {
+            () = &mut run => panic!("the loop ended by itself"),
+            () = tokio::time::sleep(Duration::from_secs(60)) => {}
+        }
+        trigger.trigger();
+        run.await;
+    }
+    let posted = relay.posted();
+    assert!((7..=8).contains(&posted.len()), "{}", posted.len());
+    let told = lines_with(&lines, "holds no seat");
+    assert_eq!(told.len(), 1, "{:?}", lines_with(&lines, ""));
+    assert!(told[0].contains(&unseated.to_text(Hrp::Tice)), "{told:?}");
+    assert!(told[0].contains("WARN"), "{told:?}");
+    for seated in &net.validators {
+        let address = seated.account.address.to_text(Hrp::Tice);
+        assert!(
+            lines_with(&lines, "holds no seat")
+                .iter()
+                .all(|l| !l.contains(&address))
+        );
+    }
+}
+
 /// A relay that leaves every attempt out of sync (its network state names another tip than its
 /// round) is passed over after two such ends in a row, so that a failover relay that is ready is
 /// asked next.

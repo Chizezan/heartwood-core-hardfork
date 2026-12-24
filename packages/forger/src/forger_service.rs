@@ -36,6 +36,9 @@
 //!   block) and the set hash of the round's seats and keys with the set sequence the same view
 //!   gives, and the contradiction predicate is run against the record before the signature.
 //!   Before the lift the three are zero.
+//! - **Seats.** At the first round read, and whenever a validator this forger holds loses a seat
+//!   the last round gave it, one warning names each validator the round seats nowhere: it forges
+//!   nothing until it is elected again (a resigned validator only after a revoke).
 //! - **Shutdown.** Scheduling stops and the relay calls in flight are dropped, but a `postBlock` in
 //!   flight runs to its deadline; then the sessions close.
 
@@ -535,6 +538,8 @@ struct State {
     checked_relay: Option<Option<String>>,
     network_checks: Vec<(Option<String>, tokio::time::Instant, bool)>,
     first_check: Duration,
+    /// For each validator this forger holds, whether the last round read seated it.
+    seated: Option<Vec<bool>>,
 }
 
 impl<L> ForgerService<L> {
@@ -1000,7 +1005,25 @@ impl<L: RelayLink + 'static> Inner<L> {
             });
             info!("Forger Manager started");
         }
+        self.tell_seats(&round);
         Ok(round)
+    }
+
+    /// Tell the operator, at the first round and whenever a validator of this forger loses a seat
+    /// it held, that the relay's round seats it nowhere: it forges nothing then.
+    fn tell_seats(&self, round: &CurrentRound) {
+        let hrp = self.scope.chain.hrp;
+        let seats: Vec<Address> = (round.validators.iter())
+            .filter_map(|wallet| wallet.address(hrp).ok())
+            .collect();
+        let seated = (self.validators.iter()).map(|v| seats.contains(&v.address));
+        let lost = newly_unseated(&mut self.state().seated, seated.collect());
+        for validator in lost.iter().filter_map(|index| self.validators.get(*index)) {
+            let (name, number) = (validator.address.to_text(hrp), round.current);
+            warning!(
+                "Validator {name} holds no seat in round {number}, so it forges no block: it ranks below the seats or it is resigned, and a validator resigned for inactivity stays out until its resignation is revoked (heartwood doctor --check slots.status reads its status from the relay)"
+            );
+        }
     }
 
     /// The slot check, giving the wait before the next check.
@@ -2248,6 +2271,20 @@ fn pick_key(
         .ok_or(SignFailure::KeyMismatch { round })
 }
 
+/// The places of the validators that `seated` (one flag a validator) leaves without a seat and that
+/// held one at the last round in `told`, or all of them at the first; `told` becomes `seated`.
+fn newly_unseated(told: &mut Option<Vec<bool>>, seated: Vec<bool>) -> Vec<usize> {
+    let was = told.replace(seated);
+    let held = |index: usize| {
+        was.as_ref()
+            .is_none_or(|was| was.get(index) != Some(&false))
+    };
+    (told.iter().flatten().enumerate())
+        .filter(|(index, seat)| !**seat && held(*index))
+        .map(|(index, _)| index)
+        .collect()
+}
+
 /// `future`, or `None` when the shutdown comes first.
 async fn until<T>(signal: &mut ShutdownSignal, future: impl Future<Output = T>) -> Option<T> {
     tokio::select! {
@@ -2282,6 +2319,21 @@ mod tests {
             heartwood_primitives::Hrp::Tice,
             None,
         )
+    }
+
+    #[test]
+    fn a_validator_without_a_seat_is_told_at_the_first_round_and_again_only_when_it_loses_one() {
+        let mut seated = None;
+        let none: Vec<usize> = Vec::new();
+        assert_eq!(
+            newly_unseated(&mut seated, vec![true, false, false]),
+            [1, 2]
+        );
+        assert_eq!(newly_unseated(&mut seated, vec![true, false, false]), none);
+        // The first loses its seat, the second gets one: only the loss is told.
+        assert_eq!(newly_unseated(&mut seated, vec![false, true, false]), [0]);
+        assert_eq!(newly_unseated(&mut seated, vec![false, true, false]), none);
+        assert_eq!(newly_unseated(&mut seated, vec![true, false, false]), [1]);
     }
 
     #[test]

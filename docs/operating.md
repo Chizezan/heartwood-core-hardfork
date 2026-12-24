@@ -3082,6 +3082,16 @@ the round or pending for the next, of a validator that has not resigned for good
   that waits for a seat attests through any relay that admits its link, section 8):
   `heartwood doctor` has the `quorum.*` checks.
 
+**The validator forges no block although its relay and forger run.** A validator that missed its
+slots for long enough, as when its host was down for hours, is resigned temporarily for inactivity,
+and a resigned validator gets no seat until its resignation is revoked. The forger warns "Validator
+... holds no seat in round N", once at its start and again whenever the validator loses a seat;
+`heartwood doctor --check slots.status` says whether the validator is resigned and from which height a
+revoke is accepted. Keep the forger running and linked so that the validator is attested (a revoke
+from a validator that is not attested is refused as `validator_offline`), then send the revoke from
+the validator's account ("Revoke the resignation" in the wallet). The same warning comes for a
+validator that is not resigned but ranks below the seats.
+
 **The validator is attested on its own relay but not on others.** Its relay's API shows an attestation,
 while a public relay's `/validator` answer shows none, and votes or revokes naming it are refused as
 `validator_offline`. Look for the warning "No peer has asked this relay for its status" in the relay's
