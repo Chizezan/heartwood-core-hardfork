@@ -2481,7 +2481,7 @@ heartwood update --network testnet --reinstall             download, check and i
    would refuse it.
 8. **The version floor.** The version floor in force on the network at the relay's tip must accept the
    new version: `the version floor in force on <network> refuses version <v>: not installed`.
-   The tip is read from the relay's API, else from its store. Without a relay instance to read the
+   The tip is the higher of the relay's API tip and its store tip. Without a relay instance to read the
    floor from, or when the floor cannot be read, the update needs `--yes`. When no tip can be read,
    an install must pass every floor the milestones schedule; a rollback is refused only by the floor
    in force from the first height, and needs `--yes` when a floor scheduled later refuses the

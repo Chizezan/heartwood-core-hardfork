@@ -2883,6 +2883,119 @@ fn a_rollback_with_the_relay_stopped_reads_the_tip_from_its_store_for_the_floor(
     assert_eq!(fs::read_to_string(home.bin()).unwrap(), old);
 }
 
+/// A server on a loopback port that stands in for another local process on the stopped relay's
+/// API port: it answers `/network/list` and `/network/status` with a tip of `tip`. Its port, how
+/// many status requests it answered, and the closure that stops it.
+fn api_answering_tip(
+    tip: u32,
+) -> (
+    u16,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    impl FnOnce(),
+) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let address = listener.local_addr().expect("its address");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (counted, stopping) = (Arc::clone(&asked), Arc::clone(&stop));
+    let server = std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            if stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            let Ok(mut socket) = socket else { continue };
+            let Ok(read_half) = socket.try_clone() else {
+                continue;
+            };
+            let mut reader = BufReader::new(read_half);
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            let path = first.split_whitespace().nth(1).unwrap_or("").to_owned();
+            let mut length = 0_usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0_u8; length];
+            let _ = reader.read_exact(&mut body);
+            let json = match path.as_str() {
+                "/api/network/list" => {
+                    r#"{"network_identifiers":[{"blockchain":"iceroot","network":"testnet"}]}"#
+                        .to_owned()
+                }
+                "/api/network/status" => {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    format!(
+                        r#"{{"current_block_identifier":{{"index":{tip},"hash":"{}"}},"sync_status":{{"current_index":{tip},"synced":true}}}}"#,
+                        "ab".repeat(32)
+                    )
+                }
+                _ => "{}".to_owned(),
+            };
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            );
+        }
+    });
+    let finish = move || {
+        stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(address);
+        let _ = server.join();
+    };
+    (address.port(), asked, finish)
+}
+
+#[test]
+fn a_low_tip_on_the_api_port_does_not_override_a_higher_store_tip_for_the_floor() {
+    let home = Home::new("rollback-floor-api-below-store");
+    home.good_release();
+    home.sealed_node_key();
+    let old = script_of("0.0.9", "v0.1.0-testnet.1", "none", "exit 0");
+    fs::remove_file(home.bin()).unwrap();
+    fs::write(home.bin(), &old).unwrap();
+    fs::set_permissions(home.bin(), fs::Permissions::from_mode(0o755)).unwrap();
+    ok(&built(&home, &["--yes"]));
+    // The relay is stopped; its store's tip is 12, and a floor that refuses 0.0.9 from height 5 is
+    // in force there. An API on the relay's port that reports the store's tip, then another local
+    // process there that reports a tip of 1: the rollback is refused both times, even with --yes.
+    store_with_tip(&home, 12);
+    for tip in [12, 1] {
+        let (port, asked, finish) = api_answering_tip(tip);
+        relay_api(
+            &home,
+            serde_json::json!({"host": "127.0.0.1", "port": port}),
+        );
+        let out = rollback_command(&home, &[])
+            .env("HEARTWOOD_TEST_FLOOR_FROM", "0.0.9@5")
+            .output()
+            .unwrap();
+        finish();
+        let asked = asked.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            asked > 0,
+            "the updater read the tip from the API on port {port}"
+        );
+        refused(
+            &out,
+            1,
+            "the version floor in force on testnet refuses version 0.0.9",
+        );
+        assert_eq!(fs::read_to_string(home.bin()).unwrap(), script(TAG, "none"));
+    }
+}
+
 #[test]
 fn yes_restart_with_closed_stdin_starts_a_stopped_supervised_role() {
     for role in ["relay", "forger"] {

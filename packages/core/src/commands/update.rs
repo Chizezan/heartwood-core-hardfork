@@ -820,21 +820,23 @@ impl Run {
 
     /// Refuse a release whose version the version floor in force on this network refuses; without
     /// the network's files to judge by, refuse unless `--yes`. The floor in force is the one at the
-    /// relay's tip, read from its API, else from its store. Without a tip an install is judged by
-    /// the last floor scheduled; a rollback (whose relay is usually stopped because the new release
-    /// did not come up) is refused only by the floor in force from the first height, and a later
-    /// floor that refuses it needs `--yes`, since whether it is in force is not known.
+    /// relay's tip, the higher of what its API and its store read. Without a tip an install is
+    /// judged by the last floor scheduled; a rollback (whose relay is usually stopped because the
+    /// new release did not come up) is refused only by the floor in force from the first height,
+    /// and a later floor that refuses it needs `--yes`, since whether it is in force is not known.
     fn floor(&self, version: &str) -> Result<(), String> {
         use heartwood_cli::doctor::seams::NodeView;
         use heartwood_cli::seams::NodeApi;
         let Some(relay) = self.profiles.first() else {
             return self.unless_yes("no relay instance to read the version floor from");
         };
-        let tip = super::all::api_address(relay)
+        // The higher of the two: the API on the relay's port may be another process while the
+        // relay is stopped, and a tip it reports below the store's would hide a floor in force.
+        let api_tip = super::all::api_address(relay)
             .ok()
             .and_then(|api| super::all::loopback().last_block(api).ok())
-            .map(|block| block.height)
-            .or_else(|| store_tip(relay));
+            .map(|block| block.height);
+        let tip = api_tip.max(store_tip(relay));
         let view = crate::doctor_view::CoreNodeView::from_process();
         let facts = |height| {
             #[cfg(feature = "test-program")]
