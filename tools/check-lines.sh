@@ -1224,6 +1224,9 @@ CHECKS=(
     # nothing trimmed.
     # heartwood-forger goes from 5,500 to 5,550 for the warning that a held validator holds no seat in the round
     # (#293): told at the first round and at each lost seat; it measures 5,521, nothing trimmed.
+    # heartwood-forger goes from 5,500 to 5,550 for the refusal of a round whose forging order does not list the chain's
+    # seats, each validator once, with the pass-over of its relay and its naming at boot (#310); it measures 5,515,
+    # nothing trimmed.
     "heartwood-forger:packages/forger/src !packages/forger/src/malicious.rs:5550"
     "heartwood-forger loop and relay client:packages/forger/src/forger_service.rs packages/forger/src/client.rs packages/forger/src/deadlines.rs:"
     "heartwood-forger forging, keys, record and attester:packages/forger/src/signing_record.rs packages/forger/src/attestation.rs:"

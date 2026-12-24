@@ -4,8 +4,9 @@
 //!
 //! - **Boot.** The first round is loaded; when no relay answers, "Waiting for a responsive host" is
 //!   logged and the check runs after 2 s, else at once.
-//! - **The slot check**, at every slot: load the round from the relay. Every key's [`Schedule`] is
-//!   told the round before anything else, so the attester answers the relay's next request with
+//! - **The slot check**, at every slot: load the round from the relay. A round whose forging order
+//!   does not list the chain's seats, each validator once, is refused and its relay passed over.
+//!   Every key's [`Schedule`] is told the round before anything else, so the attester answers the relay's next request with
 //!   the round the chain is in. When the slot's forger is not one of the validators this forger
 //!   holds: if the next one is, ask the relay to sync; wait until the slot's end. When it is: start
 //!   the slot's attempts on their own task and check again at the slot's end. A relay's error is
@@ -689,11 +690,12 @@ impl<L: RelayLink + 'static> ForgerService<L> {
         let first_check = match self.inner.load_round().await {
             Ok(_) => Duration::ZERO,
             Err(failure) => {
-                // A relay that refuses the round for the version answers: the named line says so.
-                if matches!(&failure, Failure::Relay(error) if error.is_version_refusal()) {
-                    self.inner.failed(&Err::<(), _>(failure));
-                } else {
+                // A relay that refuses the round for the version, or whose forging order is not
+                // the chain's, answers: the named line says so.
+                if matches!(&failure, Failure::Relay(error) if !error.is_version_refusal()) {
                     warning!("Waiting for a responsive host");
+                } else {
+                    self.inner.failed(&Err::<(), _>(failure));
                 }
                 Duration::from_millis(RETRY_MS)
             }
@@ -979,6 +981,7 @@ impl<L: RelayLink + 'static> Inner<L> {
                 return Err(error.into());
             }
         };
+        self.check_order(&round)?;
         // Before anything else: the attesters read the schedules, and the relay's next request
         // may be for this round.
         if let Some(number) = self.observed_round(&round) {
@@ -1024,6 +1027,33 @@ impl<L: RelayLink + 'static> Inner<L> {
                 "Validator {name} holds no seat in round {number}, so it forges no block: it ranks below the seats or it is resigned, and a validator resigned for inactivity stays out until its resignation is revoked (heartwood doctor --check slots.status reads its status from the relay)"
             );
         }
+    }
+
+    /// The relay's forging order seats the chain's seats, each validator once: every round of a
+    /// chain, by height or by slot and from the genesis round on, seats the first milestone
+    /// entry's `activeValidators` ([`Milestones::seats`]; no later entry may set another, the
+    /// genesis block registers that many, and a gated change swaps one seat for one). The slot is
+    /// taken modulo the order's length, so another length or a validator named twice is a round
+    /// that is not the network's: nothing is signed on it, and its relay is passed over.
+    fn check_order(&self, round: &CurrentRound) -> Result<(), Failure> {
+        let hrp = self.scope.chain.hrp;
+        let (listed, seats) = (round.validators.len(), self.milestones.seats());
+        let mut seen = std::collections::BTreeSet::new();
+        let twice = (round.validators.iter())
+            .filter_map(|wallet| wallet.address(hrp).ok())
+            .find(|address| !seen.insert(*address));
+        let relay = self.link.relay_name().unwrap_or_else(|| "in use".into());
+        let refusal = if u32::try_from(listed).ok() != Some(seats) {
+            format!("lists {listed} validators in its forging order and the chain seats {seats}")
+        } else if let Some(address) = twice {
+            format!("names {} twice in its forging order", address.to_text(hrp))
+        } else {
+            return Ok(());
+        };
+        self.link.pass_over();
+        Err(Failure::Other(format!(
+            "the relay {relay} {refusal}: it is passed over and nothing is signed on its round"
+        )))
     }
 
     /// The slot check, giving the wait before the next check.
