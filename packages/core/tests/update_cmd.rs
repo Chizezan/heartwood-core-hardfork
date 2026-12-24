@@ -1943,6 +1943,192 @@ fn an_update_restarts_a_node_hidden_where_proc_is_mounted_hidepid() {
     assert_eq!(fs::read_to_string(home.bin()).unwrap(), wrapper(TAG));
 }
 
+/// A stand-in for `systemctl --user` over the units of a home: `start` runs the unit's `ExecStart`
+/// in the background with its `Environment=` lines, as the manager does (its process is the unit's
+/// main process), and writes the service manager's record a node under its unit writes (the stub
+/// node writes none); `restart` stops, then starts; `stop` sends the main process SIGTERM (a job in the
+/// background of a script ignores the unit's SIGINT, and the stub node has no handler for it) and
+/// waits for it to end; `is-active` says `active` while the main process runs; `show` gives the main
+/// process, when it started on the monotonic clock (read just before it is started), and the
+/// unit's state and count of restarts. Every call is logged. An `early` file makes the start
+/// reported a second after boot (before any replacement), and a `crashing` file makes every look at
+/// the unit's state count one more restart, as for a node the manager starts again and again.
+const UNIT_STAND_IN: &str = r#"#!/bin/sh
+dir="$FAKE_SYSTEMD"
+echo "systemctl $*" >> "$dir/calls.log"
+[ "$1" = --user ] && shift
+verb="$1"
+for unit; do :; done
+pid=$(cat "$dir/$unit.pid" 2>/dev/null)
+alive() {
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && ! grep -qs ') Z ' "/proc/$pid/stat"
+}
+stop() {
+  if alive; then
+    kill -TERM "$pid"
+    n=0
+    while alive && [ "$n" -lt 600 ]; do sleep 0.05; n=$((n + 1)); done
+  fi
+  rm -f "$dir/$unit.pid"
+  pid=
+}
+run() {
+  file="$XDG_CONFIG_HOME/systemd/user/$unit"
+  python3 -c 'import time; print(time.monotonic_ns() // 1000)' > "$dir/$unit.at"
+  sed -n 's/^Environment=//p' "$file" | sed 's/^"\(.*\)"$/\1/' | sed "s/%n/$unit/" > "$dir/$unit.env"
+  (
+    set -f
+    while IFS= read -r pair; do export "$pair"; done < "$dir/$unit.env"
+    role=${unit%.service}
+    record='{"manager":"systemd","unit":"%s","scope":"user"}'
+    printf "$record" "$unit" > "$HEARTWOOD_PATH_DATA/run/${role##*-}.manager.json"
+    exec $(sed -n 's/^ExecStart=//p' "$file")
+  ) </dev/null >>"$dir/$unit.log" 2>&1 &
+  echo "$!" > "$dir/$unit.pid"
+  pid=$!
+}
+case "$verb" in
+  start) alive || run ;;
+  restart) stop; run ;;
+  stop) stop ;;
+  is-active) if alive; then echo active; else echo inactive; exit 3; fi ;;
+  show)
+    case "$*" in
+      *--property=MainPID,ExecMainStartTimestampMonotonic*)
+        at=$(cat "$dir/$unit.at" 2>/dev/null || echo 0)
+        [ -f "$dir/early" ] && at=1000000
+        printf 'MainPID=%s\nExecMainStartTimestampMonotonic=%s\n' "${pid:-0}" "$at" ;;
+      *--property=MainPID*) echo "${pid:-0}" ;;
+      *--property=ActiveState,NRestarts,Result*)
+        n=$(cat "$dir/$unit.restarts" 2>/dev/null || echo 0)
+        [ -f "$dir/crashing" ] && n=$((n + 1)) && echo "$n" > "$dir/$unit.restarts"
+        state=inactive
+        alive && state=active
+        printf 'ActiveState=%s\nNRestarts=%s\nResult=success\n' "$state" "$n" ;;
+    esac ;;
+esac
+exit 0
+"#;
+
+/// The directory of the unit stand-in ([`UNIT_STAND_IN`]) of `home`, made: its `bin` (with the
+/// stand-in as `systemctl`) and a login session's runtime directory.
+fn unit_stand_in(home: &Home) -> PathBuf {
+    let dir = home.dir.join("units");
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(dir.join("runtime")).unwrap();
+    let path = bin.join("systemctl");
+    fs::write(&path, UNIT_STAND_IN).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+/// `command` with the unit stand-in at `dir` first on `PATH` and a login session's variables.
+fn under_units(mut command: Command, dir: &Path) -> Command {
+    let mut path = dir.join("bin").into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    command
+        .env("PATH", path)
+        .env("FAKE_SYSTEMD", dir)
+        .env("XDG_RUNTIME_DIR", dir.join("runtime"))
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus");
+    command
+}
+
+/// `service install` of the relay on the test network with the passphrase file `pass`: a user unit
+/// in the home's `XDG_CONFIG_HOME`; and the run directory a node its unit runs takes its locks in.
+fn install_relay_unit(home: &Home, pass: &str) {
+    let install = [
+        "service",
+        "install",
+        "--role",
+        "relay",
+        "--network",
+        "testnet",
+    ];
+    ok(&home.run(&[&install[..], &["--passphrase-file", pass]].concat()));
+    let run = home.dir.join("data/heartwood/testnet/run");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(run)
+        .unwrap();
+}
+
+/// With `/proc` mounted `hidepid=2` and the relay under its user unit (the unit stand-in,
+/// [`UNIT_STAND_IN`]), the node, which holds keys, is hidden from its own user and has no
+/// supervisor to be judged by: an update and then a rollback, each with `--restart`, judge its
+/// restart from the unit's manager (the unit's main process is the started node, and it started
+/// after the replacement) and keep the binary they put in place. A manager that says the main
+/// process started before the replacement is refused, and that update is undone. A host that
+/// allows no such mount without root says that it skipped the run, and why.
+#[test]
+fn an_update_and_a_rollback_restart_a_unit_node_hidden_where_proc_is_mounted_hidepid() {
+    let home = Home::new("hidepid-unit");
+    home.channel(TAG, -86_400, 180);
+    home.publish(&wrapper(TAG), &home.key);
+    let pass = home.sealed_node_key();
+    install_relay_unit(&home, &pass);
+    let units = unit_stand_in(&home);
+    let built = fs::read(home.bin()).unwrap();
+    let pid_file = home.dir.join("data/heartwood/testnet/run/relay.pid");
+    let early = units.join("early");
+    let commands = [
+        under_units(
+            home.command(&["relay", "start", "--network", "testnet"]),
+            &units,
+        ),
+        hidepid_support::hidden(&pid_file),
+        under_units(home.updater(&["--yes", "--restart"]), &units),
+        under_units(rollback_command(&home, &["--restart"]), &units),
+        under_units(
+            home.command_of(Path::new("touch"), &[early.to_str().unwrap()]),
+            &units,
+        ),
+        under_units(built_updater(&home, &["--yes", "--restart"]), &units),
+    ];
+    let steps = match hidepid_support::run(&home.dir, &commands) {
+        Ok(steps) => steps,
+        Err(why) => {
+            eprintln!("skipped, /proc mounted hidepid=2: {why}");
+            return;
+        }
+    };
+    let step = |n: usize| {
+        let step = &steps[n];
+        format!(
+            "step {n}: exit {:?}\nstdout: {}\nstderr: {}",
+            step.code, step.stdout, step.stderr
+        )
+    };
+    assert_eq!(steps[0].code, Some(0), "{}", step(0));
+    assert_eq!(steps[1].code, Some(0), "the stub node is not hidden");
+    for n in [2, 3] {
+        assert_eq!(steps[n].code, Some(0), "{}", step(n));
+        assert!(
+            steps[n]
+                .stdout
+                .contains("started heartwood-testnet-relay (pid ")
+                && !steps[n].stdout.contains("rolling back"),
+            "{}",
+            step(n)
+        );
+    }
+    // The last update is refused by the manager's answer and undone: the binary rolled back to is
+    // in place again.
+    assert_eq!(steps[5].code, Some(1), "{}", step(5));
+    assert!(
+        steps[5]
+            .stderr
+            .contains("started before the binary was replaced")
+            && steps[5].stdout.contains("put the previous binary back"),
+        "{}",
+        step(5)
+    );
+    assert_eq!(fs::read(home.bin()).unwrap(), built);
+}
+
 #[test]
 fn a_rollback_whose_restart_fails_puts_the_replaced_binary_back_and_the_roles_run_again() {
     let home = Home::new("rollback-undone");

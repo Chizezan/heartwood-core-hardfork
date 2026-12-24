@@ -318,6 +318,35 @@ impl UnitNode {
         pid.filter(|pid| out.status.success() && *pid != 0)
     }
 
+    /// The properties `names` of this unit, as `systemctl show --property=<names>` gives them (one
+    /// `name=value` line each); `None` when the manager cannot be asked or does not answer.
+    fn show(&self, names: &[&str]) -> Option<std::collections::BTreeMap<String, String>> {
+        let mut words = self.systemctl_words("show");
+        let unit = words.pop()?;
+        words.extend([format!("--property={}", names.join(",")), unit]);
+        let out = Command::new("systemctl")
+            .args(words.iter().skip(1))
+            .output();
+        let out = out.ok().filter(|out| out.status.success())?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let pairs = text.lines().filter_map(|line| line.split_once('='));
+        Some(
+            pairs
+                .map(|(k, v)| (k.to_owned(), v.trim().to_owned()))
+                .collect(),
+        )
+    }
+
+    /// The unit's main process and when it started, in microseconds on the monotonic clock
+    /// (`MainPID`, `ExecMainStartTimestampMonotonic`), as the manager reports them; `None` when it
+    /// names no main process or no start.
+    pub fn main_start(&self) -> Option<(u32, u64)> {
+        let values = self.show(&["MainPID", "ExecMainStartTimestampMonotonic"])?;
+        let read = |name: &str| values.get(name)?.parse::<u64>().ok().filter(|v| *v != 0);
+        let pid = u32::try_from(read("MainPID")?).ok()?;
+        Some((pid, read("ExecMainStartTimestampMonotonic")?))
+    }
+
     /// Start `instance` through this unit; refused for a node that runs.
     pub fn start(
         &self,
