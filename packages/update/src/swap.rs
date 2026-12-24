@@ -182,7 +182,7 @@ fn stale(pid: &str) -> bool {
 /// them. A `.saved` file is the `.prev` an install had set aside: when `.prev` is not the binary
 /// `installed.json` names as the previous one and the saved file is, it is put back as `.prev`; a
 /// saved file that cannot be judged is left. A second name of the record that another process kept
-/// in `update_dir` ([`saved_record`]) is removed.
+/// in `update_dir` (`.installed.json.saved.<pid>`) is removed.
 pub fn sweep(target: &Path, update_dir: &Path) {
     let prefix = format!(".{}.saved.", crate::record::RECORD_NAME);
     for entry in fs::read_dir(update_dir).into_iter().flatten().flatten() {

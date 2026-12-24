@@ -2117,6 +2117,10 @@ with 1 when no instance runs.
   start's failure is told to the `start` command instead. Each start reads the version of the program
   it runs, so after an update without a restart `status` shows the new version once the node has been
   started again.
+- The supervisor writes its state to `<data>/run/<role>.state.json`, which `status` reads. One that it
+  cannot write (a full disk) refuses the start with the reason (`... relay.state.json.tmp cannot be
+  read or written: No space left on device ...`); later, it is tried again every second while the node
+  runs. Until then, `status` shows a role whose recorded node has ended as `launching`, with no pid.
 - `stop` asks the node to shut down cleanly (SIGINT to the node). If it has not gone after 30 seconds it
   is killed.
 - A hangup signal is ignored, so closing your terminal does not stop a started node.

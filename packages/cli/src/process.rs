@@ -570,6 +570,13 @@ pub(crate) fn exists(pid: u32) -> bool {
         .is_ok_and(|pid| nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok())
 }
 
+/// Whether the process `pid` has ended: `kill(pid, 0)` answers ESRCH. A process of another user
+/// (EPERM) exists.
+fn ended(pid: u32) -> bool {
+    let pid = i32::try_from(pid).map(nix::unistd::Pid::from_raw);
+    pid.is_ok_and(|pid| nix::sys::signal::kill(pid, None) == Err(nix::errno::Errno::ESRCH))
+}
+
 /// The error of a start whose node exited at its start, as the supervisor's last `state` tells
 /// it: it gave up (`given_up`), or it keeps restarting the node.
 fn exited_at_start(
@@ -611,9 +618,14 @@ pub fn status(instance: &Instance) -> Result<StatusRow, ProcessError> {
             };
             (status, read_pid(&instance.pid_path()), None)
         }
-        Some(s) if supervised && owner.is_none_or(|pid| pid == s.supervisor_pid) => {
-            (s.status, s.pid, Some(s))
-        }
+        // A node the record names that has ended (a record that could not be written since, on a
+        // full disk) is not running: launching, as its supervisor starts it again.
+        Some(s) if supervised && owner.is_none_or(|pid| pid == s.supervisor_pid) => match s.pid {
+            Some(pid) if s.status.is_running() && ended(pid) => {
+                (SupervisedStatus::Launching, None, Some(s))
+            }
+            _ => (s.status, s.pid, Some(s)),
+        },
         _ if supervised => (SupervisedStatus::Launching, None, None),
         Some(s) if s.status == SupervisedStatus::Errored => (s.status, None, Some(s)),
         _ => (SupervisedStatus::Stopped, None, None),
