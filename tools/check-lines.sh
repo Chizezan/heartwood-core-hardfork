@@ -1227,7 +1227,10 @@ CHECKS=(
     # heartwood-forger goes from 5,500 to 5,550 for the refusal of a round whose forging order does not list the chain's
     # seats, each validator once, with the pass-over of its relay and its naming at boot (#310); it measures 5,515,
     # nothing trimmed.
-    "heartwood-forger:packages/forger/src !packages/forger/src/malicious.rs:5550"
+    # heartwood-forger goes from 5,550 to 5,600 for the fixes joined in one tree: the refusal of a forging order that
+    # does not list the seats once each (#310) beside the seat warning (#293) and the tip-round attestation; together it
+    # measures 5,561, nothing trimmed.
+    "heartwood-forger:packages/forger/src !packages/forger/src/malicious.rs:5600"
     "heartwood-forger loop and relay client:packages/forger/src/forger_service.rs packages/forger/src/client.rs packages/forger/src/deadlines.rs:"
     "heartwood-forger forging, keys, record and attester:packages/forger/src/signing_record.rs packages/forger/src/attestation.rs:"
     "heartwood-forger malicious mode (malicious feature only; listed apart):packages/forger/src/malicious.rs:"
