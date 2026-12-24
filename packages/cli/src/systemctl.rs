@@ -26,6 +26,7 @@ use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use crate::errors::ProcessError;
@@ -46,6 +47,15 @@ const SETTLE: Duration = Duration::from_millis(1000);
 
 /// The looks at the unit's state during [`SETTLE`].
 const SETTLE_CHECKS: u32 = 4;
+
+/// How many times the manager may start a unit's node again, after this command started it (or
+/// first looked at it), before a wait for that node gives up ([`UnitNode::failing`]).
+const RESTARTS_GIVEN_UP: u32 = 3;
+
+/// The count of restarts (`NRestarts`) each unit had when this command started it or first looked
+/// at it since ([`UnitNode::failing`]), by the unit's name.
+static RESTARTS_SEEN: std::sync::Mutex<std::collections::BTreeMap<String, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// The groups whose members read the system journal.
 const JOURNAL_GROUPS: [&str; 3] = ["systemd-journal", "adm", "wheel"];
@@ -364,6 +374,7 @@ impl UnitNode {
             ));
         }
         self.systemctl(instance, "start", say)?;
+        self.started_now();
         self.settled(instance)?;
         Ok(self.main_pid())
     }
@@ -398,6 +409,51 @@ impl UnitNode {
             .unwrap_or_else(|| "unknown".to_owned())
     }
 
+    /// The command that shows the last lines of this unit's journal.
+    fn journal_command(&self) -> String {
+        let user = if self.scope == Scope::User {
+            " --user"
+        } else {
+            ""
+        };
+        format!("journalctl{user} -u {} -n 50", self.unit)
+    }
+
+    /// Forget the count of restarts seen for this unit: it is started now.
+    fn started_now(&self) {
+        let mut seen = RESTARTS_SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.remove(&self.unit);
+    }
+
+    /// Why a wait for this unit's node (its sync) should give up, as the manager tells it
+    /// (`ActiveState`, `NRestarts`, `Result`): the unit is `failed` or `inactive`, or the manager
+    /// has started its node again three times since this command started the unit or first
+    /// looked at it (a node that ends after its first second, which the check just after
+    /// the start does not see). `None` while it does not, and when the manager does not answer.
+    pub fn failing(&self) -> Option<String> {
+        let values = self.show(&["ActiveState", "NRestarts", "Result"])?;
+        let (state, journal) = (values.get("ActiveState")?, self.journal_command());
+        if matches!(state.as_str(), "failed" | "inactive") {
+            let result = values
+                .get("Result")
+                .filter(|r| !r.is_empty() && *r != "success");
+            let result = result.map_or_else(String::new, |result| format!(" ({result})"));
+            return Some(format!(
+                "its unit {} is {state}{result}: see `{journal}`",
+                self.unit
+            ));
+        }
+        let restarts: u32 = values.get("NRestarts")?.parse().ok()?;
+        let mut seen = RESTARTS_SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let again = restarts.saturating_sub(*seen.entry(self.unit.clone()).or_insert(restarts));
+        (again >= RESTARTS_GIVEN_UP).then(|| {
+            format!(
+                "its unit {} has started its node again {again} times since this command started it: see `{journal}`",
+                self.unit
+            )
+        })
+    }
+
     /// Whether the manager runs this unit's node or is starting it (again): the unit is `active`,
     /// `activating` (also between the restarts of a node that ends at its start) or `reloading`.
     pub fn starting(&self) -> bool {
@@ -411,14 +467,10 @@ impl UnitNode {
             std::thread::sleep(SETTLE / SETTLE_CHECKS);
             let state = self.state();
             if state != "active" {
-                let user = if self.scope == Scope::User {
-                    " --user"
-                } else {
-                    ""
-                };
                 let reason = format!(
-                    "its unit {} is {state} after the start, not active: see `journalctl{user} -u {} -n 50`",
-                    self.unit, self.unit
+                    "its unit {} is {state} after the start, not active: see `{}`",
+                    self.unit,
+                    self.journal_command()
                 );
                 return Err(ProcessError::Refused {
                     name: instance.name(),
@@ -461,6 +513,7 @@ impl UnitNode {
             return Err(ProcessError::Refused { name, reason });
         }
         self.systemctl(instance, "restart", say)?;
+        self.started_now();
         self.settled(instance)?;
         Ok(self.main_pid())
     }

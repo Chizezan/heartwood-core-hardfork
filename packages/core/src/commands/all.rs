@@ -211,9 +211,13 @@ impl Lifecycle for Ops {
     }
 
     fn given_up(&self, instance: &Instance) -> Option<String> {
-        let supervised = matches!(systemctl::unit_of(instance), Ok(None));
-        let failed = supervised.then(|| process::given_up(instance)).flatten();
-        failed.map(|e| e.to_string())
+        match systemctl::unit_of(instance) {
+            Ok(Some(unit)) => unit
+                .failing()
+                .map(|why| format!("{}: {why}", instance.name())),
+            Ok(None) => process::given_up(instance).map(|e| e.to_string()),
+            Err(_) => None,
+        }
     }
 
     fn still_starting(&self, instance: &Instance) -> bool {

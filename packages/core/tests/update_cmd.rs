@@ -2129,6 +2129,75 @@ fn an_update_and_a_rollback_restart_a_unit_node_hidden_where_proc_is_mounted_hid
     assert_eq!(fs::read(home.bin()).unwrap(), built);
 }
 
+/// Stops the roles of a home under the unit stand-in, also when the test fails.
+struct UnitRoles<'a>(&'a Home, &'a Path);
+
+impl Drop for UnitRoles<'_> {
+    fn drop(&mut self) {
+        let stop = self.0.built(&["stop", "all", "--network", "testnet"]);
+        let _ = under_units(stop, self.1).output();
+    }
+}
+
+/// A relay under its user unit (the unit stand-in, [`UNIT_STAND_IN`]) whose node keeps ending after
+/// the update, which the manager starts again and again: the wait for its sync ends once the
+/// manager has started it again three times, not at `--sync-timeout`, naming the unit and its
+/// journal, and the update is undone as after a failed start: the earlier binary is put back.
+#[test]
+fn a_relay_its_unit_keeps_starting_again_during_the_sync_wait_of_an_update_is_undone() {
+    let home = Home::new("unit-keeps-failing");
+    home.channel(TAG, -86_400, 180);
+    home.publish(&wrapper(TAG), &home.key);
+    let pass = home.sealed_node_key();
+    home.sealed_forger_key(&pass);
+    install_relay_unit(&home, &pass);
+    let units = unit_stand_in(&home);
+    let _roles = UnitRoles(&home, &units);
+    ok(&under_units(
+        home.command(&["relay", "start", "--network", "testnet"]),
+        &units,
+    )
+    .output()
+    .unwrap());
+    let forger = [
+        "forger",
+        "start",
+        "-q",
+        "--network",
+        "testnet",
+        "--passphrase-file",
+        &pass,
+    ];
+    ok(&under_units(home.command(&forger), &units).output().unwrap());
+    let old = home.inode(&home.bin());
+    fs::write(units.join("crashing"), "").unwrap();
+    let restart = [
+        "--yes",
+        "--restart",
+        "--sync-timeout",
+        "60s",
+        "--passphrase-file",
+        &pass,
+    ];
+    let began = SystemClock.now_ms();
+    let out = under_units(home.updater(&restart), &units)
+        .output()
+        .unwrap();
+    let unit = "heartwood-testnet-relay.service";
+    refused(
+        &out,
+        1,
+        &format!(
+            "its unit {unit} has started its node again 3 times since this command started it"
+        ),
+    );
+    refused(&out, 1, &format!("journalctl --user -u {unit} -n 50"));
+    refused(&out, 1, "rolled back to the previous binary");
+    let took = SystemClock.now_ms() - began;
+    assert!(took < 50_000, "{took} ms");
+    assert_eq!(home.inode(&home.bin()), old);
+}
+
 #[test]
 fn a_rollback_whose_restart_fails_puts_the_replaced_binary_back_and_the_roles_run_again() {
     let home = Home::new("rollback-undone");

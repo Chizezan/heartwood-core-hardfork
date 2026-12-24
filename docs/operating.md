@@ -1906,7 +1906,9 @@ unless `config.json` names them. `start` refuses a role that already runs for th
 ("... is already running"): a lock file in the instance's data directory prevents a second copy that
 uses the same data directory, as a unit's node does (section 14). The relay and the forger refuse to
 start while the core role of the same instance runs, and the core role refuses while either does. To
-keep a started role in the foreground use `--daemon=false` (or `--no-daemon`), or use `run`. `--quiet`
+keep a started role in the foreground use `--daemon=false` (or `--no-daemon`), or use `run`; the
+command then ends when its supervisor does, with exit status 0 after a clean stop (also when the
+program that runs it ignores SIGCHLD, as some job runners do). `--quiet`
 (`-q`) on `start`, `stop` and `restart` prints nothing but errors. An unknown flag is an error, with a
 usage line and exit status 2. Errors go to standard error and begin with the instance's name.
 
@@ -2021,7 +2023,17 @@ start the forger.
   `<role> start` and `restart` say `not confirmed yet: ...; look with heartwood <role> status` and
   exit with status 3: the supervisor runs on, and `status` shows what became of the node. In
   `start all`, `restart all` and `update` that start is a failed step, as any other (status 1). A
-  node that a systemd unit runs is watched through `systemctl is-active` instead, as before.
+  node that a systemd unit runs is watched through `systemctl is-active` instead, as before. During
+  the wait for its sync, a relay or core under its unit is also asked how its unit fares
+  (`systemctl show --property=ActiveState,NRestarts,Result`): the wait ends at once when the unit is
+  `failed` or `inactive`, or when the manager has started the node again three times since the
+  command started it (a node that ends after its first second, as when another program holds its
+  P2P port), with `its unit <unit> has started its node again 3 times since this command started
+  it: see journalctl ...`; `heartwood update` then undoes the update, as after a failed start.
+  When `restart all` or `heartwood update` gives up on a start while the supervisor (or the unit's
+  manager: the unit is `active`, `activating` or `reloading`) still starts the node again, the role
+  is named under `still being started by its supervisor:` (or `by systemd:`) with the command that
+  ends it, not under `left stopped:`.
 - **Several tokens.** Stop order: all forgers, then indexers, then relays and cores. Start order:
   relays and cores, the wait for their sync, indexers, then forgers (only with `--forger`).
 - **A halted network.** A relay reports `synced: true` only while its own tip is current: its
@@ -2571,10 +2583,14 @@ never reads the node's own `/proc/<pid>/exe`: a node that holds keys is not dump
 (`PR_SET_DUMPABLE 0`), so its own user cannot read that link. A role runs the new file when its node
 (and its supervisor) started after the binary was replaced, from its start time in `/proc/<pid>/stat`,
 and the program its restart runs (its unit's `ExecStart`, or the command line its supervisor
-recorded) is the file replaced. A stop that fails ends the update before the binary is replaced. A role
+recorded) is the file replaced. Where `/proc` is mounted with `hidepid=2`, a node that holds keys
+shows none of its `/proc` files to its user: it is judged by its supervisor, or, under its systemd
+unit, by the unit's manager (`systemctl show --property=MainPID,ExecMainStartTimestampMonotonic`:
+the unit's main process is the started node, and it started after the replacement). A stop that fails ends the update before the binary is replaced. A role
 that another hand stopped meanwhile is not started. A relay that is not in sync within
 `--sync-timeout` leaves its forger stopped, and the exit status is 1. A relay that the update
-started and that its supervisor gives up on during that wait is a failed start: the update is
+started and that its supervisor gives up on during that wait (or whose unit fails, or keeps
+starting its node again) is a failed start: the update is
 undone (the earlier binary is put back and the roles are started on it), as for a relay that does
 not come up on the new binary. Under `left stopped:` the updater prints the command to start each
 affected forger once its relay is synced. From the first stop to the last start the updater of this

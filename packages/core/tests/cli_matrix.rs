@@ -16,16 +16,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
+use heartwood_kernel::Clock;
+
 mod hidepid_support;
 
 const BIN: &str = env!("CARGO_BIN_EXE_heartwood");
 
 /// The fake `systemctl` and `journalctl`: each call is logged; `show` gives the main pid 4242, a
 /// `stop` ends the process named in `stop.pid` or in `<unit>.pid` (the stub node the test runs as
-/// the unit's) and leaves the unit `inactive` until its next start, the journal is one line, a
-/// unit is `active` unless an `inactive` file says it is `activating` (a node that died at its
+/// the unit's), the journal is one line, a unit is `inactive` until it is started (or restarted)
+/// and again once it is stopped, and a started unit is `active` unless an `inactive` file says it is `activating` (a node that died at its
 /// start, which the manager starts again) or a `<unit>.failed` file says it is `failed` (the
-/// manager gave up on it), and a `fail` file makes every call fail.
+/// manager gave up on it), and a `fail` file makes every call fail. The unit's state, count of
+/// restarts and result (`show --property=ActiveState,NRestarts,Result`) are `active`, 0 and
+/// `success`, but with a `<unit>.restarts` file, whose count each look raises by one (a node that
+/// ends after its first second and that the manager starts again and again), or a `<unit>.gave-up`
+/// file (`failed`, `start-limit-hit`).
 const FAKE_SYSTEMD: &str = r#"#!/bin/sh
 dir="$FAKE_SYSTEMD"
 echo "${0##*/} $*" >> "$dir/calls.log"
@@ -33,18 +39,28 @@ echo "${0##*/} $*" >> "$dir/calls.log"
 for unit; do :; done
 case "${0##*/} $*" in
   journalctl*) echo "a line of the journal" ;;
+  *" show --property=ActiveState,NRestarts,Result "*)
+    if [ -f "$dir/$unit.restarts" ]; then
+      n=$(($(cat "$dir/$unit.restarts") + 1))
+      echo "$n" > "$dir/$unit.restarts"
+      printf 'ActiveState=activating\nNRestarts=%s\nResult=exit-code\n' "$n"
+    elif [ -f "$dir/$unit.gave-up" ]; then
+      printf 'ActiveState=failed\nNRestarts=4\nResult=start-limit-hit\n'
+    else
+      printf 'ActiveState=active\nNRestarts=0\nResult=success\n'
+    fi ;;
   *" show "*) echo 4242 ;;
   *" is-active "*)
     if [ -f "$dir/$unit.failed" ]; then echo failed; exit 3; fi
-    if [ -f "$dir/$unit.stopped" ]; then echo inactive; exit 3; fi
+    if [ ! -f "$dir/$unit.started" ]; then echo inactive; exit 3; fi
     if [ -f "$dir/inactive" ]; then echo activating; exit 3; fi
     echo active ;;
   *" stop "*)
     for file in "$dir/stop.pid" "$dir/$unit.pid"; do
       if [ -f "$file" ]; then kill "$(cat "$file")"; rm -f "$file"; fi
     done
-    touch "$dir/$unit.stopped" ;;
-  *" start "*|*" restart "*) rm -f "$dir/$unit.stopped" ;;
+    rm -f "$dir/$unit.started" ;;
+  *" start "*|*" restart "*) touch "$dir/$unit.started" ;;
 esac
 exit 0
 "#;
@@ -1668,6 +1684,56 @@ fn restart_all_names_a_relay_its_unit_still_starts_apart_from_the_roles_left_sto
     assert!(
         left.is_some_and(|left| both.iter().any(|b| b == left)),
         "{stderr}"
+    );
+}
+
+/// A relay under its unit whose node ends after its first second, which the manager starts again
+/// and again (as when another program holds its P2P port): the wait for its sync ends once the
+/// manager has started it again three times since this command started it, not at
+/// `--sync-timeout`, and names the unit and its journal; a unit the manager has given up on
+/// (`failed`) ends it at the first look. A unit that stays up is waited for until `--sync-timeout`.
+#[test]
+fn the_sync_wait_ends_for_a_relay_its_unit_keeps_starting_again_but_not_for_one_that_stays_up() {
+    let mut home = Home::new("unit-keeps-failing", "u15");
+    let fake = home.fake_systemd();
+    home.crypto();
+    home.wide_record(false);
+    home.install_unit("relay");
+    home.install_unit("forger");
+    let relay = home.unit("relay");
+    let journal = format!("journalctl --user -u {relay} -n 50");
+    let start = ["start", "all", "--forger", "--sync-timeout", "60s"];
+    fs::write(fake.join(format!("{relay}.restarts")), "0").unwrap();
+    let began = heartwood_kernel::SystemClock.now_ms();
+    let out = home.run(&start);
+    refused(
+        &out,
+        1,
+        &format!(
+            "its unit {relay} has started its node again 3 times since this command started it"
+        ),
+    );
+    refused(&out, 1, &journal);
+    refused(&out, 1, "no forger was started");
+    let took = heartwood_kernel::SystemClock.now_ms() - began;
+    assert!(took < 30_000, "{took} ms");
+    fs::remove_file(fake.join(format!("{relay}.restarts"))).unwrap();
+    fs::write(fake.join(format!("{relay}.gave-up")), "").unwrap();
+    let began = heartwood_kernel::SystemClock.now_ms();
+    let out = home.run(&start);
+    refused(
+        &out,
+        1,
+        &format!("its unit {relay} is failed (start-limit-hit): see `{journal}`"),
+    );
+    let took = heartwood_kernel::SystemClock.now_ms() - began;
+    assert!(took < 30_000, "{took} ms");
+    fs::remove_file(fake.join(format!("{relay}.gave-up"))).unwrap();
+    let out = home.run(&["start", "all", "--forger", "--sync-timeout", "2s"]);
+    refused(
+        &out,
+        1,
+        &format!("{} not synced after 2s", home.name("relay")),
     );
 }
 
