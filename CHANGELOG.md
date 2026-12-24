@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The description of the `heartwood-transactions` crate names the fourteen base operations and the thirteen asset operations it holds. Before, it said "the thirteen operations", the count from before finality evidence and the asset release.
 - `heartwood env set` refuses a `--key` that reads as a number (`"key" must be a string`), as `env get` does. Before, it wrote the number's text: `env set --key 0x10 --value hello` wrote `16=hello`. A `--value` with a leading zero after a minus sign is kept as it is given, as one without the sign is never read as a number: `--value -007` sets `-007` (before, `-7`), and `env get --key -007` looks the key up instead of refusing it.
 - The refusal of a `snapshot rollback` that removes more blocks than `databaseRollback.maxBlockRewind` allows names the `relay` profile of `app.json`, where the bound is read (`... of the heartwood-blockchain entry in the relay profile of app.json allows; ...`). Before, it named only the `heartwood-blockchain` entry, which a host that runs a core has in two profiles.
 - The help of `relay start`, `core start`, `forger start` and `indexer start` no longer says that without `--passphrase-file` the passphrase is typed at the terminal: a started role has no terminal, and its start refuses a sealed key without the file. The help of the four commands and of their `run` commands now says that `start` needs the file for a sealed key and that `run` without it asks at the terminal.
