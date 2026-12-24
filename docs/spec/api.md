@@ -975,10 +975,10 @@ Errors: `currency_unknown`, `currency_mismatch`, `sub_account_unknown`,
 
 Served by relay and indexer. Request as `/account/balance`. Response: `block_identifier`,
 `timestamp` and `account_balances`, a list of `{ "balances": [Amount], "balance_type": text,
-"metadata": object }`. At present the list has one entry with `balance_type` `spendable` and the
-same `balances` as `/account/balance` without `currencies`; a later stage that adds balances an
-account holds but cannot spend adds entries with other `balance_type` values, and until then a
-request that names a `sub_account` is refused. Errors as `/account/balance`.
+"metadata": object }`. The list has an entry with `balance_type` `spendable` and the
+same `balances` as `/account/balance` without `currencies`, and, where a time-lock or hash-lock
+feature is in force, the two entries described below for the units the account holds but cannot
+spend. A request that names a `sub_account` is refused. Errors as `/account/balance`.
 
 Where a time-lock or hash-lock feature is in force, two entries follow `spendable`: `locked_as_sender` (the
 units that the account has in open locks, one `Amount` per asset ordered by asset id, `metadata` `{}`) and

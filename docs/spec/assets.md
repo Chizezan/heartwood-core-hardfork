@@ -591,7 +591,7 @@ transaction_signing_message_length = 93
   their own in an earlier block, and the funds sent to the address (the hash of that key) could never move. Only a key that
   is already an account's own key, second key or earlier proven key counts as in use. The swap gives the key the single
   membership `(account, maker)` and no other. The rows of the table in section 6 of `operations.md`, which name the key a
-  later release's `SWAP` binds, are the source of the two codes and of their order; a node that applied only the
+  `SWAP` binds, are the source of the two codes and of their order; a node that applied only the
   validator-key row would accept a key that another account already holds. When the account has any key, second key
   or multisig record, no key is carried. An account that is multisig from height 1 (a pool account converted
   in the genesis block) therefore makes offers without a carried key.
@@ -942,7 +942,7 @@ changes after creation, and nothing in this layer can increase it. The check may
 incremental form that keeps the per-asset sums up to date in the balance accessors; both give the same verdict. A node that starts, imports records or replays blocks recounts in full; after each block it may check item 1 only for the assets, and over the accounts, that the block changed, which gives the same verdict whenever the invariant held before the block.
 
 The units in escrow are hosted too, so `hosted(X)` is the sum of the balances of X plus the escrow total of X, for ROOT
-as for every other asset (`economics.md` defines `hosted` so, and `state.md` says that the escrow of a later release is one
+as for every other asset (`economics.md` defines `hosted` so, and `state.md` says that the escrow is one
 of the open locks it counts, while `hosted` is accumulated separately from both). ROOT's fees, burns and rewards change `hosted(ROOT)` as `state.md` and `economics.md`
 say (a block reward is issued to the producer: it raises ROOT's `issued` and `hosted`, and the burned part of the block's
 fees lowers `hosted` and raises `burned`); nothing in this file changes them.

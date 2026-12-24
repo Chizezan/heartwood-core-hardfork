@@ -21,7 +21,7 @@ PROVISIONAL (banned-words) marks draft list text.
 | `proof` | `u16 proof_len ‖ [proof_len] signature` | 3,311 | `proof_len` is 3,309 (`bad_signature_length`) |
 | `proven_key` | `public_key ‖ proof` | 5,266 | the proof is checked in stage 5 (section 3) |
 | `name` | `u8 len ‖ [len] bytes` | 1 + len | 1 to 20 bytes, each `a` to `z` (`bad_name`); further rules in `names.md` |
-| `asset_id` | `[32]` | 32 | ROOT is 32 zero bytes; before the asset release any other value is `asset_not_accepted` |
+| `asset_id` | `[32]` | 32 | ROOT is 32 zero bytes; where `seedbed.assets` is not in force any other value is `asset_not_accepted` |
 
 A proof of possession, its body and its signing message are defined in `transactions.md`. A proof's
 body names the role the key is proven for and the sender's address and nonce, so a proof is valid

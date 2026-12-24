@@ -94,8 +94,8 @@ unsigned 128-bit integers per asset. After every block, for every asset,
 hosted = issued − burned − migrated_out
 ```
 
-where `hosted` is accumulated separately from the balances and the open locks (a later release's
-escrow is one of the open locks: `hosted(X)` is the sum of the balances of X plus the units of X in
+where `hosted` is accumulated separately from the balances and the open locks (the escrow of the asset
+layer is one of the open locks: `hosted(X)` is the sum of the balances of X plus the units of X in
 open locks). A violation stops
 the node with the asset and height (`conservation_violation`). ROOT never leaves by an exit, so its
 `migrated_out` stays 0.
