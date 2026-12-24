@@ -217,8 +217,11 @@ impl Lifecycle for Ops {
     }
 
     fn still_starting(&self, instance: &Instance) -> bool {
-        let supervised = matches!(systemctl::unit_of(instance), Ok(None));
-        supervised && matches!(process::supervisor_pid(instance), Ok(Some(_)))
+        match systemctl::unit_of(instance) {
+            Ok(Some(unit)) => unit.starting(),
+            Ok(None) => matches!(process::supervisor_pid(instance), Ok(Some(_))),
+            Err(_) => false,
+        }
     }
 
     fn interrupted(&self) -> Option<&'static str> {

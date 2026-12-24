@@ -398,6 +398,12 @@ impl UnitNode {
             .unwrap_or_else(|| "unknown".to_owned())
     }
 
+    /// Whether the manager runs this unit's node or is starting it (again): the unit is `active`,
+    /// `activating` (also between the restarts of a node that ends at its start) or `reloading`.
+    pub fn starting(&self) -> bool {
+        matches!(self.state().as_str(), "active" | "activating" | "reloading")
+    }
+
     /// See the unit still active after [`SETTLE`] (a node that dies at once, which the manager
     /// then restarts, is not a started node), or refuse with the command that shows why.
     fn settled(&self, instance: &Instance) -> Result<(), ProcessError> {

@@ -21,18 +21,30 @@ mod hidepid_support;
 const BIN: &str = env!("CARGO_BIN_EXE_heartwood");
 
 /// The fake `systemctl` and `journalctl`: each call is logged; `show` gives the main pid 4242, a
-/// `stop` ends the process named in `stop.pid` (the stub node the test runs as the unit's), the
-/// journal is one line, a unit is `active` unless an `inactive` file says it is `activating` (a
-/// node that died at its start), and a `fail` file makes every call fail.
+/// `stop` ends the process named in `stop.pid` or in `<unit>.pid` (the stub node the test runs as
+/// the unit's) and leaves the unit `inactive` until its next start, the journal is one line, a
+/// unit is `active` unless an `inactive` file says it is `activating` (a node that died at its
+/// start, which the manager starts again) or a `<unit>.failed` file says it is `failed` (the
+/// manager gave up on it), and a `fail` file makes every call fail.
 const FAKE_SYSTEMD: &str = r#"#!/bin/sh
 dir="$FAKE_SYSTEMD"
 echo "${0##*/} $*" >> "$dir/calls.log"
 [ -f "$dir/fail" ] && exit 1
+for unit; do :; done
 case "${0##*/} $*" in
   journalctl*) echo "a line of the journal" ;;
   *" show "*) echo 4242 ;;
-  *" is-active "*) if [ -f "$dir/inactive" ]; then echo activating; exit 3; fi; echo active ;;
-  *" stop "*) if [ -f "$dir/stop.pid" ]; then kill "$(cat "$dir/stop.pid")"; rm -f "$dir/stop.pid"; fi ;;
+  *" is-active "*)
+    if [ -f "$dir/$unit.failed" ]; then echo failed; exit 3; fi
+    if [ -f "$dir/$unit.stopped" ]; then echo inactive; exit 3; fi
+    if [ -f "$dir/inactive" ]; then echo activating; exit 3; fi
+    echo active ;;
+  *" stop "*)
+    for file in "$dir/stop.pid" "$dir/$unit.pid"; do
+      if [ -f "$file" ]; then kill "$(cat "$file")"; rm -f "$file"; fi
+    done
+    touch "$dir/$unit.stopped" ;;
+  *" start "*|*" restart "*) rm -f "$dir/$unit.stopped" ;;
 esac
 exit 0
 "#;
@@ -1599,6 +1611,58 @@ fn restart_all_names_a_relay_its_supervisor_still_starts_apart_from_the_roles_le
     assert_eq!(home.status("forger"), "stopped");
     home.env = vec![];
     ok(&home.run(&["relay", "stop", "-q"]));
+}
+
+/// A relay under its unit whose start `restart all` gives up on while the manager starts it again
+/// (the unit is `activating`) is not stopped: it is named as still being started by systemd, with
+/// the command that ends it, and only the forger after it is named as left stopped. A relay whose
+/// unit the manager has given up on (`failed`) is left stopped, and named so.
+#[test]
+fn restart_all_names_a_relay_its_unit_still_starts_apart_from_the_roles_left_stopped() {
+    let mut home = Home::new("unit-still-starting", "u14");
+    let fake = home.fake_systemd();
+    home.crypto();
+    home.wide_record(false);
+    let (relay, forger) = (home.name("relay"), home.name("forger"));
+    let run_as_units = |home: &mut Home| {
+        for role in ["relay", "forger"] {
+            home.install_unit(role);
+            // The record an earlier run left would name the node a unit's before it runs.
+            let _ = fs::remove_file(home.run_dir().join(format!("{role}.manager.json")));
+            home.run_unsupervised(role);
+            home.record(role, &home.unit(role), Some("user"));
+            let pid = home.pid(role).to_string();
+            fs::write(fake.join(format!("{}.pid", home.unit(role))), pid).unwrap();
+        }
+    };
+    run_as_units(&mut home);
+    fs::write(fake.join("inactive"), "").unwrap();
+    let out = home.run(&["restart", "all"]);
+    refused(&out, 1, "is activating after the start, not active");
+    let stop = "`heartwood relay stop --token u14 --network devnet` ends it";
+    refused(
+        &out,
+        1,
+        &format!("\nstill being started by systemd: {relay} ({stop})"),
+    );
+    let stderr = text(&out.stderr);
+    let left = stderr
+        .lines()
+        .find(|line| line.starts_with("left stopped:"));
+    assert_eq!(left, Some(&*format!("left stopped: {forger}")), "{stderr}");
+    // The manager has given up on the relay's unit: it is left stopped with its forger.
+    fs::remove_file(fake.join("inactive")).unwrap();
+    run_as_units(&mut home);
+    fs::write(fake.join(format!("{}.failed", home.unit("relay"))), "").unwrap();
+    let out = home.run(&["restart", "all"]);
+    refused(&out, 1, "is failed after the start, not active");
+    let stderr = text(&out.stderr);
+    assert!(!stderr.contains("still being started"), "{stderr}");
+    let left = stderr
+        .lines()
+        .find(|line| line.starts_with("left stopped:"));
+    let both = [format!("left stopped: {forger}, {relay}"), format!("left stopped: {relay}, {forger}")];
+    assert!(left.is_some_and(|left| both.iter().any(|b| b == left)), "{stderr}");
 }
 
 /// `command` run through a Perl program that first sets SIGCHLD to be ignored, as a job runner
