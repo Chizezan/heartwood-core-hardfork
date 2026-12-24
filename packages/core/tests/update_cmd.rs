@@ -457,6 +457,50 @@ fn internal_parse_argv_accepts_a_node_command_line_and_refuses_an_unknown_flag()
 }
 
 #[test]
+fn internal_parse_argv_refuses_a_start_whose_app_json_lists_a_package_twice() {
+    // A role that runs today with such a file: the update that brings this release asks this
+    // binary about the role's command line before anything stops, and stops there, with the
+    // package, the profile and the way out.
+    let home = Home::new("parse-argv-twice");
+    let config = home.dir.join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    let relay = r#"[{"package": "heartwood-p2p"}, {"package": "heartwood-p2p"}]"#;
+    let app = format!(
+        r#"{{"core": {{"plugins": []}}, "relay": {{"plugins": {relay}}}, "forger": {{"plugins": []}}}}"#
+    );
+    fs::write(config.join("app.json"), &app).unwrap();
+    let argv = [
+        "/x/heartwood",
+        "relay",
+        "run",
+        "--token",
+        "a",
+        "--network",
+        "testnet",
+    ];
+    let parse = || {
+        let mut command = Command::new(BIN);
+        command.args(["internal", "parse-argv", "--"]).args(argv);
+        command.env("HOME", home.dir.join("home"));
+        command.env("HEARTWOOD_PATH_CONFIG", &config);
+        command.output().unwrap()
+    };
+    let out = parse();
+    refused(&out, 2, "app.json lists heartwood-p2p twice in its relay profile");
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("keep one of the two entries"), "{stderr}");
+    assert!(stderr.contains("run the update again"), "{stderr}");
+    assert!(stderr.contains("nothing was stopped"), "{stderr}");
+    // With one entry the same command line passes.
+    fs::write(
+        config.join("app.json"),
+        app.replace(r#", {"package": "heartwood-p2p"}"#, ""),
+    )
+    .unwrap();
+    ok(&parse());
+}
+
+#[test]
 fn check_says_what_is_newer_and_changes_nothing() {
     let home = Home::new("check");
     home.good_release();

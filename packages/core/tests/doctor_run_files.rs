@@ -291,3 +291,59 @@ fn doctor_reports_the_warnings_of_the_forger_s_configuration() {
         .collect();
     assert!(texts.iter().any(|t| t.contains("localAdress")), "{texts:?}");
 }
+
+/// A package listed twice in a profile of `app.json`: the forger's loader refuses the file, so the
+/// doctor's `config.load` fails for the forger instead of passing.
+#[test]
+fn doctor_fails_the_forger_s_configuration_that_lists_a_package_twice() {
+    use heartwood_cli::doctor::registry::CheckId;
+    use heartwood_cli::doctor::{DoctorOptions, DoctorScope, HostWorld, run};
+    use serde_json::{Value, json};
+    use std::fs;
+
+    let node = Node::new("forger-config-twice", "");
+    node.write(
+        "crypto/network.json",
+        &json!({
+            "name": "devnet",
+            "chainId": 1,
+            "hrp": "tice",
+            "epoch": "2026-01-01T00:00:00Z",
+            "genesisHash": "06".repeat(32),
+        })
+        .to_string(),
+    );
+    node.write(
+        "crypto/milestones.json",
+        r#"{"milestones":[{"height":1,"activeValidators":6,"blockTime":8}]}"#,
+    );
+    node.write("crypto/genesisBlock.json", "{}");
+    node.write("crypto/exceptions.json", "{}");
+    let relays = json!([{"address": "127.0.0.1", "port": 6102, "nodeId": "01".repeat(32)}]);
+    node.app(json!([]), json!({"relays": relays}));
+    let path = node.config().join("app.json");
+    let mut app: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let plugins = app["forger"]["plugins"].as_array_mut().unwrap();
+    plugins.push(json!({"package": "heartwood-forger", "options": {"relays": []}}));
+    fs::write(&path, app.to_string()).unwrap();
+    let mut instance = node.instance(Role::Forger);
+    instance.network = "devnet".into();
+    fs::create_dir_all(instance.lock_path().parent().unwrap()).unwrap();
+    fs::write(instance.lock_path(), "").unwrap();
+    let view = node.view();
+    let scope = DoctorScope::of(&instance, None, None);
+    let world = HostWorld::new(&scope, &view);
+    let report = run(
+        &world,
+        &scope,
+        &DoctorOptions {
+            checks: vec![CheckId::parse("config.load").unwrap()],
+            ..DoctorOptions::default()
+        },
+    );
+    let forger: Vec<_> = (report.findings.iter())
+        .filter(|f| f.subject == heartwood_cli::doctor::seams::Subject::Forger)
+        .collect();
+    assert_eq!(forger.len(), 1, "{:#?}", report.findings);
+    assert_eq!(forger[0].advice.key, "refused", "{:#?}", forger[0]);
+}

@@ -265,6 +265,10 @@ network files is published with the
 
 - A component in `app.json` is named `heartwood-<crate>` (`heartwood-p2p`, `heartwood-api`, and so on).
   A package under the earlier scope (`@solar-network/...`) stops the start and names the new name.
+  A package listed twice in one profile stops the start of every role with `app.json lists
+  <package> twice in its <profile> profile: keep one of the two entries`, and the doctor's
+  `config.load` fails for it (`refused`). Before 0.2.3 the relay read the last of the two entries
+  and the forger the first.
 - Only the first entry of `sources` in `peers.json` is read: a plain HTTP URL. An HTTPS entry in the
   list stops the relay at start. A path is not accepted as a source. What a source serves is an
   unauthenticated hint list: it travels over plain HTTP, so anyone on the path to it (or who controls
@@ -2466,7 +2470,11 @@ heartwood update --network testnet --reinstall             download, check and i
    (`NeedDaemonReload=yes`, a drop-in written by hand) is refused too, with the `daemon-reload` command
    to run first. Its start checks, the keys included, must pass, and the new binary must accept its
    command line as systemd runs it, drop-ins included (a flag a release removed or renamed is refused
-   here).
+   here), and the `app.json` that command line reads: a package listed twice in one profile, which a
+   node started before 0.2.3 runs with and 0.2.3 refuses (section 4), stops the update here with
+   `<name>: the new binary refuses its command line: <config>/app.json: app.json lists <package> twice
+   in its <profile> profile: keep one of the two entries, then run the update again: ... nothing was
+   stopped`, and the role runs on.
    A forger or a relay with sealed keys needs a passphrase file in its recorded command line, a
    `--passphrase-file` or `--relay-passphrase-file` given to `update`, or a terminal. A node run with
    `run` in a terminal, or under a system unit when you are not root, is refused, as its own `restart`

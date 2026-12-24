@@ -166,8 +166,7 @@ pub fn confirmation_text(
 }
 
 /// The instance `run` names.
-#[cfg(feature = "test-program")]
-fn run_instance(run: &ForgerRun) -> InstanceFlags {
+pub(crate) fn run_instance(run: &ForgerRun) -> InstanceFlags {
     let (token, network) = (run.token.clone(), run.network.clone());
     InstanceFlags { token, network }
 }

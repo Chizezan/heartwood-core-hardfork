@@ -11,7 +11,9 @@
 //!    `<binary>.d/update/<tag>/`. The unpacked binary is asked what it is (`version --verbose`:
 //!    its release, no features, its store schema and, since it is stated, its index schema).
 //! 4. Before anything stops: each role to restart must run this file and pass its start checks,
-//!    the new binary must parse its command line (`internal parse-argv`), the version floor in
+//!    the new binary must parse its command line (`internal parse-argv`, which also refuses a
+//!    start whose `app.json` the new binary would refuse for a package listed twice in a profile,
+//!    so that the update of a role that runs with such a file stops here), the version floor in
 //!    force must admit the new version, and a store or index schema change needs `--yes`. An
 //!    indexer whose index the binary to be run does not read, or whose index cannot be read, is
 //!    left as it is and named, and the other roles go on (`unread_index`).
@@ -121,7 +123,9 @@ pub struct Update {
 pub enum Internal {
     /// Check the stopped store against this release and offer a guarded rollback.
     OfferRollback(super::snapshot::RollbackFlags),
-    /// Exit 0 when this binary parses the command line after `--` (the program first), 2 when not.
+    /// Exit 0 when this binary parses the command line after `--` (the program first), 2 when not,
+    /// or when it is a role's start or run whose `app.json` lists a package twice in a profile
+    /// (this binary would refuse to start it).
     ParseArgv {
         /// The command line.
         #[arg(last = true, num_args = 0.., allow_hyphen_values = true)]
@@ -139,11 +143,65 @@ pub fn run_internal(command: Internal) -> ExitCode {
         Internal::OfferRollback(_) => return ExitCode::FAILURE,
     };
     match super::parse(argv) {
-        Ok(_) => ExitCode::SUCCESS,
+        Ok(command) => match app_refusal(&command) {
+            None => ExitCode::SUCCESS,
+            Some(why) => {
+                eprintln!("{why}");
+                ExitCode::from(2)
+            }
+        },
         Err(error) => {
             eprintln!("{}", error.render().to_string().trim_end());
             ExitCode::from(2)
         }
+    }
+}
+
+/// The role and the instance of the start or run of a role that `command` is, if it is one.
+fn started(command: &super::Command) -> Option<(Role, heartwood_cli::instance::InstanceFlags)> {
+    use super::Command as C;
+    use super::core::CoreCommand as Co;
+    use super::forger::{ForgerCommand as F, run_instance};
+    use super::indexer::IndexerCommand as I;
+    use super::relay::RelayCommand as R;
+    Some(match command {
+        C::Relay(R::Run(run)) => (Role::Relay, run.instance()),
+        C::Relay(R::Start(start)) => (Role::Relay, start.run.instance()),
+        C::Core(Co::Run(run)) => (Role::Core, run.relay.instance()),
+        C::Core(Co::Start(start)) => (Role::Core, start.run.relay.instance()),
+        C::Forger(F::Run(run)) => (Role::Forger, run_instance(run)),
+        C::Forger(F::Start(start)) => (Role::Forger, run_instance(&start.run)),
+        C::Indexer(I::Run(run)) => (Role::Indexer, run.instance()),
+        C::Indexer(I::Start(start)) => (Role::Indexer, start.run.instance()),
+        _ => return None,
+    })
+}
+
+/// For `internal parse-argv`: the refusal of a role's start `command` whose `app.json` lists a
+/// package twice in a profile, which this binary refuses to start since 0.2.3 (the relay read
+/// the last entry, the forger the first). An earlier binary that updates to this one asks before
+/// anything stops, so a role that runs with such a file is left running and the text says what
+/// to change. Any other trouble with the file is left to the role's own start.
+fn app_refusal(command: &super::Command) -> Option<String> {
+    use heartwood_kernel::config::{Role as Profile, app};
+    let (role, flags) = started(command)?;
+    let env = |name: &str| std::env::var(name).ok();
+    let (home, cwd) = (std::env::home_dir(), std::env::current_dir());
+    let (home, cwd) = (home.unwrap_or_default(), cwd.unwrap_or_default());
+    let instance = heartwood_cli::instance::resolve(role, &flags, &env, &home, &cwd).ok()?;
+    let profile = match role {
+        Role::Relay => Profile::Relay,
+        Role::Forger => Profile::Forger,
+        Role::Core => Profile::Core,
+        Role::Indexer => Profile::Indexer,
+    };
+    match app::load(&instance.paths.config, profile) {
+        Err(twice @ app::AppConfigError::Twice { .. }) => Some(format!(
+            "{}: {twice}, then run the update again: this release does not start the {} with that file; nothing was stopped",
+            instance.paths.config.join("app.json").display(),
+            role.name()
+        )),
+        _ => None,
     }
 }
 

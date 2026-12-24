@@ -1360,6 +1360,28 @@ mod tests {
         assert!(!core.iter().any(|w| w.contains("delay")), "{core:?}");
     }
 
+    /// A package listed twice in a profile of `app.json` stops every role's start with its name:
+    /// the relay would read the last entry and the forger the first.
+    #[test]
+    fn a_package_listed_twice_in_a_profile_stops_the_start_of_every_role_with_its_name() {
+        let tree = crate::app::testing::Tree::new("package-twice");
+        let path = tree.config().join("app.json");
+        let mut app: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let forger = |options: Value| json!({"package": "heartwood-forger", "options": options});
+        let plugins = app["forger"]["plugins"].as_array_mut().expect("the forger's plugins");
+        plugins.push(forger(json!({})));
+        plugins.push(forger(json!({"delay": 0})));
+        fs::write(&path, app.to_string()).unwrap();
+        let line = "app.json lists heartwood-forger twice in its forger profile: keep one of the two entries";
+        let refused = forger_refusal(&tree).expect("refused");
+        assert!(refused.contains(line), "{refused}");
+        // The relay and the core do not run that profile, and are stopped all the same.
+        for role in [Role::Relay, Role::Core] {
+            let error = role_of(&tree, "devnet", role).err().expect("refused");
+            assert!(error.to_string().contains(line), "{role:?}: {error}");
+        }
+    }
+
     /// The core role's forger links to the core's own relay, so the forger options that name
     /// other relays are not read there, and that is said; a forger of its own reads them.
     #[test]
