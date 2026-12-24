@@ -1202,7 +1202,9 @@ impl Pool {
             changes.removed.extend(self.remove_with_dependants(&id)?);
         }
         // Pooled evidence stands while stage 3 still takes it on the confirmed state: a block that
-        // jailed its accused or recorded its pair takes it out.
+        // jailed its accused or recorded its pair takes it out. A judgement that could not be made
+        // (`Retry`: the signature verifier unavailable) says nothing against it: it stays, as
+        // the collation keeps a transaction it could not judge.
         let stale: Vec<TransactionId> = match views.confirmed() {
             Some(ledger) => (self.index.evidence().into_iter())
                 .filter(|held| {
@@ -1212,7 +1214,7 @@ impl Pool {
                         ledger,
                         &held.tx,
                     )
-                    .is_err()
+                    .is_err_and(|refusal| refusal.code != PoolCode::Retry)
                 })
                 .map(Pooled::id)
                 .collect(),

@@ -190,7 +190,6 @@ pub(super) fn refusal_before_copy(
         lifted,
         now: ctx.now,
         slot_refusal: None,
-        held_ahead: ctx.held_ahead,
     };
     match judge_rows(&judge, &values, &block.bytes) {
         Err(refusal)
