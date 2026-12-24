@@ -2087,6 +2087,14 @@ the command started a moment before: the command reports them started, then each
 | `RemainAfterExit=yes` | Run on while the service stays active, and are stopped with it. A timer does not start a service that is still active, so a second run never comes: not for a timer |
 | The roles under units of their own (`heartwood service install`, section 14) | Run on: the commands stop and start them through `systemctl`, in their own units, whatever the service that runs the command |
 
+Before anything is stopped, these commands look at the service they run in (their control group in
+`/proc/self/cgroup`, and `systemctl show` of that service). A role they would start under the built-in
+supervisor is refused, with the cure, in a service that ends with the command (`Type=oneshot`, the
+command as its main process, or a service a timer starts) unless it has `KillMode=process` or
+`RemainAfterExit=yes`: `this command runs in the systemd service <unit> (KillMode=control-group): ...:
+set KillMode=process in <unit>, or run the roles under units of their own`. In any other service
+without `KillMode=process`, such as a web terminal's, the role is started with that line as a warning.
+
 ```sh expect="heartwood-testnet-relay" expect="stopped"
 heartwood status --network testnet
 ```

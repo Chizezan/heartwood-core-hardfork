@@ -31,7 +31,9 @@ const BIN: &str = env!("CARGO_BIN_EXE_heartwood");
 /// restarts and result (`show --property=ActiveState,NRestarts,Result`) are `active`, 0 and
 /// `success`, but with a `<unit>.restarts` file, whose count each look raises by one (a node that
 /// ends after its first second and that the manager starts again and again), or a `<unit>.gave-up`
-/// file (`failed`, `start-limit-hit`).
+/// file (`failed`, `start-limit-hit`). How the service a command runs in ends (`show
+/// --property=KillMode,...`) is the text of `caller.show`, `MainPID=self` naming the command that
+/// asks.
 const FAKE_SYSTEMD: &str = r#"#!/bin/sh
 dir="$FAKE_SYSTEMD"
 echo "${0##*/} $*" >> "$dir/calls.log"
@@ -49,6 +51,7 @@ case "${0##*/} $*" in
     else
       printf 'ActiveState=active\nNRestarts=0\nResult=success\n'
     fi ;;
+  *" show --property=KillMode,"*) sed "s/^MainPID=self$/MainPID=$PPID/" "$dir/caller.show" ;;
   *" show "*) echo 4242 ;;
   *" is-active "*)
     if [ -f "$dir/$unit.failed" ]; then echo failed; exit 3; fi
@@ -1887,4 +1890,123 @@ fn start_no_daemon_passes_a_signal_on_to_its_supervisor_and_waits_for_it() {
         assert!(exit.success(), "SIG{signal}: {exit}");
         assert_eq!(home.status("relay"), "stopped", "SIG{signal}");
     }
+}
+
+impl Home {
+    /// The commands of this home run in the systemd service `unit` of the user manager (their
+    /// control group, `HEARTWOOD_TEST_CGROUP`), which the fake systemd says ends as `show` says.
+    fn in_service(&mut self, unit: &str, show: &str) {
+        let fake = self.dir.join("fake-systemd");
+        let cgroup = self.dir.join("cgroup");
+        let path = format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}");
+        fs::write(&cgroup, format!("0::{path}\n")).unwrap();
+        fs::write(fake.join("caller.show"), show).unwrap();
+        self.env
+            .retain(|(name, _)| *name != "HEARTWOOD_TEST_CGROUP");
+        self.env.push(("HEARTWOOD_TEST_CGROUP", cgroup.into()));
+    }
+}
+
+/// How a service that ends with the command it runs says so: `Type=oneshot` (`KillMode=mixed`
+/// too), the command as its main process, or a timer that starts it.
+const ENDS_WITH_THE_COMMAND: [&str; 3] = [
+    "KillMode=mixed\nType=oneshot\nRemainAfterExit=no\nMainPID=0\nTriggeredBy=\n",
+    "KillMode=control-group\nType=exec\nRemainAfterExit=no\nMainPID=self\nTriggeredBy=\n",
+    "KillMode=control-group\nType=simple\nRemainAfterExit=no\nMainPID=1\nTriggeredBy=hw.timer\n",
+];
+
+/// A role started under the built-in supervisor from a systemd service that ends with the command
+/// (a timer's oneshot service, or the command as the service's main process) would be stopped by
+/// systemd a moment after the command said it started, with every process left in the service:
+/// `restart all`, `start all`, `restart` and `start` are refused before anything is stopped, and
+/// the refusal names the cure.
+#[test]
+fn a_supervisor_start_from_a_service_that_ends_with_the_command_is_refused_before_any_change() {
+    let mut home = Home::new("timer-service", "m33");
+    home.fake_systemd();
+    ok(&home.run(&["relay", "start", "-q"]));
+    let relay = home.pid("relay");
+    let cure = "set KillMode=process in hw.service, or run the roles under units of their own";
+    for show in ENDS_WITH_THE_COMMAND {
+        home.in_service("hw.service", show);
+        for verb in [&["restart", "all"][..], &["relay", "restart"]] {
+            let out = home.run(verb);
+            refused(&out, 1, cure);
+            refused(&out, 1, "systemd service hw.service");
+            assert_eq!(
+                (home.status("relay"), home.pid("relay")),
+                ("online".into(), relay)
+            );
+        }
+    }
+    home.env
+        .retain(|(name, _)| *name != "HEARTWOOD_TEST_CGROUP");
+    ok(&home.run(&["relay", "stop", "-q"]));
+    for show in ENDS_WITH_THE_COMMAND {
+        home.in_service("hw.service", show);
+        for verb in [&["start", "all"][..], &["relay", "start"]] {
+            refused(&home.run(verb), 1, cure);
+            assert_eq!(home.status("relay"), "stopped");
+        }
+    }
+}
+
+/// The other side: a service that leaves its processes when it stops (`KillMode=process`) is let
+/// through without a word; any other service (a web terminal's, or one that stays active after its
+/// command, `RemainAfterExit=yes`), and one whose manager does not answer, is let through with one
+/// warning that names the cure; a command outside any service (in a scope) asks nothing.
+#[test]
+fn a_supervisor_start_from_another_service_warns_once_and_one_that_keeps_its_processes_says_nothing()
+ {
+    let mut home = Home::new("other-service", "m34");
+    let fake = home.fake_systemd();
+    let kept =
+        "KillMode=process\nType=oneshot\nRemainAfterExit=no\nMainPID=self\nTriggeredBy=hw.timer\n";
+    home.in_service("hw.service", kept);
+    for verb in [&["relay", "start"][..], &["restart", "all"]] {
+        let out = home.run(verb);
+        ok(&out);
+        assert!(
+            !text(&out.stderr).contains("warning"),
+            "{}",
+            text(&out.stderr)
+        );
+        home.online("relay");
+    }
+    let warning = "warning: this command runs in the systemd service hw.service";
+    let shows = [
+        "KillMode=control-group\nType=simple\nRemainAfterExit=no\nMainPID=1\nTriggeredBy=\n",
+        "KillMode=control-group\nType=oneshot\nRemainAfterExit=yes\nMainPID=0\nTriggeredBy=hw.timer\n",
+        "",
+    ];
+    for show in shows {
+        home.in_service("hw.service", show);
+        let before = home.pid("relay");
+        let out = home.run(&["restart", "all"]);
+        ok(&out);
+        let stderr = text(&out.stderr);
+        assert_eq!(stderr.matches(warning).count(), 1, "{show:?}: {stderr}");
+        assert!(
+            stderr.contains("set KillMode=process in hw.service"),
+            "{stderr}"
+        );
+        home.online("relay");
+        assert_ne!(home.pid("relay"), before);
+    }
+    let cgroup = home.dir.join("cgroup");
+    let scope = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/tmux-spawn-1.scope\n";
+    fs::write(&cgroup, scope).unwrap();
+    let _ = fs::remove_file(fake.join("calls.log"));
+    let out = home.run(&["restart", "all"]);
+    ok(&out);
+    assert!(
+        !text(&out.stderr).contains("warning"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(
+        home.calls().iter().all(|c| !c.contains("KillMode")),
+        "{:?}",
+        home.calls()
+    );
 }

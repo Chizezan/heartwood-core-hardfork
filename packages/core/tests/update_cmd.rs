@@ -3695,3 +3695,74 @@ fn a_closed_reader_never_ends_a_restart_and_the_next_update_names_every_stopped_
     let advice = "start what is stopped with `heartwood start all --token heartwood --network testnet`, and a forger or a core with `heartwood start all --token heartwood --network testnet --forger` only if";
     assert!(stdout.contains(advice), "{stdout}");
 }
+
+/// `command` run in the systemd service `hw.service` of the user manager (its control group,
+/// `HEARTWOOD_TEST_CGROUP`), with a `systemctl` first on `PATH` that says how that service ends:
+/// `show` (`MainPID=self` names the command that asks).
+fn in_service(home: &Home, mut command: Command, show: &str) -> Command {
+    let dir = home.dir.join("caller");
+    fs::create_dir_all(&dir).unwrap();
+    let cgroup = dir.join("cgroup");
+    let path = "/user.slice/user-1000.slice/user@1000.service/app.slice/hw.service";
+    fs::write(&cgroup, format!("0::{path}\n")).unwrap();
+    let said = show.replace("MainPID=self", "MainPID=$PPID");
+    let fake = format!("#!/bin/sh\ncat <<END\n{said}END\n");
+    let systemctl = dir.join("systemctl");
+    fs::write(&systemctl, fake).unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = dir.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    command
+        .env("PATH", path)
+        .env("HEARTWOOD_TEST_CGROUP", cgroup)
+        .env("XDG_RUNTIME_DIR", &home.dir)
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus");
+    command
+}
+
+/// `update --yes --restart` run by a timer's oneshot service, or as a service's main process,
+/// would restart the relay under the supervisor inside that service, which systemd stops a moment
+/// after the update said it restarted: refused before anything stops or is replaced, naming the
+/// cure. With `KillMode=process` in that service, the update goes on and the relay runs on the new
+/// binary.
+#[test]
+fn an_update_from_a_service_that_ends_with_it_is_refused_before_anything_stops() {
+    let home = Home::new("timer-service");
+    home.channel(TAG, -86_400, 180);
+    home.publish(&wrapper(TAG), &home.key);
+    let pass = home.sealed_node_key();
+    home.start("relay", &pass);
+    let (pid, old) = (home.pid("relay"), home.inode(&home.bin()));
+    let ends = [
+        "KillMode=control-group\nType=oneshot\nRemainAfterExit=no\nMainPID=0\nTriggeredBy=hw.timer\n",
+        "KillMode=mixed\nType=exec\nRemainAfterExit=no\nMainPID=self\nTriggeredBy=\n",
+    ];
+    for show in ends {
+        let mut update = in_service(&home, home.updater(&["--yes", "--restart"]), show);
+        let out = update.output().unwrap();
+        refused(&out, 1, "set KillMode=process in hw.service");
+        refused(&out, 1, "nothing was stopped or replaced");
+        assert!(
+            !text(&out.stdout).contains("stopped"),
+            "{}",
+            text(&out.stdout)
+        );
+        assert_eq!(home.inode(&home.bin()), old);
+        assert_eq!(
+            (home.status("relay"), home.pid("relay")),
+            ("online".into(), pid)
+        );
+    }
+    let kept =
+        "KillMode=process\nType=oneshot\nRemainAfterExit=no\nMainPID=0\nTriggeredBy=hw.timer\n";
+    let mut update = in_service(&home, home.updater(&["--yes", "--restart"]), kept);
+    let stdout = ok(&update.output().unwrap());
+    assert!(
+        stdout.contains("started heartwood-testnet-relay"),
+        "{stdout}"
+    );
+    assert_eq!(fs::read_to_string(home.bin()).unwrap(), wrapper(TAG));
+    assert_eq!(home.status("relay"), "online");
+    assert_ne!(home.pid("relay"), pid);
+}

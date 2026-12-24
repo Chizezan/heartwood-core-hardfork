@@ -594,6 +594,95 @@ pub fn start_through_unit(
     Ok(true)
 }
 
+/// The systemd service this command runs in, read from its control group (`cgroup`, the text of
+/// `/proc/self/cgroup`): the first unit of the path below its slices (and below a user manager's
+/// own `user@<uid>.service`, whose units are the user manager's), when that unit is a service.
+/// `None` in a scope (a login session, a terminal multiplexer), outside systemd, and for a text
+/// that does not read.
+pub fn caller_service(cgroup: &str) -> Option<UnitNode> {
+    let path = cgroup.lines().find_map(|line| {
+        let (_, rest) = line.split_once(':')?;
+        let (controllers, path) = rest.split_once(':')?;
+        matches!(controllers, "" | "name=systemd").then_some(path)
+    })?;
+    let mut scope = Scope::System;
+    let mut parts = path
+        .split('/')
+        .filter(|p| !p.is_empty() && !p.ends_with(".slice"));
+    let mut unit = parts.next()?;
+    if unit.starts_with("user@") && unit.ends_with(".service") {
+        (scope, unit) = (Scope::User, parts.next()?);
+    }
+    let unit = unit.to_owned();
+    unit.ends_with(".service").then_some(UnitNode {
+        unit,
+        scope,
+        file: None,
+        enabled: None,
+    })
+}
+
+impl UnitNode {
+    /// What becomes of a supervisor this command (`pid`) starts inside this service, the service
+    /// it runs in ([`caller_service`]): systemd stops every process left in a service when the
+    /// service stops, unless its `KillMode` is `process` (or `none`), which says nothing (`Ok(None)`).
+    /// A service that ends with this command is refused (`Err`): `Type=oneshot`, this command its
+    /// main process, or a timer that starts it, without `RemainAfterExit=yes`. Any other service,
+    /// and one whose manager does not answer, is a warning (`Ok(Some)`). Each names the cure.
+    pub fn stops_supervisor(&self, pid: u32) -> Result<Option<String>, String> {
+        let names = [
+            "KillMode",
+            "Type",
+            "RemainAfterExit",
+            "MainPID",
+            "TriggeredBy",
+        ];
+        let unit = &self.unit;
+        let cure = format!(
+            "set KillMode=process in {unit}, or run the roles under units of their own (`heartwood service install`)"
+        );
+        let said = format!("this command runs in the systemd service {unit}");
+        let Some(values) = self.show(&names).filter(|v| v.contains_key("KillMode")) else {
+            let why = "its manager does not say how it ends, and systemd stops every process left in a service when it stops";
+            return Ok(Some(format!("{said}: {why}: {cure}")));
+        };
+        let value = |name: &str| values.get(name).map_or("", String::as_str);
+        let mode = value("KillMode");
+        if matches!(mode, "process" | "none") {
+            return Ok(None);
+        }
+        let timer = value("TriggeredBy")
+            .split_whitespace()
+            .any(|u| u.ends_with(".timer"));
+        let main = value("MainPID") == pid.to_string();
+        let ends =
+            (value("Type") == "oneshot" || main || timer) && value("RemainAfterExit") != "yes";
+        let said = format!(
+            "{said} (KillMode={mode}): systemd stops every process left in it when it stops, the supervisor of each role started here too"
+        );
+        match ends {
+            true => Err(format!("{said}, and it stops as this command ends: {cure}")),
+            false => Ok(Some(format!("{said}: {cure}"))),
+        }
+    }
+}
+
+/// Refuse a role this command starts under the built-in supervisor from a service that would stop
+/// it ([`UnitNode::stops_supervisor`] of the service named by `cgroup`, the text of
+/// `/proc/self/cgroup`); its warning is said once a command, on standard error.
+pub fn check_caller(cgroup: &str) -> Result<(), String> {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(unit) = caller_service(cgroup) else {
+        return Ok(());
+    };
+    if let Some(line) = unit.stops_supervisor(std::process::id())?
+        && !WARNED.swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        warn(line);
+    }
+    Ok(())
+}
+
 /// `warning: <line>` on standard error; a terminal that closed is no error.
 fn warn(line: String) {
     use std::io::Write;
@@ -679,5 +768,28 @@ mod tests {
         );
         assert!(NO_SESSION.contains("loginctl enable-linger"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_service_a_command_runs_in_is_the_first_unit_below_the_slices_and_the_user_manager() {
+        let unit = |text: &str| caller_service(text).map(|u| (u.unit, u.scope));
+        let user = "/user.slice/user-1000.slice/user@1000.service";
+        let timer = format!("0::{user}/app.slice/hw.service\n");
+        assert_eq!(unit(&timer), Some(("hw.service".into(), Scope::User)));
+        let system = "12:pids:/system.slice/x.service\n0::/system.slice/hw.service/payload\n";
+        assert_eq!(unit(system), Some(("hw.service".into(), Scope::System)));
+        let hybrid = "1:name=systemd:/system.slice/hw.service\n";
+        assert_eq!(unit(hybrid), Some(("hw.service".into(), Scope::System)));
+        for outside in [
+            format!("0::{user}/app.slice/tmux-spawn-1.scope\n"),
+            format!("0::{user}/init.scope\n"),
+            format!("0::{user}\n"),
+            "0::/user.slice/user-1000.slice/session-3.scope\n".into(),
+            "0::/\n".into(),
+            "12:pids:/system.slice/hw.service\n".into(),
+            String::new(),
+        ] {
+            assert_eq!(unit(&outside), None, "{outside:?}");
+        }
     }
 }

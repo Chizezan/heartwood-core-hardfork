@@ -149,6 +149,7 @@ impl Lifecycle for Ops {
             unit.check(instance, "start")?;
             return super::check_record(instance).map_err(refused);
         }
+        super::check_caller(instance)?;
         let argv = self.argv(instance)?;
         let flag = match instance.role {
             Role::Forger | Role::Core => "--passphrase-file",
