@@ -12,7 +12,8 @@
 //! - **Before anything stops.** Each chosen role's restart must run the file being replaced: the
 //!   program its supervisor recorded, or its unit's `ExecStart` program as systemd runs it, its
 //!   drop-ins included ([`check_program`], [`unit_exec_start`]).
-//!   Otherwise the restart would start the old file, and the update is refused.
+//!   Otherwise the restart would start the old file, and the update is refused. So is a unit whose
+//!   files changed since systemd read them (`NeedDaemonReload=yes`, [`restart_argv`]).
 //! - **Order** ([`execute`]): stop the forgers, the indexers, then the relays and cores, each
 //!   confirmed by its locks; replace the binary; start the relays and cores, each checked to run the
 //!   new file ([`runs_new_file`], which never reads a node's `/proc/<pid>/exe`); wait for their sync when a forger follows; start the indexers and the
@@ -422,6 +423,8 @@ pub fn execute(
 }
 
 /// The actual command of a unit, or the supervisor command with the requested passphrase file.
+/// Refused for a unit whose files changed since its manager read them
+/// ([`crate::systemctl::UnitNode::needs_reload`]): they do not say what it runs.
 pub fn restart_argv(
     instance: &Instance,
     file: Option<&Path>,
@@ -435,6 +438,16 @@ pub fn restart_argv(
             .file
             .as_ref()
             .ok_or_else(|| refused(format!("the file of its unit {} is not found", unit.unit)))?;
+        if unit.needs_reload() {
+            let reload = match unit.scope {
+                crate::supervisor::manager::Scope::User => "systemctl --user daemon-reload",
+                crate::supervisor::manager::Scope::System => "sudo systemctl daemon-reload",
+            };
+            return Err(refused(format!(
+                "the files of its unit {} changed since systemd read them (NeedDaemonReload=yes): run `{reload}` and try again",
+                unit.unit
+            )));
+        }
         let argv = unit_exec_start(file, &unit.drop_in_paths()).map_err(refused)?;
         return Ok(argv.into_iter().map(Into::into).collect());
     }

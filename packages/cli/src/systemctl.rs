@@ -347,6 +347,14 @@ impl UnitNode {
         )
     }
 
+    /// Whether the manager says this unit's files changed since it read them
+    /// (`NeedDaemonReload=yes`): it then runs what they no longer say. `false` when it does not
+    /// answer.
+    pub fn needs_reload(&self) -> bool {
+        let values = self.show(&["NeedDaemonReload"]).unwrap_or_default();
+        values.get("NeedDaemonReload").is_some_and(|v| v == "yes")
+    }
+
     /// The unit's main process and when it started, in microseconds on the monotonic clock
     /// (`MainPID`, `ExecMainStartTimestampMonotonic`), as the manager reports them; `None` when it
     /// names no main process or no start.

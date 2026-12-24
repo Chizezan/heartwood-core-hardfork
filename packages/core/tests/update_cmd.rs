@@ -1951,8 +1951,10 @@ fn an_update_restarts_a_node_hidden_where_proc_is_mounted_hidepid() {
 /// waits for it to end; `is-active` says `active` while the main process runs; `show` gives the main
 /// process, when it started on the monotonic clock (read just before it is started), and the
 /// unit's state and count of restarts. Every call is logged. An `early` file makes the start
-/// reported a second after boot (before any replacement), and a `crashing` file makes every look at
-/// the unit's state count one more restart, as for a node the manager starts again and again.
+/// reported a second after boot (before any replacement), a `crashing` file makes every look at
+/// the unit's state count one more restart, as for a node the manager starts again and again, and a
+/// `reload` file makes the manager say that the unit's files changed since it read them
+/// (`NeedDaemonReload=yes`).
 const UNIT_STAND_IN: &str = r#"#!/bin/sh
 dir="$FAKE_SYSTEMD"
 echo "systemctl $*" >> "$dir/calls.log"
@@ -1999,6 +2001,8 @@ case "$verb" in
         [ -f "$dir/early" ] && at=1000000
         printf 'MainPID=%s\nExecMainStartTimestampMonotonic=%s\n' "${pid:-0}" "$at" ;;
       *--property=MainPID*) echo "${pid:-0}" ;;
+      *--property=NeedDaemonReload*)
+        if [ -f "$dir/reload" ]; then echo NeedDaemonReload=yes; else echo NeedDaemonReload=no; fi ;;
       *--property=ActiveState,NRestarts,Result*)
         n=$(cat "$dir/$unit.restarts" 2>/dev/null || echo 0)
         [ -f "$dir/crashing" ] && n=$((n + 1)) && echo "$n" > "$dir/$unit.restarts"
@@ -3764,5 +3768,88 @@ fn an_update_from_a_service_that_ends_with_it_is_refused_before_anything_stops()
     );
     assert_eq!(fs::read_to_string(home.bin()).unwrap(), wrapper(TAG));
     assert_eq!(home.status("relay"), "online");
+    assert_ne!(home.pid("relay"), pid);
+}
+
+/// A drop-in of the relay's unit that resets `ExecStart=` and runs the same program with an
+/// argument the new release no longer accepts: the update hands the new binary the unit's command
+/// line as systemd runs it, the drop-in included, and is refused before anything stops. A unit whose
+/// files changed since systemd read them (`NeedDaemonReload=yes`) runs what the files no longer say:
+/// refused before anything stops, with the command that reloads them. The other side: the drop-in
+/// without that argument, the unit read again, is let through and the relay runs on the new binary.
+#[test]
+fn a_drop_in_argument_the_new_binary_refuses_and_a_unit_to_reload_are_refused_before_any_stop() {
+    let home = Home::new("drop-in-argument");
+    home.channel(TAG, -86_400, 180);
+    let parse = r#"case " $* " in *" --old-flag "*) echo "error: unexpected argument '--old-flag' found" >&2; exit 2 ;; esac"#;
+    let release = script_of(env!("CARGO_PKG_VERSION"), TAG, "none", parse);
+    let release = release.replace(
+        "*) echo \"new heartwood $*\" ;;",
+        &format!("*) exec '{BIN}' \"$@\" ;;"),
+    );
+    assert!(release.contains("exec"), "{release}");
+    home.publish(&release, &home.key);
+    let pass = home.sealed_node_key();
+    install_relay_unit(&home, &pass);
+    let units = unit_stand_in(&home);
+    let _roles = UnitRoles(&home, &units);
+    let start = home.command(&["relay", "start", "--network", "testnet"]);
+    ok(&under_units(start, &units).output().unwrap());
+    let unit = home
+        .dir
+        .join("config/systemd/user/heartwood-testnet-relay.service");
+    let text_of_unit = fs::read_to_string(&unit).unwrap();
+    let line = text_of_unit.lines().find(|l| l.starts_with("ExecStart="));
+    let line = line.unwrap().to_owned();
+    let drop_ins = home
+        .dir
+        .join("config/systemd/user/heartwood-testnet-relay.service.d");
+    fs::create_dir_all(&drop_ins).unwrap();
+    let drop_in = drop_ins.join("override.conf");
+    fs::write(
+        &drop_in,
+        format!("[Service]\nExecStart=\n{line} --old-flag\n"),
+    )
+    .unwrap();
+    let (pid, old) = (home.pid("relay"), home.inode(&home.bin()));
+    let update = || {
+        let out = under_units(home.updater(&["--yes", "--restart"]), &units).output();
+        out.unwrap()
+    };
+    let out = update();
+    refused(
+        &out,
+        1,
+        "heartwood-testnet-relay: the new binary refuses its command line",
+    );
+    refused(&out, 1, "unexpected argument '--old-flag'");
+    let unchanged = |out: &Output| {
+        assert!(
+            !text(&out.stdout).contains("stopped"),
+            "{}",
+            text(&out.stdout)
+        );
+        assert_eq!(home.inode(&home.bin()), old);
+        let row = (home.status("relay"), home.pid("relay"));
+        assert_eq!(row, ("online (systemd)".into(), pid));
+    };
+    unchanged(&out);
+    fs::write(&drop_in, format!("[Service]\nExecStart=\n{line}\n")).unwrap();
+    fs::write(units.join("reload"), "").unwrap();
+    let out = update();
+    refused(&out, 1, "NeedDaemonReload=yes");
+    refused(
+        &out,
+        1,
+        "run `systemctl --user daemon-reload` and try again",
+    );
+    unchanged(&out);
+    fs::remove_file(units.join("reload")).unwrap();
+    let stdout = ok(&update());
+    assert!(
+        stdout.contains("started heartwood-testnet-relay"),
+        "{stdout}"
+    );
+    assert_eq!(fs::read_to_string(home.bin()).unwrap(), release);
     assert_ne!(home.pid("relay"), pid);
 }

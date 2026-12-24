@@ -2456,8 +2456,11 @@ heartwood update --network testnet --reinstall             download, check and i
    empty `ExecStart=` clears the lines before it, and more than one line left is refused). Otherwise
    the update is refused:
    `<name>: runs <path>, not <file>: restart would start the old file` (install the unit again from the
-   binary at its permanent place, section 14). Its start checks, the keys included, must pass, and
-   the new binary must accept its command line (a flag a release removed or renamed is refused here).
+   binary at its permanent place, section 14). A unit whose files changed since systemd read them
+   (`NeedDaemonReload=yes`, a drop-in written by hand) is refused too, with the `daemon-reload` command
+   to run first. Its start checks, the keys included, must pass, and the new binary must accept its
+   command line as systemd runs it, drop-ins included (a flag a release removed or renamed is refused
+   here).
    A forger or a relay with sealed keys needs a passphrase file in its recorded command line, a
    `--passphrase-file` or `--relay-passphrase-file` given to `update`, or a terminal. A node run with
    `run` in a terminal, or under a system unit when you are not root, is refused, as its own `restart`
