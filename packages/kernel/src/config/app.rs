@@ -208,7 +208,10 @@ fn refuse_old_packages(plugins: &[PluginEntry]) -> Result<(), AppConfigError> {
 /// role that reads it, as an unknown package).
 fn refuse_twice(profile: &'static str, plugins: &[PluginEntry]) -> Result<(), AppConfigError> {
     let mut seen = std::collections::BTreeSet::new();
-    let named = plugins.iter().map(|p| p.package.as_str()).filter(|p| !p.is_empty());
+    let named = plugins
+        .iter()
+        .map(|p| p.package.as_str())
+        .filter(|p| !p.is_empty());
     match named.into_iter().find(|package| !seen.insert(*package)) {
         Some(package) => Err(AppConfigError::Twice {
             profile,

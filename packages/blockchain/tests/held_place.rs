@@ -55,9 +55,7 @@ fn hand(handle: &NodeHandle, bytes: &[u8]) {
     let block = IncomingBlock {
         bytes: bytes.to_vec(),
     };
-    handle
-        .handle_incoming_block(block, false)
-        .expect("queued");
+    handle.handle_incoming_block(block, false).expect("queued");
     settle(handle);
 }
 
@@ -118,7 +116,9 @@ fn an_early_block_that_follows_the_tip_keeps_its_place_behind_unjudged_blocks_of
 
     release(&handle, &clock, slot_start);
     let status = handle.status().expect("a status");
-    let id = decode_block(&honest, |v, _| v == 1, true).expect("a block").id;
+    let id = decode_block(&honest, |v, _| v == 1, true)
+        .expect("a block")
+        .id;
     assert_eq!(status.height, 2, "the honest block was kept and applied");
     assert_eq!(status.id, id);
     drop(handle);

@@ -540,7 +540,11 @@ mod tests {
             queue.next_for(ip6(1, 2)),
             Some(vec![vec![3; 10], vec![4; 10]])
         );
-        assert_eq!(queue.next_for(ip6(1, 3)), None, "two requests in the window");
+        assert_eq!(
+            queue.next_for(ip6(1, 3)),
+            None,
+            "two requests in the window"
+        );
         // Another /64 has a cursor and a window of its own; an IPv4 address is its own source.
         assert_eq!(queue.next_for(ip6(2, 1)).map(|b| b.len()), Some(2));
         assert_eq!(queue.next_for(ip(1)).map(|b| b.len()), Some(2));

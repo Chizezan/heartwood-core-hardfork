@@ -513,6 +513,7 @@ impl<R: ChainRules, P: BlockProcess> Runtime<R, P> {
                     anchor,
                     checkpoint,
                     hold: activations.as_deref(),
+                    held_ahead: None,
                 };
                 for queued in &blocks {
                     let now = now_secs(clock.as_ref(), *epoch_seconds);

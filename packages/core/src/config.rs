@@ -1368,7 +1368,9 @@ mod tests {
         let path = tree.config().join("app.json");
         let mut app: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let forger = |options: Value| json!({"package": "heartwood-forger", "options": options});
-        let plugins = app["forger"]["plugins"].as_array_mut().expect("the forger's plugins");
+        let plugins = app["forger"]["plugins"]
+            .as_array_mut()
+            .expect("the forger's plugins");
         plugins.push(forger(json!({})));
         plugins.push(forger(json!({"delay": 0})));
         fs::write(&path, app.to_string()).unwrap();
@@ -1377,7 +1379,9 @@ mod tests {
         assert!(refused.contains(line), "{refused}");
         // The relay and the core do not run that profile, and are stopped all the same.
         for role in [Role::Relay, Role::Core] {
-            let error = role_of(&tree, "devnet", role).err().expect("refused");
+            let Err(error) = role_of(&tree, "devnet", role) else {
+                panic!("{role:?} was not refused");
+            };
             assert!(error.to_string().contains(line), "{role:?}: {error}");
         }
     }

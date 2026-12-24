@@ -11,7 +11,7 @@
 //! - Each request ends within a total time, whatever the site does: [`HEAD_DEADLINE`] from the
 //!   connection to the end of the answer's headers, then the time [`body_deadline`] gives the body
 //!   by its `Content-Length` (a line of [`SLOWEST_LINE`] bytes a second meets it). Between two
-//!   reads the site may stay silent for at most [`READ_TIMEOUT`]. A download that ends so ends the
+//!   reads the site may stay silent for at most 30 seconds. A download that ends so ends the
 //!   update before anything is stopped, and the update's lock is released with it.
 
 use std::io::{Cursor, Read};
@@ -355,7 +355,8 @@ mod tests {
         })
     }
 
-    const URL: &str = "https://github.com/iceroot-network/heartwood-core/releases/download/v1/SHA256SUMS";
+    const URL: &str =
+        "https://github.com/iceroot-network/heartwood-core/releases/download/v1/SHA256SUMS";
 
     #[tokio::test(start_paused = true)]
     async fn a_body_that_trickles_in_is_ended_by_its_total_time() {
@@ -370,7 +371,11 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("--release-dir"), "{error}");
-        assert!(started.elapsed() <= Duration::from_secs(61), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() <= Duration::from_secs(61),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -379,8 +384,15 @@ mod tests {
         let connect = trickle(first, b"x".to_vec(), Duration::from_secs(20), 10_000);
         let started = tokio::time::Instant::now();
         let error = get(&connect, URL).await.expect_err("too slow");
-        assert!(error.contains("the answer did not come within 60 s"), "{error}");
-        assert!(started.elapsed() <= Duration::from_secs(60), "{:?}", started.elapsed());
+        assert!(
+            error.contains("the answer did not come within 60 s"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() <= Duration::from_secs(60),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test(start_paused = true)]

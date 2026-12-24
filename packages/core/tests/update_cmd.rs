@@ -486,7 +486,11 @@ fn internal_parse_argv_refuses_a_start_whose_app_json_lists_a_package_twice() {
         command.output().unwrap()
     };
     let out = parse();
-    refused(&out, 2, "app.json lists heartwood-p2p twice in its relay profile");
+    refused(
+        &out,
+        2,
+        "app.json lists heartwood-p2p twice in its relay profile",
+    );
     let stderr = text(&out.stderr);
     assert!(stderr.contains("keep one of the two entries"), "{stderr}");
     assert!(stderr.contains("run the update again"), "{stderr}");

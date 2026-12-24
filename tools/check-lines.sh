@@ -604,7 +604,9 @@ CHECKS=(
     # or the flag that replaces them; it measures 2,806.
     # heartwood-kernel goes from 2,850 to 2,900 for the clock's monotonic reading (#225), which a step of the wall clock
     # does not move, and the test clock's step; it measures 2,866, nothing trimmed.
-    "heartwood-kernel:packages/kernel/src:2900"
+    # heartwood-kernel goes from 2,900 to 2,950 for the refusal of a package listed twice in a profile of app.json (#305);
+    # it measures 2,915, nothing trimmed.
+    "heartwood-kernel:packages/kernel/src:2950"
     "heartwood-kernel utils:packages/kernel/src/utils:400"
     # heartwood-logger goes from 500 to 600 for the size limit of the live file with its bounded retries of a failed rotation and
     # the discard of a file that cannot be rotated; it measures 578 against 499 before.
@@ -852,6 +854,8 @@ CHECKS=(
     # merged with dev, nothing trimmed.
     # heartwood-blockchain goes from 13,100 to 13,150 for the fixes joined in one tree: the take-in's judgement before
     # the copy beside the finality proof across a key update; together it measures 13,126, nothing trimmed.
+    # heartwood-blockchain goes from 12,800 to 12,850 for the place of a judged early block among the held blocks (#306);
+    # it measures 12,834, nothing trimmed.
     "heartwood-blockchain:packages/blockchain/src !packages/blockchain/src/difftest.rs:13150"
     "heartwood-blockchain storage and restart:packages/blockchain/src/commit.rs packages/blockchain/src/rows.rs packages/blockchain/src/restore.rs packages/blockchain/src/milestones.rs packages/blockchain/src/online.rs:"
     "heartwood-blockchain processor:packages/blockchain/src/processor:1200"
@@ -1145,6 +1149,9 @@ CHECKS=(
     # warning and the doctor's figure of what the connection limits need; it measures 14,314, nothing trimmed.
     # heartwood-core goes from 14,350 to 14,400 for the fixes joined in one tree: the open-files limit at a role's start
     # beside the node key refusal and the start, update and indexer fixes; together it measures 14,390, nothing trimmed.
+    # heartwood-core goes from 14,300 to 14,400 for the total time of the update download (#307), the announcements keyed
+    # by a peer's source (#308) and the update's check of an app.json that lists a package twice (#305); it measures
+    # 14,368, nothing trimmed.
     "heartwood-core:packages/core/src !packages/core/src/harness.rs !packages/core/src/selftest_seams.rs:14400"
     "heartwood-core test support (difftest only):packages/core/src/harness.rs packages/core/src/selftest_seams.rs:"
     # The secret memory crate (new): 280 measured; the one unsafe file is listed apart.
