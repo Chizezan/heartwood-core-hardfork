@@ -425,11 +425,9 @@ fn unconfirmed(error: &dyn std::any::Any) -> bool {
 /// it ([`systemctl::check_caller`]), before anything is stopped. Test seam (feature
 /// `test-program`): `HEARTWOOD_TEST_CGROUP` names the file read for `/proc/self/cgroup`.
 pub(crate) fn check_caller(instance: &Instance) -> Result<(), ProcessError> {
+    let file = PathBuf::from("/proc/self/cgroup");
     #[cfg(feature = "test-program")]
-    let seam = std::env::var_os("HEARTWOOD_TEST_CGROUP").map(PathBuf::from);
-    #[cfg(not(feature = "test-program"))]
-    let seam = None;
-    let file = seam.unwrap_or_else(|| PathBuf::from("/proc/self/cgroup"));
+    let file = std::env::var_os("HEARTWOOD_TEST_CGROUP").map_or(file, PathBuf::from);
     let cgroup = std::fs::read_to_string(file).unwrap_or_default();
     systemctl::check_caller(&cgroup).map_err(|reason| ProcessError::Refused {
         name: instance.name(),
