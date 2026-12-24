@@ -1173,6 +1173,9 @@ CHECKS=(
     # trimmed.
     # heartwood-update goes from 1,550 to 1,600 for the fixes joined in one tree: the channel record beside the
     # reinstall and the broken-off rollback; together it measures 1,572, nothing trimmed.
+    # heartwood-update goes from 1,550 to 1,600 for the copy of the new binary made before anything stops (write_beside,
+    # install_written) and the earlier record kept under a second name for an undo that needs no room on the disk; it
+    # measures 1,589, nothing trimmed.
     "heartwood-update:packages/update/src:1600"
     # The start check of the key file and the holder of a node key's seed take heartwood-forger from
     # 4,000 to 4,150 (3,991 before, 4,113); nothing trimmed.

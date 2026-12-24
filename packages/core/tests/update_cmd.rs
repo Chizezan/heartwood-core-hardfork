@@ -1735,6 +1735,61 @@ fn a_relay_that_does_not_come_up_on_the_new_binary_is_rolled_back_and_started_ag
     assert_eq!(home.status("relay"), "online");
 }
 
+/// The copy of the new binary beside the old one is made before anything stops: one that cannot
+/// be made (here its name is taken, as a full disk refuses it) is refused with the relay running on.
+#[test]
+fn a_copy_of_the_new_binary_that_cannot_be_made_is_refused_before_anything_stops() {
+    let home = Home::new("copy-before-stop");
+    home.good_release();
+    let pass = home.sealed_node_key();
+    home.start("relay", &pass);
+    let (old, pid) = (home.inode(&home.bin()), home.pid("relay"));
+    let mut update = home.updater(&["--yes", "--restart-relay"]);
+    // Run by the update at its question: `$PPID` is the update's process.
+    update.env(
+        "HEARTWOOD_TEST_AT_QUESTION",
+        "mkdir bin/.heartwood.new.$PPID",
+    );
+    let out = update.output().unwrap();
+    refused(&out, 1, "nothing was stopped");
+    let stdout = text(&out.stdout);
+    assert!(
+        !stdout.contains("stopped heartwood-testnet-relay"),
+        "{stdout}"
+    );
+    assert_eq!(home.inode(&home.bin()), old);
+    assert!(!home.dir.join("bin/heartwood.prev").exists());
+    assert_eq!(
+        (home.status("relay"), home.pid("relay")),
+        ("online".into(), pid)
+    );
+}
+
+/// The staged files are removed before the new binary is put in place, so that their room is free
+/// for the swap and the start: when the new binary first runs, they are gone.
+#[test]
+fn the_staged_files_are_gone_when_the_new_binary_first_runs() {
+    let home = Home::new("staged-gone");
+    home.channel(TAG, -86_400, 180);
+    let (staged, seen) = (home.update_dir().join(TAG), home.dir.join("seen"));
+    let (staged, seen) = (staged.display(), seen.display());
+    let look = format!("if [ -e '{staged}' ]; then echo there; else echo gone; fi >> '{seen}'");
+    let binary = script(TAG, "none").replace("echo \"new heartwood $*\"", &look);
+    assert_ne!(binary, script(TAG, "none"));
+    home.publish(&binary, &home.key);
+    let pass = home.sealed_node_key();
+    home.start("relay", &pass);
+    // The new binary cannot supervise a relay: the update is undone, after it ran.
+    let out = home.update(&["--yes", "--restart-relay"]);
+    refused(&out, 1, "rolled back to the previous binary");
+    let seen = fs::read_to_string(home.dir.join("seen")).unwrap();
+    assert!(
+        !seen.is_empty() && seen.lines().all(|l| l == "gone"),
+        "{seen}"
+    );
+    assert!(!home.update_dir().join(TAG).exists());
+}
+
 /// The position of `line` in `stdout`, which must hold it.
 fn at(stdout: &str, line: &str) -> usize {
     let found = stdout.find(line);

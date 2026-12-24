@@ -2583,17 +2583,22 @@ that does not run (`<name> is not running: update leaves it stopped`), also when
 `up to date`.
 
 **The replacement** is atomic: the new file is written beside the old one (`.heartwood.new.<pid>`,
-mode 0755) and synced; the old file is kept as `heartwood.prev` in the same directory (a hard link,
+mode 0755) and synced before anything is stopped, so that a disk without room for it refuses the
+update with the roles running on (`the binary was not replaced: ...: nothing was stopped`). The
+downloaded files in `<binary>.d/update/<tag>/` are removed just before the swap, so their room is
+free for it and for the starts. The old file is kept as `heartwood.prev` in the same directory (a hard link,
 so a process still running from it is untouched, or a copy). All profiles using this binary share
 `<binary>.d/update/installed.json`, which records the installed tag, the previous tag, the SHA-256
 of both files and the time. The updater then renames the new file over the path. If preparation
 fails before that rename, the earlier rollback file and record stay available; after it, they are
-kept aside (`.heartwood.saved.<pid>`) until the run ends, and a failed restart that puts
-`heartwood.prev` back puts them back too, so `heartwood update --rollback` then still brings back
-the release before. Unit files that
+kept aside (`.heartwood.saved.<pid>`, and `.installed.json.saved.<pid>` beside the record, both
+second names of the same files) until the run ends, and a failed restart that puts
+`heartwood.prev` back puts them back too, by renames that need no room on the disk, so
+`heartwood update --rollback` then still brings back the release before. Unit files that
 name the path need no change. An update stopped before its end (a kill, a power loss) can leave
 temporary files named after its process beside the binary (`.heartwood.new.<pid>`,
-`.heartwood.prev.<pid>`, `.heartwood.saved.<pid>` and the like). The next `heartwood update`
+`.heartwood.prev.<pid>`, `.heartwood.saved.<pid>` and the like, and `.installed.json.saved.<pid>`
+beside the record). The next `heartwood update`
 removes them under its lock before it writes anything. A `.heartwood.saved.<pid>` is the
 `heartwood.prev` that the stopped update had set aside: when it, and not `heartwood.prev`, is the
 previous binary that `installed.json` names, it is put back as `heartwood.prev`.

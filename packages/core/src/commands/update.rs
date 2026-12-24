@@ -257,7 +257,8 @@ impl Run {
                 let named = u.restart_relay || u.restart_forger || u.restart_core;
                 if u.restart || named || u.restart_indexer {
                     let index = index_schema(&output(&self.target, &["version", "--verbose"])?);
-                    self.restart(&self.target, index, &|| Ok(()), &|| Ok(()), say)?;
+                    let none = || Ok::<(), String>(());
+                    self.restart(&self.target, index, &none, &none, &none, say)?;
                 } else {
                     self.name_stopped(&[], &[], say);
                 }
@@ -361,19 +362,32 @@ impl Run {
         ));
         let dir = self.update_dir();
         let target = &self.target;
+        let request = || InstallRequest {
+            target,
+            staged: binary,
+            update_dir: &dir,
+            tag,
+            previous_tag: from,
+            now: now(),
+        };
+        // The copy beside the binary is made before anything stops: a disk without room for it
+        // refuses the update with the roles running on.
+        let new = std::cell::RefCell::new(None);
+        let write = || {
+            let file = swap::write_beside(&request());
+            let refused = |e| format!("the binary was not replaced: {e}: nothing was stopped");
+            *new.borrow_mut() = Some(file.map_err(refused)?);
+            Ok(())
+        };
         // The earlier `heartwood.prev` and record are kept until the run ends, so that undoing a
         // failed restart puts them back too and `update --rollback` still works.
         let swapped = std::cell::RefCell::new(None);
         let swap_in = || {
-            let request = InstallRequest {
-                target,
-                staged: binary,
-                update_dir: &dir,
-                tag,
-                previous_tag: from,
-                now: now(),
-            };
-            let done = swap::install_keeping(&request, KeepOld::LinkOrCopy);
+            // The offer that runs the staged binary is over: the staged files make room for the swap.
+            let _ = staged.staging.remove();
+            let new = new.borrow();
+            let new = new.as_ref().ok_or("the new binary was not written")?;
+            let done = swap::install_written(&request(), KeepOld::LinkOrCopy, new);
             done.map(|i| *swapped.borrow_mut() = Some(i))
                 .map_err(message)
         };
@@ -381,7 +395,8 @@ impl Run {
             Some(swapped) => swapped.put_back(&dir).map_err(message),
             None => Err("the binary was not replaced".to_owned()),
         };
-        let restarted = self.restart(binary, index_schema(&text), &swap_in, &swap_back, say)?;
+        let index = index_schema(&text);
+        let restarted = self.restart(binary, index, &write, &swap_in, &swap_back, say)?;
         say(format!("installed {tag} at {}", self.target.display()));
         self.print_json(&format!(
             r#"{{"installed":"{tag}","previous":"{installed}","restarted":{restarted:?}}}"#
@@ -475,7 +490,8 @@ impl Run {
             Some(kept) => kept.put_back(&dir).map_err(message),
             None => Err("the binary was not replaced".to_owned()),
         };
-        let restarted = self.restart(&prev, index_schema(&text), &swap_in, &swap_back, say)?;
+        let index = index_schema(&text);
+        let restarted = self.restart(&prev, index, &|| Ok(()), &swap_in, &swap_back, say)?;
         let target = self.target.display();
         say(format!("rolled back to {back} at {target}"));
         self.print_json(&format!(
@@ -485,11 +501,13 @@ impl Run {
     }
 
     /// The roles to restart, their pre-flights against the binary `new` (which reads index schema
-    /// `index`), the question, and the restart around `swap_in`; the names of the roles restarted.
+    /// `index`), the question, `ready` (what is made before anything stops), and the restart around
+    /// `swap_in`; the names of the roles restarted.
     fn restart(
         &self,
         new: &Path,
         index: u32,
+        ready: &dyn Fn() -> Result<(), String>,
         swap_in: &dyn Fn() -> Result<(), String>,
         swap_back: &dyn Fn() -> Result<(), String>,
         say: &mut dyn FnMut(String),
@@ -577,6 +595,7 @@ impl Run {
         if let Some(line) = std::env::var_os("HEARTWOOD_TEST_AT_QUESTION") {
             let _ = Command::new("sh").arg("-c").arg(line).status();
         }
+        ready()?;
         let prepare = || {
             for profile in &self.profiles {
                 retire_copies(profile)?;
