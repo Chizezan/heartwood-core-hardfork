@@ -84,6 +84,10 @@ pub struct Snapshot<'a> {
     pub connection: &'a Connection,
     /// The indexed tip the transaction sees, none for an empty index.
     pub tip: Option<Tip>,
+    /// When the read's time ends ([`READ_BUDGET`]), none when it lies beyond the clock. SQLite's
+    /// guard counts the steps of one statement at a time, so a walk of many short statements looks
+    /// at this between them.
+    pub deadline: Option<Instant>,
 }
 
 /// Refuse an incompatible history before opening the node's writable chain store.
@@ -349,6 +353,7 @@ impl Reader {
         let snapshot = Snapshot {
             connection: &transaction,
             tip,
+            deadline: started.checked_add(budget),
         };
         read(&snapshot).map(Some)
     }
