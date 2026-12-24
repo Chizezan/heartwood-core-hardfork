@@ -856,7 +856,10 @@ CHECKS=(
     # the copy beside the finality proof across a key update; together it measures 13,126, nothing trimmed.
     # heartwood-blockchain goes from 12,800 to 12,850 for the place of a judged early block among the held blocks (#306);
     # it measures 12,834, nothing trimmed.
-    "heartwood-blockchain:packages/blockchain/src !packages/blockchain/src/difftest.rs:13150"
+    # heartwood-blockchain goes from 13,150 to 13,200 for the fixes of 0.2.3 joined with 0.2.2 in one tree: the place
+    # of a judged early block among the held blocks beside the take-in's judgement before the copy; together it
+    # measures 13,189, nothing trimmed.
+    "heartwood-blockchain:packages/blockchain/src !packages/blockchain/src/difftest.rs:13200"
     "heartwood-blockchain storage and restart:packages/blockchain/src/commit.rs packages/blockchain/src/rows.rs packages/blockchain/src/restore.rs packages/blockchain/src/milestones.rs packages/blockchain/src/online.rs:"
     "heartwood-blockchain processor:packages/blockchain/src/processor:1200"
     "heartwood-blockchain forger's blocks:packages/blockchain/src/forger_blocks.rs:"
@@ -1152,7 +1155,11 @@ CHECKS=(
     # heartwood-core goes from 14,300 to 14,400 for the total time of the update download (#307), the announcements keyed
     # by a peer's source (#308) and the update's check of an app.json that lists a package twice (#305); it measures
     # 14,368, nothing trimmed.
-    "heartwood-core:packages/core/src !packages/core/src/harness.rs !packages/core/src/selftest_seams.rs:14400"
+    # heartwood-core goes from 14,400 to 14,550 for the fixes of 0.2.3 joined with 0.2.2 in one tree: the units and
+    # signals, the timer and oneshot callers, the update download's total time, the announcements keyed by source, the
+    # package listed twice and the version floor beside the open-files limit and the other fixes of 0.2.2; together it
+    # measures 14,540, nothing trimmed.
+    "heartwood-core:packages/core/src !packages/core/src/harness.rs !packages/core/src/selftest_seams.rs:14550"
     "heartwood-core test support (difftest only):packages/core/src/harness.rs packages/core/src/selftest_seams.rs:"
     # The secret memory crate (new): 280 measured; the one unsafe file is listed apart.
     "heartwood-memlock:packages/memlock/src:300"
@@ -1183,7 +1190,10 @@ CHECKS=(
     # heartwood-update goes from 1,550 to 1,600 for the copy of the new binary made before anything stops (write_beside,
     # install_written) and the earlier record kept under a second name for an undo that needs no room on the disk; it
     # measures 1,589, nothing trimmed.
-    "heartwood-update:packages/update/src:1600"
+    # heartwood-update goes from 1,600 to 1,650 for the fixes joined in one tree: the copy made before anything stops
+    # and the earlier record kept under a second name beside the channel record, the reinstall and the broken-off
+    # rollback; together it measures 1,645, nothing trimmed.
+    "heartwood-update:packages/update/src:1650"
     # The start check of the key file and the holder of a node key's seed take heartwood-forger from
     # 4,000 to 4,150 (3,991 before, 4,113); nothing trimmed.
     # heartwood-forger goes from 4,150 to 4,400 for the block building and signing of header version 1 and the
@@ -1302,7 +1312,10 @@ CHECKS=(
     # to its last start, the sync wait that Ctrl-C or SIGTERM ends, the daemon supervisor spawned with them blocked and
     # dropping a Ctrl-C meant for its caller, the plan's checks apart from its run, and the warnings that a closed
     # terminal does not end; it measures 19,264 (19,131 before), nothing trimmed.
-    "heartwood-cli:packages/cli/src !packages/cli/src/bin:19300"
+    # heartwood-cli goes from 19,300 to 19,550 for the fixes of 0.2.3 joined with 0.2.2 in one tree: the units and
+    # signals, the systemd caller and unit checks, slots.status and peers.height beside the doctor's host.open-files and
+    # the other fixes of 0.2.2; together it measures 19,515, nothing trimmed.
+    "heartwood-cli:packages/cli/src !packages/cli/src/bin:19550"
     "heartwood-cli supervisor, commands and network generate:packages/cli/src/argv.rs packages/cli/src/instance.rs packages/cli/src/supervisor packages/cli/src/process.rs packages/cli/src/process_table.rs packages/cli/src/network.rs packages/cli/src/lifecycle.rs:"
     "heartwood-cli devnet:packages/cli/src/devnet packages/cli/src/http.rs:"
     "heartwood-cli recovery commands:packages/cli/src/recovery.rs:"
