@@ -859,9 +859,13 @@ CHECKS=(
     # heartwood-blockchain goes from 13,150 to 13,200 for the fixes of 0.2.3 joined with 0.2.2 in one tree: the place
     # of a judged early block among the held blocks beside the take-in's judgement before the copy; together it
     # measures 13,189, nothing trimmed.
-    "heartwood-blockchain:packages/blockchain/src !packages/blockchain/src/difftest.rs:13200"
+    # heartwood-blockchain goes from 13,200 to 13,400 for the take-in's judgement of the producer's signature before the
+    # copy at any height (the keys the parent's state can hold, row 0 and the header's limits first); it measures
+    # 13,345, nothing trimmed.
+    "heartwood-blockchain:packages/blockchain/src !packages/blockchain/src/difftest.rs:13400"
     "heartwood-blockchain storage and restart:packages/blockchain/src/commit.rs packages/blockchain/src/rows.rs packages/blockchain/src/restore.rs packages/blockchain/src/milestones.rs packages/blockchain/src/online.rs:"
-    "heartwood-blockchain processor:packages/blockchain/src/processor:1200"
+    # The processor goes from 1,200 to 1,350 for the same judgement; it measures 1,306, nothing trimmed.
+    "heartwood-blockchain processor:packages/blockchain/src/processor:1350"
     "heartwood-blockchain forger's blocks:packages/blockchain/src/forger_blocks.rs:"
     "heartwood-blockchain rollback:packages/blockchain/src/rollback.rs:"
     "heartwood-blockchain runtime:packages/blockchain/src/node.rs packages/blockchain/src/process_blocks_job.rs packages/blockchain/src/queue.rs packages/blockchain/src/pool_task.rs packages/blockchain/src/events.rs packages/blockchain/src/options.rs packages/blockchain/src/blockchain.rs packages/blockchain/src/state_machine packages/blockchain/src/fork_recovery.rs packages/blockchain/src/chain_state.rs packages/blockchain/src/network.rs packages/blockchain/src/work.rs:"
@@ -938,7 +942,9 @@ CHECKS=(
     # heartwood-p2p goes from 15,150 to 15,200 for the last chunk's deadline after the download's quickest reply, the
     # whitelist and blacklist read in the form a peer's address is compared in, and the post of 40 between relays; it
     # measures 15,179, nothing trimmed.
-    "heartwood-p2p:packages/p2p/src !packages/p2p/src/testing:15200"
+    # heartwood-p2p goes from 15,200 to 15,250 for the refusal of an IPv6 glob in whitelist or blacklist that is not
+    # written as a peer's address is written (#318); it measures 15,208, nothing trimmed.
+    "heartwood-p2p:packages/p2p/src !packages/p2p/src/testing:15250"
     "heartwood-p2p client side:packages/p2p/src/nes packages/p2p/src/transport.rs packages/p2p/src/connector.rs packages/p2p/src/rate_limiter.rs packages/p2p/src/utils packages/p2p/src/peer.rs packages/p2p/src/repository.rs packages/p2p/src/communicator.rs packages/p2p/src/attestation.rs packages/p2p/src/processor.rs packages/p2p/src/scoring.rs packages/p2p/src/verifier.rs packages/p2p/src/nsect.rs packages/p2p/src/monitor.rs packages/p2p/src/chunk_cache.rs packages/p2p/src/download.rs packages/p2p/src/broadcaster.rs packages/p2p/src/seeds.rs packages/p2p/src/diversity.rs packages/p2p/src/options.rs packages/p2p/src/view.rs packages/p2p/src/seams.rs packages/p2p/src/errors.rs packages/p2p/src/lib.rs:"
     "heartwood-p2p TLS profile (wire v2):packages/p2p/src/tls:"
     "heartwood-p2p server transport:packages/p2p/src/server !packages/p2p/src/server/controllers packages/p2p/src/node_services.rs packages/p2p/src/devnet.rs:"

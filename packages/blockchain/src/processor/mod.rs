@@ -38,7 +38,7 @@ pub mod finality_rules;
 pub mod header_fields;
 mod twin;
 
-pub use twin::Twin;
+pub use twin::{Signer, Twin};
 
 use heartwood_crypto::blocks::{
     BLOCK_WITNESS_LEN, Block, BlockError, BlockHead, BlockHeader, BlockId, BlockWitness,
@@ -910,6 +910,19 @@ pub trait BlockProcess {
     ) -> Option<ProcessError> {
         None
     }
+
+    /// The refusal of `block`, taken in where [`BlockProcess::refusal_before_copy`] finds none,
+    /// when its witness verifies under no key the state at its parent could verify it under, as
+    /// `signer` tells them: the copy would not take it. `None` where the copy must judge it.
+    /// The fakes find nothing.
+    fn unsigned_before_copy(
+        &self,
+        _ctx: &ProcessContext<'_>,
+        _block: &IncomingBlock,
+        _signer: &Signer<'_>,
+    ) -> Option<ProcessError> {
+        None
+    }
 }
 
 /// The block processor.
@@ -924,6 +937,15 @@ impl BlockProcess for BlockProcessor {
         twin: &Twin<'_>,
     ) -> Option<ProcessError> {
         twin::refusal_before_copy(ctx, block, twin)
+    }
+
+    fn unsigned_before_copy(
+        &self,
+        ctx: &ProcessContext<'_>,
+        block: &IncomingBlock,
+        signer: &Signer<'_>,
+    ) -> Option<ProcessError> {
+        twin::unsigned_before_copy(ctx, block, signer)
     }
 
     fn process(
