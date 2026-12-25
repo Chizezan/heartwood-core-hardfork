@@ -176,7 +176,9 @@ pub trait NodeServices: Send + Sync {
     /// with another witness or body is another block to ping.
     fn ping_block_id(&self, id: &BlockId, height: u32, copy: [u8; 32]) -> bool;
 
-    /// The rank of the validator named `username`, when it is a validator with a rank.
+    /// The rank of the validator named `username`, when it is a validator with a rank: its seat in
+    /// the round of the tip, or else in the roster of the slot the clock is in (the forger's), which
+    /// seats the producer of a block that opens the next round.
     fn validator_rank(&self, name: &str) -> Option<u32>;
 
     /// Whether the validator named `username` already forged in the round of `height` (the

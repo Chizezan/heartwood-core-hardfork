@@ -5,9 +5,10 @@
 //! the forger, a pinged block answered at once and a block that does not chain to the last
 //! downloaded block refused, and kept as the peer's claim when the node holds its parent, and
 //! handed to the node as well when it is another block for the slot and producer of one of the
-//! node's newest blocks; the producer's validator named and ranked, then the node's incoming
-//! block). A frozen devnet relay (`devnet.frozen`, devnet builds only) answers every posted block
-//! that reads `false` and hands none to the node.
+//! node's newest blocks; the producer's validator named and ranked, and a block of the node's own
+//! forger whose producer has no rank logged as not taken; then the node's incoming block). A frozen
+//! devnet relay (`devnet.frozen`, devnet builds only) answers every posted block that reads `false`
+//! and hands none to the node.
 //!
 //! A posted block whose header and block witness cannot be read, or that has more transactions
 //! than the milestone allows (the specification's 150 where no milestone sets
@@ -27,7 +28,7 @@
 //! genesis block is never sent: a request below the first block after it starts at that block.
 
 use heartwood_crypto::blocks::{BlockError, BlockHeader, GENESIS_HEIGHT};
-use heartwood_kernel::{ChainLink, debug, info, is_block_chained};
+use heartwood_kernel::{ChainLink, debug, info, is_block_chained, warning};
 use heartwood_p2p_wire::codecs::blocks::{
     cut_to_limit, get_blocks_decode_request, get_blocks_encode_response, post_block_decode_request,
     post_block_encode_response,
@@ -179,13 +180,18 @@ pub async fn post_block(
             }
         }
     }
-    let Some(name) = chain
-        .validator_by_address(&Address::from_bytes(header.producer))
-        .map(|validator| validator.name)
-    else {
-        return Ok(answer(false, last_height()));
-    };
-    let Some(rank) = parts.node.validator_rank(&name) else {
+    let producer = chain.validator_by_address(&Address::from_bytes(header.producer));
+    let ranked = producer.and_then(|validator| {
+        let rank = parts.node.validator_rank(&validator.name)?;
+        Some((validator.name, rank))
+    });
+    let Some((name, rank)) = ranked else {
+        if request.from_forger {
+            let height = grouped(header.height.into());
+            warning!(
+                "Not taken: the forger's block at height {height} has a producer without a seat"
+            );
+        }
         return Ok(answer(false, last_height()));
     };
     info!(

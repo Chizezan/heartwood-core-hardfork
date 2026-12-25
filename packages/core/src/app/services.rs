@@ -593,7 +593,12 @@ impl NodeServices for RelayServices {
     }
 
     fn validator_rank(&self, name: &str) -> Option<u32> {
-        rounds::rank_of_name(&self.published().committed, name)
+        let (published, milestones) = (self.published(), &self.view.milestones);
+        // Without a seat in the state's round, the roster of the slot the clock is in, the one the
+        // forger is given: the producer of a block that opens the next round may be seated there.
+        let (tip, now) = (published.committed.tip.height, self.clock.now_ms());
+        let slot = rounds::slot_number(milestones, &self.view.network, tip, None, now);
+        rounds::rank_of_name(&published.committed, milestones, slot, name)
     }
 
     fn already_forged(&self, height: u32, name: &str) -> Result<bool, LookupError> {
@@ -1611,6 +1616,85 @@ mod tests {
         clock.set(at_slot(12));
         let kept = services.collate(false, Vec::new()).await.unwrap();
         assert_eq!(kept.transactions.len(), 3);
+    }
+
+    #[test]
+    fn a_validator_seated_from_the_next_round_is_ranked_for_the_block_that_opens_it() {
+        use crate::app::testing::{genesis, genesis_by_slot, plain_block};
+        use heartwood_kernel::ManualClock;
+        use heartwood_state::machine::Tip;
+        use heartwood_state::round_state::RoundState;
+        // Five seats: the tip is height 5, the last block of round 1 (by slot, slot 4). One seat
+        // changes for round 2: a registered validator without a seat takes the place of the last
+        // seated one, and the opening block of round 2 is its block.
+        for by_slot in [false, true] {
+            let genesis = match by_slot {
+                true => genesis_by_slot(5, "2026-01-01T00:00:00Z"),
+                false => genesis(5),
+            };
+            let mut committed = (*genesis.committed).clone();
+            let block = plain_block(5, address(0));
+            let (id, timestamp) = (block.id, block.header.timestamp);
+            committed.tip = Tip {
+                height: 5,
+                id,
+                timestamp,
+            };
+            let seated = committed.round.seated().to_vec();
+            // Two registered validators without a seat in round 1: the newcomer and an outsider.
+            let mut set = (*committed.validators).clone();
+            let template = set.get(&seated[0]).unwrap().clone();
+            let (newcomer, outside) = (address(200), address(201));
+            for (account, text) in [(newcomer, "newcomer"), (outside, "outsider")] {
+                let name = heartwood_primitives::Name::new(text).unwrap();
+                set.put(heartwood_state::validators::ValidatorRecord {
+                    account,
+                    name,
+                    ..template.clone()
+                });
+            }
+            let validators = Arc::new(set);
+            committed.validators = Arc::clone(&validators);
+            let left = *seated.last().unwrap();
+            let mut next = seated.clone();
+            *next.last_mut().unwrap() = newcomer;
+            let mut order = vec![newcomer];
+            order.extend(next.iter().copied().filter(|a| *a != newcomer));
+            let next_round = RoundState::from_parts(2, next, order, Default::default());
+            committed.next_round = Some(next_round);
+            let published =
+                super::super::chain::Published::new(Arc::new(committed), vec![block]).unwrap();
+            let node = node("rank-next-round");
+            let view = Arc::new(NodeView {
+                snapshots: super::super::chain::channel(published).1,
+                milestones: Arc::new(genesis.milestones.clone()),
+                network: Arc::new(genesis.network.clone()),
+                store: Arc::clone(&node.view.store),
+                node: None,
+            });
+            // The clock is in slot 5, the first slot of round 2.
+            let epoch_ms = i64::from(genesis.network.epoch_seconds) * 1_000;
+            let clock = Arc::new(ManualClock::new(epoch_ms + 5 * 8_000 + 500));
+            let calls = Arc::new(FakeNode::default());
+            let services = RelayServices {
+                view,
+                clock,
+                ..services(&node, &calls)
+            };
+            let name =
+                |account: &Address| validators.get(account).unwrap().name.as_str().to_owned();
+            // The newcomer holds the fifth seat of round 2; the one it replaced keeps its rank of
+            // round 1, and a validator seated in neither round has none.
+            assert_eq!(
+                services.validator_rank(&name(&newcomer)),
+                Some(5),
+                "{by_slot}"
+            );
+            assert_eq!(services.validator_rank(&name(&left)), Some(5), "{by_slot}");
+            let first = name(seated.first().unwrap());
+            assert_eq!(services.validator_rank(&first), Some(1), "{by_slot}");
+            assert_eq!(services.validator_rank(&name(&outside)), None, "{by_slot}");
+        }
     }
 
     #[test]
