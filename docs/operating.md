@@ -2070,6 +2070,15 @@ start the forger.
   forgers host, restart those relays, and take the option out again, with another restart, once
   the chain moves: set so, a relay lets its forgers produce without the attestations of other
   hosts. Set it only while the network stands still.
+  After a standstill of 24 rounds or more (on the testnet about 2 hours 50 minutes: a round is
+  53 slots of 8 seconds, `activeValidators` and `blockTime` in the testnet's milestones), it is
+  recommended that each operator, once the chain moves and finalizes again, looks at the status
+  of their validator and sends the revoke as soon as the chain takes it. The first of two
+  commands, `heartwood doctor --check slots.status --validator <name>`, says whether the validator
+  is resigned for inactivity, with the height of the resignation and `earliest_revoke_height`;
+  the second, `heartwood doctor --check sync.state`, gives the relay's height, and a revoke is
+  taken in a block at or above `earliest_revoke_height`. Once the revoke is in a block, the first
+  command reports the validator active.
 - A bare `start`, `stop` or `restart` is a usage error (exit status 2), because a command that
   changes what runs must name what it changes; a bare `status` is `status all`. The error shows the
   verb's own usage line, and the role must come right after the verb, before any flag
