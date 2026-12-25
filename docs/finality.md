@@ -1293,11 +1293,32 @@ A milestone entry, compiled into a release:
   the future. A start also refuses an applied entry that has changed or disappeared, and a new
   entry whose round is at or below the stored tip's round.
 * **Anchor bound.** Surviving validators keep their signing records, and the forger refuses a
-  header whose `MHP` is below its record. The release therefore anchors at or above the highest
-  `MHP` in the signing records of the validators it counts on to forge, which the release
-  procedure checks with their operators. A validator whose record holds a height the chain has not
-  reached keeps refusing until the chain does, so the record counts on enough validators without
-  such a bound for 36 live signers.
+  header whose `MHP` is below its record. The records are read when the release is cut, but the
+  prevoted height can still rise until the record's round (hosts come back, and the chain goes on
+  to the entry's height), so an anchor at the highest `MHP` in those records can lie below them by
+  then, and the validators the record counts on refuse. The release therefore anchors at the tip of
+  the halted chain when the release is cut. A header prevotes no height above its own (section
+  6.2), so no height above that tip can reach `T` prevotes while fewer than `T` validators forge,
+  and neither the expected prevoted height nor the `MHP` of any record passes it before the record
+  is applied. The price is that the blocks up to that tip become final with the record (the
+  re-anchor puts the finalized height at the anchor), so the relay of every validator the record
+  counts on must hold that tip. A validator whose record holds a height the chain has not reached,
+  or an `MHP` above the anchor, keeps refusing until the chain does, so the record counts on enough
+  validators without such a bound for 36 live signers. `tools/release/recovery_check.py` refuses an
+  anchor below the tip and a counted record whose height bound or `MHP` lies above it, and names
+  each optional fact it was not given as not checked.
+* **The set and the election checks.** A record may seat waiting validators in place of lost ones.
+  The election checks after it (section 11) compare the seats with the top `N` eligible validators
+  and move one seat per check while finality advances: a seat outside the top `N` eligible leaves,
+  live or not, and the highest-ranked eligible validator outside the set enters, lost or not. A lost
+  validator that the record leaves out holds no seat, so no run of silent rounds is counted for it
+  and it is never resigned for inactivity while it stays out (section 11, "Automatic temporary
+  resignation", counts seated accounts only): it stays eligible, and the checks put lost validators
+  back, in place of seats outside the top `N` eligible whether live or not, until the set is the top
+  `N` eligible. Only the live seats among the top `N` eligible stay. A record whose set differs from
+  the top `N` eligible validators therefore counts on at least 36 live signers among them, however
+  many live seats it has in all; `recovery_check.py` refuses one with fewer, from the ranking it is
+  given.
 * **Set id bound.** A set change that is pending when the release is cut (recorded, not yet in
   effect) takes effect at the first round start whose parent has `finalized` at or above its
   election height, whatever the round. If finality returns far enough to reach that height but stays
@@ -1306,8 +1327,8 @@ A milestone entry, compiled into a release:
   anchor) and not above the sequence, so the block that would apply it is invalid and no block can
   open the record's round. The release procedure therefore always chooses a set id of at least the
   current sequence plus 2, whether or not a change is pending when the release is cut (set ids may
-  skip, section 5). Only a change pending at the cut can raise the sequence without voiding the
-  record: a change recorded after the release is cut has
+  skip, section 5), and `recovery_check.py` refuses a smaller one. Only a change pending at the cut
+  can raise the sequence without voiding the record: a change recorded after the release is cut has
   its election height above the chain's tip at the cut, so above the anchor, and its effect needs
   finality above the anchor, which makes the record void. A synced node checks the same at
   installation: with a change pending in its state whose election height is at or below the anchor
