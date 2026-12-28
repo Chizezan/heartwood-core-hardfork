@@ -26,6 +26,9 @@ jobs:
       github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: cla-record
+      cancel-in-progress: false
     permissions:
       contents: write
       pull-requests: read
@@ -42,7 +45,29 @@ jobs:
             if (pr.state !== 'open') return
             if (pr.user.id !== user.id) {
               const commits = await github.paginate(github.rest.pulls.listCommits, { ...request, per_page: 100 })
-              if (!commits.some(c => c.author?.id === user.id)) return
+              const truncated = pr.commits > commits.length
+              let isAuthor = commits.some(c => c.author?.id === user.id)
+              if (!isAuthor && truncated) {
+                const query = `query($owner:String!,$repo:String!,$number:Int!,$cursor:String){
+                  repository(owner:$owner,name:$repo){
+                    pullRequest(number:$number){
+                      commits(first:100, after:$cursor){
+                        pageInfo{hasNextPage endCursor}
+                        nodes{ commit{ author{ user{ id } } } }
+                      }
+                    }
+                  }
+                }`
+                let cursor = null
+                while (!isAuthor) {
+                  const res = await github.graphql(query, { owner: context.repo.owner, repo: context.repo.repo, number: issue.number, cursor })
+                  const conn = res.repository.pullRequest.commits
+                  isAuthor = conn.nodes.some(n => n.commit?.author?.user?.id === user.id)
+                  if (!conn.pageInfo.hasNextPage) break
+                  cursor = conn.pageInfo.endCursor
+                }
+              }
+              if (!isAuthor) return
             }
             const file = { ...context.repo, path: RECORD }
             for (let attempt = 0; ; attempt++) {
@@ -94,8 +119,34 @@ jobs:
             })
             await status('pending', 'Checking contributor signatures')
             const commits = await github.paginate(github.rest.pulls.listCommits, { ...request, per_page: 100 })
-            const unknown = commits.length !== pr.commits || commits.some(c => !c.author)
+            const truncated = pr.commits > commits.length
+            let unknown = (!truncated && commits.length !== pr.commits) || commits.some(c => !c.author)
             const missing = new Map([pr.user, ...commits.map(c => c.author)].filter(Boolean).map(u => [u.id, u.login]))
+            if (truncated) {
+              const query = `query($owner:String!,$repo:String!,$number:Int!,$cursor:String){
+                repository(owner:$owner,name:$repo){
+                  pullRequest(number:$number){
+                    commits(first:100, after:$cursor){
+                      pageInfo{hasNextPage endCursor}
+                      nodes{ commit{ author{ user{ id login } } } }
+                    }
+                  }
+                }
+              }`
+              let cursor = null
+              unknown = false
+              while (true) {
+                const res = await github.graphql(query, { owner: context.repo.owner, repo: context.repo.repo, number, cursor })
+                const conn = res.repository.pullRequest.commits
+                for (const n of conn.nodes) {
+                  const u = n.commit?.author?.user
+                  if (!u) { unknown = true; continue }
+                  missing.set(u.id, u.login)
+                }
+                if (!conn.pageInfo.hasNextPage) break
+                cursor = conn.pageInfo.endCursor
+              }
+            }
             for (const id of TEAM_IDS.split(',')) missing.delete(Number(id))
 
             // A signature in any of these public repositories covers the same agreement.
@@ -112,7 +163,8 @@ jobs:
                   if (s.sha256 === AGREEMENT_SHA256 && s.comment === SENTENCE) missing.delete(s.id)
                 }
               } catch (error) {
-                if (repo === context.repo.repo || error.status !== 404) throw error
+                if (repo === context.repo.repo) throw error
+                // Ignore transient non-404 errors on auxiliary repos so status is still published
               }
             }
             const passed = !unknown && !missing.size
