@@ -868,7 +868,9 @@ CHECKS=(
     # heartwood-blockchain goes from 13,200 to 13,400 for the take-in's judgement of the producer's signature before the
     # copy at any height (the keys the parent's state can hold, row 0 and the header's limits first); it measures
     # 13,345, nothing trimmed.
-    "heartwood-blockchain:packages/blockchain/src !packages/blockchain/src/difftest.rs:13400"
+    # heartwood-blockchain goes from 13,400 to 13,450 for the follower's wait for a page (announcements meanwhile), the
+    # peers left alone and the parked branch; it measures 13,425, nothing trimmed.
+    "heartwood-blockchain:packages/blockchain/src !packages/blockchain/src/difftest.rs:13450"
     "heartwood-blockchain storage and restart:packages/blockchain/src/commit.rs packages/blockchain/src/rows.rs packages/blockchain/src/restore.rs packages/blockchain/src/milestones.rs packages/blockchain/src/online.rs:"
     # The processor goes from 1,200 to 1,350 for the same judgement; it measures 1,306, nothing trimmed.
     "heartwood-blockchain processor:packages/blockchain/src/processor:1350"
@@ -1183,7 +1185,9 @@ CHECKS=(
     # heartwood-core goes from 14,550 to 14,600 for the peer-to-peer options an update asks the new binary about
     # before anything stops, and the start's warnings of list entries that match no peer; it measures 14,562, nothing
     # trimmed.
-    "heartwood-core:packages/core/src !packages/core/src/harness.rs !packages/core/src/selftest_seams.rs:14600"
+    # heartwood-core goes from 14,600 to 14,650 for the seat and the key of a posted block's producer in the block's own
+    # round; it measures 14,609, nothing trimmed.
+    "heartwood-core:packages/core/src !packages/core/src/harness.rs !packages/core/src/selftest_seams.rs:14650"
     "heartwood-core test support (difftest only):packages/core/src/harness.rs packages/core/src/selftest_seams.rs:"
     # The secret memory crate (new): 280 measured; the one unsafe file is listed apart.
     "heartwood-memlock:packages/memlock/src:300"

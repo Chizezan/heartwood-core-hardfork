@@ -123,9 +123,24 @@ pub fn active_validators_next_round(
 }
 
 /// Whether the chain counts its rounds by slot.
-fn by_slot(chain: &Committed, milestones: &Milestones) -> bool {
+pub fn by_slot(chain: &Committed, milestones: &Milestones) -> bool {
     round_rules(milestones, chain.tip.height.saturating_add(1))
         .is_ok_and(|rules| rules.is_by_slot())
+}
+
+/// The number of the round that a block at `height` in `slot` is in: of the slot by slot, of the
+/// height by height.
+pub fn round_of_block(
+    chain: &Committed,
+    milestones: &Milestones,
+    height: u32,
+    slot: u32,
+) -> Option<u32> {
+    if !by_slot(chain, milestones) {
+        return round_of(height, seats(milestones, height).ok()?).ok();
+    }
+    let rules = round_rules(milestones, height).ok()?;
+    (rules.scheme()).round_of_slot(slot, u32::from(rules.seats()))
 }
 
 /// The round that a block in `slot` would be in, with its forging order: by height the round of

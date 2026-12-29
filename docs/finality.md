@@ -507,15 +507,18 @@ inputs are already authenticated; otherwise the bodies from the fork point are f
 validated. A replayed branch that grows more than 5,000 blocks above its common block without being preferred ends
 there: its replay stops, the branch is not taken and the candidate is dropped.
 
-**Candidates.** A tip that a peer names, in its status answer (`wire.md`, `p2p.peer.getStatus`: the tip header) or
-by a block it posts, is a candidate when it is not on the node's chain and the comparison above, read with the
-header's own `MHP` and height, would prefer it. The node then finds the common block with that peer
-(`getCommonBlocks`) and fetches the branch from it (`getBlocks`), never below the local finalized height, at most
-12 pages of a request's limit a minute from one peer, one candidate branch at a time, the best claim first. The claim
-is only a reason to fetch: the comparison is made on the validated branch, and a branch whose authenticated header
-fails a rule is refused as above (a claimed `MHP` that is not the branch's expected value fails rule 2).
-The switch depth is 5,000 blocks below the tip: a tip whose common block with the node lies more than 5,000 blocks
-below the node's tip is not a candidate.
+**Candidates.** A tip that a peer names, in its status answer (`wire.md`, `p2p.peer.getStatus`: the tip header) or by
+a block it posts that can follow a block the node holds, is a candidate when it is not on the node's chain and the
+comparison above, read with the header's own `MHP` and height, would prefer it. The node then finds the common block
+with that peer (`getCommonBlocks`) and fetches the branch from it (`getBlocks`), never below the local finalized
+height, at most 12 pages of a request's limit a minute from one peer, one candidate branch at a time, the best claim
+first. A peer whose branch did not bring the tip it named, or brought one the node did not judge valid, is asked for
+no other for ten times the time that branch took (an hour at most). A branch ends at the first answer that stops below
+the tip although it had room for another block. The node waits for no peer whose pages of the minute are used: a
+branch it has pages of goes on when the peer has one again. The claim is only a reason to fetch: the comparison is
+made on the validated branch, and a branch whose authenticated header fails a rule is refused as above (a claimed
+`MHP` that is not the branch's expected value fails rule 2). The switch depth is 5,000 blocks below the tip: a tip
+whose common block with the node lies more than 5,000 blocks below the node's tip is not a candidate.
 
 **Bad objects and bad branches.** A malformed or commitment-mismatched body, or a bad header
 signature under the authenticated branch key, is a bad object from its supplier: the supplier is
