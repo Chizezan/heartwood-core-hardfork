@@ -583,7 +583,9 @@ impl TxQuery {
     }
 
     /// The conditions as SQL over a leg of the transactions `t` (see [`TRANSACTION_LEG`]), and
-    /// their values.
+    /// their values. The key of `t` stands behind a plus sign in the tests on operations and
+    /// received rows: without it SQLite carries the bounds and the list of [`TxQuery::driving`]
+    /// over to the tested rows, and walks the account's rows again for each transaction.
     fn condition(&self) -> (Option<String>, Vec<Sql>) {
         let mut parts: Vec<String> = Vec::new();
         let mut args: Vec<Sql> = Vec::new();
@@ -604,8 +606,8 @@ impl TxQuery {
         }
         if let Some(recipient) = &self.recipient {
             parts.push(format!(
-                "EXISTS (SELECT 1 FROM received r WHERE r.height = t.height
-                         AND r.idx = t.position AND r.address = ?
+                "EXISTS (SELECT 1 FROM received r INDEXED BY received_by_address
+                         WHERE r.height = +t.height AND r.idx = +t.position AND r.address = ?
                          AND r.kind IN ({}))",
                 crate::received::TRANSACTION_KINDS_SQL
             ));
@@ -632,8 +634,8 @@ impl TxQuery {
         }
         let exists = |condition: &str| {
             format!(
-                "EXISTS (SELECT 1 FROM operations o WHERE o.height = t.height
-                         AND o.position = t.position AND {condition})"
+                "EXISTS (SELECT 1 FROM operations o WHERE o.height = +t.height
+                         AND o.position = +t.position AND {condition})"
             )
         };
         if self.or {
@@ -841,6 +843,9 @@ pub(super) fn block_level_transaction(
 }
 
 #[cfg(test)]
+mod account_tests;
+
+#[cfg(test)]
 mod address_tests {
     //! The transaction search by account or recipient: the same rows and totals as the search
     //! tested on every transaction of the range, and a plan that reads the address indexes.
@@ -886,7 +891,7 @@ mod address_tests {
         (fixture, addresses)
     }
 
-    fn query(or: bool) -> TxQuery {
+    pub(super) fn query(or: bool) -> TxQuery {
         TxQuery {
             or,
             id: None,
@@ -903,7 +908,7 @@ mod address_tests {
         }
     }
 
-    fn filter_of(query: &TxQuery, (min, max): (u32, u32)) -> Where {
+    pub(super) fn filter_of(query: &TxQuery, (min, max): (u32, u32)) -> Where {
         let mut filter = Where::default();
         filter.and("t.height >= ? AND t.height <= ?", [int(min), int(max)]);
         if let (Some(condition), values) = query.condition() {
@@ -1036,7 +1041,7 @@ mod address_tests {
     }
 
     /// The plan of `sql`, one line per step.
-    fn plan(connection: &Connection, sql: &str, args: Vec<Sql>) -> Vec<String> {
+    pub(super) fn plan(connection: &Connection, sql: &str, args: Vec<Sql>) -> Vec<String> {
         let mut statement = connection
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
             .unwrap();
