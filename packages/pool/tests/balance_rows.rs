@@ -13,6 +13,7 @@
 mod common;
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::assets::*;
@@ -259,7 +260,10 @@ fn a_senders_own_rows_refuse_no_kind_of_operation() {
 fn judged(world: &mut World, body: Body<'_>) -> Result<(), &'static str> {
     let sender = holder(world, 1);
     let transaction = world.tx(&sender, 1, body);
-    let dir = TempDir::new("rows-others");
+    // Two tests ask at the same time: a folder for each call.
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let dir = TempDir::new(&format!("rows-others-{call}"));
     let mut pool = pool_in(&dir, |options| options.max_touched_balance_rows = LIMIT);
     let answer = offer(&mut pool, world, &transaction).map(drop);
     let expected = usize::from(answer.is_ok());
@@ -329,6 +333,41 @@ fn many_lines_to_one_recipient_count_as_many_credits() {
     assert_eq!(offer(&mut pool, &mut world, &most), Ok(most.id()));
     // A rule of the pool only: the block another node makes with it is valid.
     apply(&mut world, &over);
+}
+
+/// The refusal of `body`, a transfer of an account that holds ROOT alone, under the limit of 5.
+fn refusal_text(world: &mut World, body: Body<'_>) -> String {
+    let sender = holder(world, 1);
+    let transaction = world.tx(&sender, 1, body);
+    let dir = TempDir::new("rows-text");
+    let mut pool = pool_in(&dir, |options| options.max_touched_balance_rows = LIMIT);
+    let mut ctx = context(world, CLOCK, None, Some(FINALIZED), Pause::Free);
+    let refused = post_in(&mut pool, &mut ctx, &transaction).expect_err("over the limit");
+    assert_eq!(refused.refusal.reason, "too_many_balance_rows");
+    refused.refusal.message
+}
+
+#[test]
+fn the_refusal_says_to_split_the_transaction_only_where_that_helps() {
+    const SPLIT: &str = "too_many_balance_rows: the transaction has to be split into several with fewer credits each: every credit counts all the balances of the account it pays, and together they pass the limit of 5";
+    const HOLDS: &str = "too_many_balance_rows: an account the transaction pays holds too many balances, with the sender's own, for even one credit under the limit of 5: splitting the transaction does not help for it, the account has to hold fewer assets first";
+    let mut world = world();
+    let small = [0xb1, 0xb2].map(|byte| (payee(&mut world, byte, 3), Amount::new(1)));
+    let large = (payee(&mut world, 0xb3, LIMIT + 1), Amount::new(1));
+    // One account paid twice, or two accounts paid once: each credit passes alone.
+    for lines in [vec![small[0]; 2], small.to_vec()] {
+        let text = refusal_text(&mut world, &|b| b.transfer(&lines).expect("a body"));
+        assert_eq!(text, SPLIT);
+        for line in lines {
+            let alone = judged(&mut world, &|b| b.transfer(&[line]).expect("a body"));
+            assert_eq!(alone, Ok(()), "split, it is taken");
+        }
+    }
+    // An account above the limit is over it with one credit, alone or among others.
+    for lines in [vec![large], vec![large; 2], vec![small[0], large]] {
+        let text = refusal_text(&mut world, &|b| b.transfer(&lines).expect("a body"));
+        assert_eq!(text, HOLDS);
+    }
 }
 
 #[test]

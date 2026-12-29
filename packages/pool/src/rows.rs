@@ -27,6 +27,8 @@ pub(crate) struct Work {
     own: usize,
     /// The rows of the other accounts, once for each credit.
     others: usize,
+    /// The most rows one of the other accounts holds: what a single credit costs at most.
+    largest: usize,
     /// What the transaction is, for the bounds.
     kind: Kind,
 }
@@ -83,22 +85,28 @@ fn writes(ledger: &Ledger, transaction: &Transaction<Operation>) -> BTreeMap<[u8
 impl Work {
     /// The work of `transaction` on `ledger`.
     pub(crate) fn of(ledger: &Ledger, transaction: &Transaction<Operation>) -> Work {
-        let (mut own, mut others) = (0_usize, 0_usize);
+        let (mut own, mut others, mut largest) = (0_usize, 0_usize, 0_usize);
         for (account, times) in writes(ledger, transaction) {
-            let rows = balance_rows(ledger, &account).saturating_mul(times);
-            let side = if account == transaction.unsigned().sender {
-                &mut own
+            let held = balance_rows(ledger, &account);
+            let rows = held.saturating_mul(times);
+            if account == transaction.unsigned().sender {
+                own = own.saturating_add(rows);
             } else {
-                &mut others
-            };
-            *side = side.saturating_add(rows);
+                others = others.saturating_add(rows);
+                largest = largest.max(held);
+            }
         }
         let kind = match &transaction.unsigned().operation {
             Operation::HtlcClaim(_) | Operation::HtlcRefund(_) => Kind::HashLock,
             Operation::TimeLockClaim(_) | Operation::NameClaim(_) => Kind::Claim,
             _ => Kind::Other,
         };
-        Work { own, others, kind }
+        Work {
+            own,
+            others,
+            largest,
+            kind,
+        }
     }
 
     fn total(self) -> usize {
@@ -116,7 +124,28 @@ impl Work {
     /// always send its assets away. A claim or a refund is never refused, for its sender does not
     /// choose the account it pays, and a hash lock not claimed in time goes back to its sender.
     pub(crate) fn refused(self, max: usize) -> bool {
-        self.kind == Kind::Other && self.own.min(max / 2).saturating_add(self.others) > max
+        self.kind == Kind::Other && self.with_own(self.others, max) > max
+    }
+
+    /// `rows` of other accounts with the sender's own, as they count towards a refusal.
+    fn with_own(self, rows: usize, max: usize) -> usize {
+        self.own.min(max / 2).saturating_add(rows)
+    }
+
+    /// The refusal of a transaction of this work, which passes the limit `max`: it says to split the
+    /// transaction where each of its credits would pass alone, and else that this does not help.
+    pub(crate) fn refusal(self, max: usize) -> Refusal {
+        let why = if self.with_own(self.largest, max) > max {
+            format!(
+                "an account the transaction pays holds too many balances, with the sender's own, for even one credit under the limit of {max}: splitting the transaction does not help for it, the account has to hold fewer assets first"
+            )
+        } else {
+            format!(
+                "the transaction has to be split into several with fewer credits each: every credit counts all the balances of the account it pays, and together they pass the limit of {max}"
+            )
+        };
+        let message = format!("too_many_balance_rows: {why}");
+        Refusal::new(PoolCode::Apply, "too_many_balance_rows", message)
     }
 }
 
@@ -219,17 +248,6 @@ pub(crate) fn fitting<'a>(
             fits
         })
         .count()
-}
-
-/// The refusal of a transaction whose work passes `max`.
-pub(crate) fn refusal(max: usize) -> Refusal {
-    Refusal::new(
-        PoolCode::Apply,
-        "too_many_balance_rows",
-        format!(
-            "too_many_balance_rows: the accounts the transaction writes hold more than {max} balances in all, counted once for each credit"
-        ),
-    )
 }
 
 /// The refusal of a transaction over the limit whose sender has as much of that kind waiting as it

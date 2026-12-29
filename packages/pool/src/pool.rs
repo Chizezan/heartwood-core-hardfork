@@ -544,8 +544,8 @@ impl Pool {
         }
         let max_rows = self.options.max_touched_balance_rows;
         let work = (views.confirmed()).map(|ledger| Work::of(ledger, &transaction));
-        if work.is_some_and(|work| work.refused(max_rows)) {
-            return refused(Some(id), rows::refusal(max_rows));
+        if let Some(work) = work.filter(|work| work.refused(max_rows)) {
+            return refused(Some(id), work.refusal(max_rows));
         }
         let sender = transaction.unsigned().sender;
         let is_claim = claim_holder(&transaction.unsigned().operation).is_some();
