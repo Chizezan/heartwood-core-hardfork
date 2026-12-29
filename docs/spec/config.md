@@ -350,7 +350,7 @@ not started. The base path is `/api` and is not an option (`indexer.md`, section
 | Bound | Value | Meaning |
 |---|---:|---|
 | Read connections of the index | 4 | The most read-only connections to the index file that serve requests; a request waits up to 5 seconds for one |
-| Heavy read permits | 2 in all, 1 per counted client | Heavy reads (validator measurements, the name list, asset holders, deep pages and searches not narrowed by a key) use the shared pool of four read connections. After reading the body and before waiting for a reader, the server returns `unavailable` (503) at once to a client that holds its permit |
+| Heavy read permits | 2 in all, 1 per counted client | Heavy reads (validator measurements and declarations, an account's key history, the name list, asset holders, deep pages and searches not narrowed by a key) use the shared pool of four read connections. After reading the body and before waiting for a reader, the server returns `unavailable` (503) at once to a client that holds its permit |
 | Wait for a heavy read permit | 2 seconds | When both permits of the server are taken, a heavy read waits this long for one, holding its client's request in flight and heavy read permit, then is answered `unavailable` (503) |
 | Time budget of one read | 10 seconds | A read still running after it is stopped and answered `unavailable` (503) |
 | Request read window | 60 seconds | The clock starts on the first read that supplies bytes. A later read that supplies bytes at or after the deadline fails. Starting the response write clears the clock |

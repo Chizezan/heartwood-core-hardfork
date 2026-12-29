@@ -74,14 +74,11 @@ fn record(
     if let Some(place) = latest {
         out.insert("rank".into(), Value::from(place.rank));
     }
-    let candidates = source::candidates(connection, validator, at.height)?;
-    if let Some(declared) = candidates
-        .iter()
-        .rev()
-        .find_map(|item| item.declared.as_ref())
-    {
+    let between = source::declaring(connection, validator, at.height)?;
+    let (current, _) = source::candidates(connection, validator, between, 0, 0)?;
+    if let Some(declared) = current.and_then(|item| item.declared) {
         let mut shown = Map::new();
-        declared_into(&mut shown, declared);
+        declared_into(&mut shown, &declared);
         out.insert("declarations".into(), Value::Object(shown));
     }
     let settled = measure_at(context, connection, validator, at)?;

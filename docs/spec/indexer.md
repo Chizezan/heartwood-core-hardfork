@@ -127,12 +127,13 @@ protocol value under the plain name with the suffix `_seconds`.
 ### Heavy reads
 
 Every request to `/name/list`, `/validator/snapshot`, `/validator/sharing`, `/validator/funding`,
-`/validator/reliability` or `/asset/holders` is a heavy read. The last is heavy whatever page it asks
-for, because a block below the indexed tip is read by scanning the whole history of the asset. A
-request to `/asset/transactions`, `/lock/list`, `/swap/list`, `/finality/rounds`,
-`/validator/penalties`, `/validator/rounds` or `/account/received` is heavy if its `offset` is at
-least 1,000, because the rows before the page are read and dropped. Each search below is heavy if it
-names none of its key fields, its `offset` is at least 1,000, or it uses `operator: or`.
+`/validator/reliability`, `/validator/declarations`, `/account/keys` or `/asset/holders` is a heavy
+read. The last is heavy whatever page it asks for, because a block below the indexed tip is read by
+scanning the whole history of the asset; `/account/keys` replays every key event of the account, and
+`/validator/declarations` looks through the transactions the validator sent. A request to `/asset/transactions`, `/lock/list`, `/swap/list`, `/finality/rounds`,
+`/validator/penalties`, `/validator/rounds`, `/validator/terms` or `/account/received` is heavy if its
+`offset` is at least 1,000, because the rows before the page are read and dropped. Each search below
+is heavy if it names none of its key fields, its `offset` is at least 1,000, or it uses `operator: or`.
 
 | Search | Key fields |
 |---|---|
@@ -149,12 +150,6 @@ read permits of the server. A client that already holds its heavy read permit is
 `unavailable` (503) if none frees in that time. It does not wait for a reader before it has a
 permit. It remembers up to 256 totals of searches and lists
 (and of holders) at the newest indexed tip: the same request at the same tip is counted once.
-
-Three routes read every row of one subject and page the answer in memory: `/validator/terms` and
-`/validator/declarations` (the terms and the memos one validator sent) and `/account/keys` (the key
-events of one account, which a replay needs whole). Their cost is bounded by the number of
-transactions that validator or account paid fees for, so it grows with that subject's own use and not
-with the history of the chain; they are not heavy reads.
 
 ## 2. Routes
 

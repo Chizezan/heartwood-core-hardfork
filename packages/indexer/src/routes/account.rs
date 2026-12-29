@@ -260,47 +260,31 @@ pub fn keys(context: &Context, fields: &Fields) -> Answer {
         let (min, max) = heights(fields, tip.height)?;
         let connection = snapshot.connection;
         let mut statement = connection.prepare(
-            "SELECT e.height, e.position, e.event, e.key_id,
+            "SELECT e.height, e.event, e.key_id,
                     CASE WHEN ?2 = 1 THEN e.public_key END, e.threshold, e.members,
                     b.id, b.timestamp, t.id
              FROM key_events e JOIN blocks b ON b.height = e.height
              JOIN transactions t ON t.height = e.height AND t.position = e.position
              WHERE e.account = ?1 ORDER BY e.height, e.position, e.ordinal",
         )?;
-        let stored = statement
-            .query_map(
-                rusqlite::params![account.as_bytes().as_slice(), i64::from(include_keys)],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<Vec<u8>>>(3)?,
-                        row.get::<_, Option<Vec<u8>>>(4)?,
-                        row.get::<_, Option<i64>>(5)?,
-                        row.get::<_, Option<Vec<u8>>>(6)?,
-                        row.get::<_, Vec<u8>>(7)?,
-                        row.get::<_, i64>(8)?,
-                        row.get::<_, Vec<u8>>(9)?,
-                    ))
-                },
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut rows = statement.query(rusqlite::params![
+            account.as_bytes().as_slice(),
+            i64::from(include_keys)
+        ])?;
         let mut authentication = Authentication::default();
         let mut events = Vec::new();
-        for (height, _position, event, key_id, public_key, threshold, members, block, time, tx) in
-            stored
-        {
+        // One row at a time: an event outside the range is replayed and not held.
+        while let Some(row) = rows.next()? {
             let event = StoredKeyEvent {
-                height,
-                event,
-                key_id: key_id.map(id32).transpose()?,
-                public_key,
-                threshold,
-                members,
-                block: id32(block)?,
-                time,
-                transaction: id32(tx)?,
+                height: row.get(0)?,
+                event: row.get(1)?,
+                key_id: row.get::<_, Option<Vec<u8>>>(2)?.map(id32).transpose()?,
+                public_key: row.get(3)?,
+                threshold: row.get(4)?,
+                members: row.get(5)?,
+                block: id32(row.get(6)?)?,
+                time: row.get(7)?,
+                transaction: id32(row.get(8)?)?,
             };
             let replaced = authentication.apply(&event)?;
             let at = height_of(event.height)?;

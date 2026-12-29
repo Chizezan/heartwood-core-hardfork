@@ -19,6 +19,7 @@ use axum::http::{Request, StatusCode};
 use heartwood_indexer::reader::Reader;
 use heartwood_indexer::routes::Context;
 use heartwood_indexer::server::{ServerConfig, router};
+use heartwood_primitives::Address;
 use serde_json::{Value, json};
 use support::*;
 use tower::ServiceExt;
@@ -214,6 +215,48 @@ async fn the_holders_of_an_asset_take_a_place_for_heavy_reads_even_when_paged() 
     drop(release);
     for waiting in [first, second] {
         // The route is not served on this network, but the request was let in and answered.
+        let (status, _) = waiting.await.expect("the request ran");
+        assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_key_history_and_the_declarations_take_the_place_for_heavy_reads_and_the_terms_do_not()
+{
+    let (_fixture, app, release) = held_server("heavy-histories", &[], Duration::ZERO);
+    let someone = Address::from_bytes([7; 32]);
+    let of = |path: &str, offset: u64| {
+        let mut body = network();
+        if path == "/account/keys" {
+            body["account_identifier"] = json!({ "address": text(&someone) });
+        } else {
+            body["validator_identifier"] = json!({ "name": "nobody" });
+            body["offset"] = json!(offset);
+        }
+        (format!("/api{path}"), body)
+    };
+    let ask = |from: &str, path: &str, offset| {
+        let (path, body) = of(path, offset);
+        request(from, &path, &body)
+    };
+    let mut waiting = Vec::new();
+    for (from, path) in [
+        ("192.0.2.1", "/account/keys"),
+        ("192.0.2.2", "/validator/declarations"),
+    ] {
+        // The client's first is let in, and its second of either route is not; a third client
+        // finds both places taken.
+        waiting.push(let_in(&app, ask(from, path, 0), path).await);
+        for again in ["/account/keys", "/validator/declarations"] {
+            refused_at_once(&app, ask(from, again, 0), again).await;
+        }
+        // A first page of the terms is no heavy read, a deep one is.
+        waiting.push(let_in(&app, ask(from, "/validator/terms", 999), "the terms").await);
+        refused_at_once(&app, ask(from, "/validator/terms", 1_000), "deep terms").await;
+    }
+    refused_at_once(&app, ask("192.0.2.3", "/account/keys", 0), "a third").await;
+    drop(release);
+    for waiting in waiting {
         let (status, _) = waiting.await.expect("the request ran");
         assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE);
     }

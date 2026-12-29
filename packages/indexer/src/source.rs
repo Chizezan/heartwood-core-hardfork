@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use heartwood_crypto::Milestones;
 use heartwood_kernel::{RoundScheme, SlotOrigin};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::declarations::{self, Declared};
 use crate::measure::{Payment, SnapshotAt, WeightLog, count};
@@ -143,51 +143,86 @@ pub struct Declared1 {
     pub block: [u8; 32],
 }
 
+/// The validator's `SHARE_DECLARE` transactions up to a height, without their order.
+const TERMS: &str =
+    "SELECT s.height, s.position, s.timestamp, s.share_bp, s.interval_days, s.payout, t.id, b.id
+     FROM share_terms s
+     JOIN transactions t ON t.height = s.height AND t.position = s.position
+     JOIN blocks b ON b.height = s.height
+     WHERE s.validator = ?1 AND s.height <= ?2";
+
+fn declared1(row: &Row<'_>) -> Result<Declared1, IndexError> {
+    Ok(Declared1 {
+        declaration: Declaration {
+            height: small(row.get(0)?, "a height")?,
+            position: small(row.get(1)?, "a position")?,
+            time: seconds(row.get(2)?)?,
+            share_basis_points: u16::try_from(row.get::<_, i64>(3)?)
+                .map_err(|_| corrupt("a share"))?,
+            interval_days: u8::try_from(row.get::<_, i64>(4)?)
+                .ok()
+                .filter(|days| *days > 0)
+                .ok_or_else(|| corrupt("an interval"))?,
+            payout: read32(&row.get::<_, Vec<u8>>(5)?)?,
+        },
+        transaction: read32(&row.get::<_, Vec<u8>>(6)?)?,
+        block: read32(&row.get::<_, Vec<u8>>(7)?)?,
+    })
+}
+
 /// The validator's `SHARE_DECLARE` transactions up to `height`, in block order.
 pub fn terms_of(
     connection: &Connection,
     validator: &[u8; 32],
     height: u32,
 ) -> Result<Vec<Declared1>, IndexError> {
-    let mut statement = connection.prepare(
-        "SELECT s.height, s.position, s.timestamp, s.share_bp, s.interval_days, s.payout, t.id, b.id
-         FROM share_terms s
-         JOIN transactions t ON t.height = s.height AND t.position = s.position
-         JOIN blocks b ON b.height = s.height
-         WHERE s.validator = ?1 AND s.height <= ?2 ORDER BY s.height, s.position",
-    )?;
-    let rows = statement.query_map(params![validator.as_slice(), i64::from(height)], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, i64>(4)?,
-            row.get::<_, Vec<u8>>(5)?,
-            row.get::<_, Vec<u8>>(6)?,
-            row.get::<_, Vec<u8>>(7)?,
-        ))
-    })?;
+    terms_page(connection, validator, height, 0, u64::MAX)
+}
+
+/// At most `limit` of [`terms_of`] from the entry `offset` on, and no other row held.
+pub fn terms_page(
+    connection: &Connection,
+    validator: &[u8; 32],
+    height: u32,
+    offset: u64,
+    limit: u64,
+) -> Result<Vec<Declared1>, IndexError> {
+    let mut statement = connection.prepare(&format!(
+        "{TERMS} ORDER BY s.height, s.position LIMIT ?3 OFFSET ?4"
+    ))?;
+    let bound = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+    let mut rows = statement.query(params![
+        validator.as_slice(),
+        i64::from(height),
+        bound(limit),
+        bound(offset)
+    ])?;
     let mut out = Vec::new();
-    for row in rows {
-        let (at, position, time, share, days, payout, transaction, block) = row?;
-        out.push(Declared1 {
-            declaration: Declaration {
-                height: small(at, "a height")?,
-                position: small(position, "a position")?,
-                time: seconds(time)?,
-                share_basis_points: u16::try_from(share).map_err(|_| corrupt("a share"))?,
-                interval_days: u8::try_from(days)
-                    .ok()
-                    .filter(|days| *days > 0)
-                    .ok_or_else(|| corrupt("an interval"))?,
-                payout: read32(&payout)?,
-            },
-            transaction: read32(&transaction)?,
-            block: read32(&block)?,
-        });
+    while let Some(row) = rows.next()? {
+        out.push(declared1(row)?);
     }
     Ok(out)
+}
+
+/// The entry of [`terms_of`] in force at the time `at` ([`crate::terms::in_force`]): the newest
+/// whose effective time is not after it. Read from the newest on, so only the entries that are not
+/// in force yet, those of the last days, are read before it.
+pub fn terms_in_force(
+    connection: &Connection,
+    validator: &[u8; 32],
+    height: u32,
+    at: i64,
+) -> Result<Option<Declared1>, IndexError> {
+    let mut statement =
+        connection.prepare(&format!("{TERMS} ORDER BY s.height DESC, s.position DESC"))?;
+    let mut rows = statement.query(params![validator.as_slice(), i64::from(height)])?;
+    while let Some(row) = rows.next()? {
+        let found = declared1(row)?;
+        if found.declaration.effective_from() <= at {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
 }
 
 /// The first block at or below `height` whose time is at least `time`: block times grow with the
@@ -517,59 +552,76 @@ pub struct Candidate {
     pub declared: Option<Declared>,
 }
 
-/// The memos that count as declarations of the validator, oldest first: the non-empty memos of
-/// the transactions its account sent from its registration block to its permanent resignation
-/// block (that block included).
-pub fn candidates(
+/// The heights between which the validator's memos count as declarations, up to `height`: from its
+/// registration block to its permanent resignation block (that block included).
+pub fn declaring(
     connection: &Connection,
     validator: &Registered,
     height: u32,
-) -> Result<Vec<Candidate>, IndexError> {
-    let last: Option<i64> = connection
-        .query_row(
-            "SELECT MIN(height) FROM validator_status
-             WHERE validator = ?1 AND status = 2 AND height <= ?2",
-            params![validator.address.as_slice(), i64::from(height)],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
-    let until = last.map_or(i64::from(height), |last| last.min(i64::from(height)));
+) -> Result<(u32, u32), IndexError> {
+    let last: Option<u32> = connection.query_row(
+        "SELECT MIN(height) FROM validator_status
+         WHERE validator = ?1 AND status = 2 AND height <= ?2",
+        params![validator.address.as_slice(), i64::from(height)],
+        |row| row.get(0),
+    )?;
+    Ok((
+        validator.height,
+        last.map_or(height, |last| last.min(height)),
+    ))
+}
+
+/// The memos that count as declarations of the validator, the non-empty memos of the transactions
+/// its account sent in the blocks `between` ([`declaring`]), newest first: the newest one that is
+/// parsed, and at most `limit` of all from the entry `offset` on. The walk ends when it has both,
+/// and holds no other memo.
+pub fn candidates(
+    connection: &Connection,
+    validator: &Registered,
+    between: (u32, u32),
+    offset: u64,
+    limit: u64,
+) -> Result<(Option<Candidate>, Vec<Candidate>), IndexError> {
     let mut statement = connection.prepare(
         "SELECT t.height, b.id, b.timestamp, t.id, t.memo FROM transactions t
          JOIN blocks b ON b.height = t.height
          WHERE t.sender = ?1 AND t.memo <> '' AND t.height >= ?2 AND t.height <= ?3
-         ORDER BY t.height, t.position",
+         ORDER BY t.height DESC, t.position DESC",
     )?;
-    let rows = statement.query_map(
-        params![
-            validator.address.as_slice(),
-            i64::from(validator.height),
-            until
-        ],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Vec<u8>>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        },
-    )?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (at, block, time, transaction, memo) = row?;
-        out.push(Candidate {
-            height: small(at, "a height")?,
-            block: read32(&block)?,
-            time: seconds(time)?,
-            transaction: read32(&transaction)?,
-            declared: declarations::parse(&memo),
+    let mut rows = statement.query(params![validator.address.as_slice(), between.0, between.1])?;
+    let mut current = None;
+    let mut page = Vec::new();
+    let end = offset.saturating_add(limit);
+    let mut entry: u64 = 0;
+    while (current.is_none() || entry < end)
+        && let Some(row) = rows.next()?
+    {
+        let listed = (offset..end).contains(&entry);
+        entry = entry.saturating_add(1);
+        if current.is_some() && !listed {
+            continue;
+        }
+        let memo: String = row.get(4)?;
+        let declared = declarations::parse(&memo);
+        if declared.is_none() && !listed {
+            continue;
+        }
+        let found = Candidate {
+            height: small(row.get(0)?, "a height")?,
+            block: read32(&row.get::<_, Vec<u8>>(1)?)?,
+            time: seconds(row.get(2)?)?,
+            transaction: read32(&row.get::<_, Vec<u8>>(3)?)?,
             memo,
-        });
+            declared,
+        };
+        if current.is_none() && found.declared.is_some() {
+            current = Some(found.clone());
+        }
+        if listed {
+            page.push(found);
+        }
     }
-    Ok(out)
+    Ok((current, page))
 }
 
 /// The count of the validator's blocks (the genesis block is not one) with a time in

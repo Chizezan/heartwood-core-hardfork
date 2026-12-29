@@ -1358,8 +1358,9 @@ exempt the clients that a listed proxy reports: those are counted whether `trust
 off. Set it to `true` only where outside clients cannot reach the indexer through an exempt proxy.
 IPv4-mapped addresses are treated as their IPv4 addresses.
 
-At most two heavy reads (unnarrowed searches, measurements, deep pages, asset holders) run at once,
-one per client. A third client's heavy read waits up to 2 seconds for a place before it is answered
+At most two heavy reads (unnarrowed searches, measurements, declarations, key histories, deep pages,
+asset holders) run at once, one per client. A third client's heavy read waits up to 2 seconds for a
+place before it is answered
 `unavailable` (503); a client's second heavy read while its first runs is answered `unavailable` at
 once.
 
