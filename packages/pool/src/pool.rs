@@ -63,6 +63,7 @@ pub const UNCONFIRMED_REPLY_MAX: usize = 1_000;
 /// How many refusals no one is blamed for (stage 3 and 4 verdicts of a transaction whose witness
 /// was verified before its view and holds) a sender may have at one tip before the pool answers it
 /// `view_unavailable` (`Retry`) without building its view (`docs/spec/operations.md` section 3). A
+/// swap refused for its offer's signature counts among them, although its sender is blamed. A
 /// refusal of a transaction whose witness was not verified first is not counted.
 pub const REFUSAL_BUDGET: usize = 8;
 
@@ -665,7 +666,10 @@ impl Pool {
             return refused(Some(id), admission::unchecked_views_spent());
         }
         if let Err(refusal) = self.judge(&transaction, alone, witness_checked, online, ctx, views) {
-            if witness_checked && !stale && !refusal.attributable {
+            // A swap's failed offer counts too, although its sender is blamed: the node's own API
+            // blames nobody.
+            let counted = !refusal.attributable || refusal.reason == "offer_invalid_signature";
+            if witness_checked && !stale && counted {
                 *self.refusals.entry(sender).or_insert(0) += 1;
             }
             return refused(Some(id), refusal);

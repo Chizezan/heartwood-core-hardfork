@@ -130,7 +130,10 @@ code is reported, so it is fixed here.
   has a budget of them at each tip, and beyond it the pool answers `view_unavailable` (the retry code)
   without building the view, whatever the transaction. A refusal of a transaction whose witness was not
   verified before the view (a sender without a record, one with a key change pending) is not counted
-  against the sender it names. A pool also bounds the signature checks it runs to refuse an entry: at
+  against the sender it names. A stage 5 refusal of a proof, a claim's authorization or a swap's offer witness
+  is held against whoever sent the transaction: a proof depends on its own bytes only, and the other two are judged only
+  where the holder's or maker's nonce matches and nothing of that account is pending. A refusal for the offer
+  witness counts against the sender's budget too. A pool also bounds the signature checks it runs to refuse an entry: at
   each tip it verifies only a bounded number of witnesses of transactions whose nonce is not their
   sender's next (a limit for all sources and a smaller one for each peer; beyond it such a transaction
   is refused `bad_nonce` unverified, the answer a used or skipped nonce has in any case), and for each
