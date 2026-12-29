@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.2.3-testnet.1
 
+- No deadline and no activation: this release changes no rule for blocks or transactions and schedules no height. It is recommended, not required: a node on `v0.2.2-testnet.1` follows the same chain. Install it on every testnet relay, sentry, forger and indexer when it suits you, one validator at a time. **No index is rebuilt:** the index schema stays 8 and the store schema 4, as in `v0.2.2-testnet.1`, so an indexer and a relay keep their files, and the release before can still read them after a rollback. The update is run by the updater that is installed, so the changes to `heartwood update` below work from the next update on; run it where the terminal stays open and check `heartwood status` before and after (section 19 of the operating guide). Before the update, look at `app.json`: a package listed twice in one profile now stops the start of its roles (below), and coming from `v0.2.1-testnet.1` or older, so does a CIDR block or a range in the `whitelist` or `blacklist` of the `heartwood-p2p` entry.
 - A relay keeps announcing its new blocks and polling its peers while it looks at another branch: it goes on with its other work meanwhile, and asks a peer less often whose branch did not hold what it named. No rule for blocks, no message and no limit that other nodes see changes.
 - The forger's request for the transactions of its next block has room of its own when the relay's pool is busy. A block waits for the pool no longer than before.
 - A swap that the pool refuses because the maker's signature does not hold counts against the peer that sent it, as other failed signatures do. A peer whose chain is a block ahead or behind is not blamed. The answer of the API is the same, and which blocks a node accepts does not change.
