@@ -423,8 +423,12 @@ operations `rules_section`, `csd2_height_rules`, `rules_chain_part`, `rules_undo
 
 A node keeps, for every block above the genesis block, what reverting that block needs. This
 specification does not fix the layout of the part of that record that restores sections 1 to 8: it is
-the node store's own. It fixes the **tally part**, which restores the tally, and, for a chain with the
-asset layer, the form of the **layer part** (below, "The undo record of a block: the layer part").
+the node store's own. Where this file says that an undo record is byte for byte the one of an earlier
+release, it speaks of the parts fixed here: from 0.2.3 on, the rest of the record of a block with two or
+more transactions holds one log with the oldest image of each record, where earlier releases wrote one log
+for each transaction, in the same form. This file fixes the **tally part**, which restores the tally,
+and, for a chain with the asset layer, the form of the **layer part** (below, "The undo record of a block:
+the layer part").
 
 **Where it is.** The tally part is written only in the record of a block at or above the lift, after
 every byte that the record holds without it. The record of a block below the lift, and every record of
