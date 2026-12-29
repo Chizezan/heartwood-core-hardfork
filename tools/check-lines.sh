@@ -1001,7 +1001,9 @@ CHECKS=(
     # intervals, weights and payment tails a later block continues from, the bound of the memory, the fixed-point sums
     # over runs of snapshots and the range reads); it measures 14,597, and 14,601 with the open pull requests, nothing
     # trimmed.
-    "heartwood-indexer:packages/indexer/src:14650"
+    # heartwood-indexer goes from 14,650 to 14,700 for the search by account read from the account's own rows; it
+    # measures 14,671, nothing trimmed.
+    "heartwood-indexer:packages/indexer/src:14700"
     "heartwood-api in-memory listings:packages/api/src/search:"
     "heartwood-api store listings:packages/api/src/controllers/validator_history.rs packages/api/src/controllers/rounds.rs packages/api/src/controllers/votes.rs packages/api/src/controllers/blockchain.rs packages/api/src/resources/missed_block.rs packages/api/src/resources/round.rs packages/api/src/resources/fee_statistics.rs:"
     # heartwood-core goes from 5,050 to 5,100: the relay builds the TLS side of its listener and its
