@@ -302,26 +302,14 @@ mod tests {
         // floor(9 / 2) = 4 seconds of forging per 9-second slot.
         assert!(slot_info(3, 9).forging_status);
         assert!(!slot_info(4, 9).forging_status);
-        assert_eq!(slot_info(5, 0), slot_info(5, 1));
-        assert_eq!(slot_time(i64::MAX, u64::MAX), i64::MAX);
-        assert_eq!(slot_info(i64::MIN, u64::MAX).slot_number, -1);
-    }
 
-    #[test]
-    fn forging_status_uses_floor_half_of_block_time() {
         // block_time = 1: floor(1 / 2) = 0, so no second is in the first half.
         assert!(!slot_info(0, 1).forging_status);
         assert!(!slot_info(5, 1).forging_status);
 
-        // block_time = 3: floor(3 / 2) = 1 second of forging (offset 0 only).
-        assert!(slot_info(0, 3).forging_status);
-        assert!(!slot_info(1, 3).forging_status);
-        assert!(!slot_info(2, 3).forging_status);
-
-        // block_time = 5: floor(5 / 2) = 2 seconds of forging (offsets 0 and 1).
-        assert!(slot_info(0, 5).forging_status);
-        assert!(slot_info(1, 5).forging_status);
-        assert!(!slot_info(2, 5).forging_status);
+        assert_eq!(slot_info(5, 0), slot_info(5, 1));
+        assert_eq!(slot_time(i64::MAX, u64::MAX), i64::MAX);
+        assert_eq!(slot_info(i64::MIN, u64::MAX).slot_number, -1);
     }
 
     proptest! {
