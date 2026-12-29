@@ -1193,12 +1193,27 @@ burned instead of credited, which raises ROOT's `issued` and `burned` by the sha
   this layer's kinds only `HTLC_CLAIM` and `HTLC_REFUND` are admitted; a transaction admitted before the pause and not
   allowed during it waits in the pool.
 - **Work on balances.** An account's balances are one record, so a write to it costs in proportion to the assets it
-  holds, a number anyone can raise for any account. The pool refuses a transaction (`too_many_balance_rows`) when the
-  accounts it writes (its sender, the recipients of a transfer or of a creation's list, the maker of a swap, the
-  recipient or sender of the escrow entries a claim or a refund closes) hold more than 4,096 balance rows in all, and
-  a collation leaves such a transaction out and removes it with the later transactions of its sender. This is a rule of
-  this node's pool, not of a block: a block that carries such a transaction is judged by the rules of the operation
-  alone.
+  holds, a number anyone can raise for any account. Everything in this item is a rule of this node's pool and of the
+  blocks it builds, and no rule of a block: a block that carries any of these transactions is judged by the rules of the
+  operation alone.
+  - **What is counted.** The balance rows of each account a transaction writes, once for each credit: each line of a
+    transfer, each entry of a creation's list, the maker of a swap, the holder of a claimed name, the account that each
+    escrow entry of a claim or a refund pays. An account named in 256 lines counts 256 times. The sender's own rows count
+    once, once more for each credit to itself, and once for each entry of a time lock.
+  - **The limit** is 4,096 rows. A transaction is refused (`too_many_balance_rows`) when the rows of the other accounts,
+    with the sender's own for at most half of the limit, pass it, and a collation leaves such a transaction out and
+    removes it with the later transactions of its sender. The sender's own rows alone therefore refuse nothing: an account
+    that holds more than 4,096 assets can always send, burn, exit or lock them, and so come below the limit.
+  - **Claims and refunds** (`TIME_LOCK_CLAIM`, `HTLC_CLAIM`, `HTLC_REFUND`, `NAME_CLAIM`) are never refused for rows. The
+    account they pay is not chosen by who sends them, and a hash lock that is not claimed before its expiry goes back to
+    its sender.
+  - **Bounds on what is taken over the limit.** One sender may have 16 transactions waiting that pass the limit with all
+    their rows counted, of at most 614,400 rows together (150 x 4,096; `allowedSenders` have no such bound); the next one finds no room (`sender_pool_limit`)
+    until a block has taken some. A collation takes at most `block.maxTransactions` x 4,096 rows of such transactions, and
+    as many again of hash-lock claims and refunds, which nothing else can therefore hold up. A transaction that passes
+    such a bound on its own is taken as the one of its kind: one waiting for each sender, and in a block one among the
+    hash-lock claims and refunds and one among the others. What finds no place in a block stays in the pool for a later
+    one, with the later transactions of its sender.
 - **An exit of ROOT** is refused at admission with the same code as in a block (`root_cannot_exit`).
 - **Collation.** The relay's pool chooses the transactions of the next block for the forger by applying pool
   transactions to a scratch state in order and skipping any that fail, with the context of the block being built
