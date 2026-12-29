@@ -14,7 +14,7 @@
 //! [`SMALL_ANSWER`] reserves its bytes until the client has taken it, so a client that asks for large
 //! answers and reads them slowly holds [`ANSWER_SHARE`] and not the memory of the server. An answer
 //! at or below it is not counted: the connections a client may hold bound those. One answer is
-//! served whatever its size when nothing else is held, so no history is too long to be read.
+//! served whatever its size when nothing else is held, so no answer is too large to be read.
 
 use std::collections::HashMap;
 use std::net::IpAddr;

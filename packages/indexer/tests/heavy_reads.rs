@@ -289,7 +289,7 @@ async fn the_large_answers_a_client_has_not_taken_yet_are_bounded() {
     let producer = actor();
     fixture.push(&BlockSpec::new(1, *producer.address.as_bytes(), Vec::new()));
     let (large, small) = (Address::from_bytes([7; 32]), Address::from_bytes([8; 32]));
-    rotate(&fixture, &large, 1_000, 8_000);
+    rotate(&fixture, &large, 1_000, 1_200);
     rotate(&fixture, &small, 10_000, 20);
     let mut config = ServerConfig::new(([127, 0, 0, 1], 0).into());
     config.clients.exempt = Vec::new();
@@ -301,14 +301,21 @@ async fn the_large_answers_a_client_has_not_taken_yet_are_bounded() {
         app.clone()
             .oneshot(request(from, "/api/account/keys", &body))
     };
-    // An answer of more than a client's share is served to a client that holds none.
-    let held = ask("192.0.2.1", &large).await.expect("an answer");
-    assert_eq!(held.status(), StatusCode::OK);
-    let length = held.headers()["content-length"].to_str().expect("a length");
-    let length: usize = length.parse().expect("a number");
-    assert!(length > ANSWER_SHARE, "{length}");
-    // While the client has not taken it, it gets small answers and no other large one, and another
-    // client gets its own.
+    // Without a page the answer is the first 1,000 events, and a client that takes none of its
+    // answers gets as many as its share holds.
+    let mut held = Vec::new();
+    let mut length = 0;
+    while (held.len() + 1) * length <= ANSWER_SHARE {
+        let answer = ask("192.0.2.1", &large).await.expect("an answer");
+        assert_eq!(answer.status(), StatusCode::OK, "after {}", held.len());
+        let bytes = answer.headers()["content-length"]
+            .to_str()
+            .expect("a length");
+        length = bytes.parse::<usize>().expect("a number");
+        held.push(answer);
+    }
+    assert!(length > 4_000_000 && held.len() == 7, "{length}");
+    // One more is refused; it still gets small answers, and another client gets its own.
     let again = ask("192.0.2.1", &large).await.expect("an answer");
     assert_eq!(again.status(), StatusCode::SERVICE_UNAVAILABLE);
     let light = ask("192.0.2.1", &small).await.expect("an answer");
@@ -316,12 +323,12 @@ async fn the_large_answers_a_client_has_not_taken_yet_are_bounded() {
     let other = ask("192.0.2.2", &large).await.expect("an answer");
     assert_eq!(other.status(), StatusCode::OK);
     // Taken, it is the whole answer, and its bytes are free again; so are those of one dropped.
-    let taken = to_bytes(held.into_body(), usize::MAX)
-        .await
-        .expect("a body");
+    let taken = held.pop().expect("an answer").into_body();
+    let taken = to_bytes(taken, usize::MAX).await.expect("a body");
     assert_eq!(taken.len(), length);
     let taken: Value = serde_json::from_slice(&taken).expect("JSON");
-    assert_eq!(taken["events"].as_array().map(Vec::len), Some(8_000));
+    assert_eq!(taken["events"].as_array().map(Vec::len), Some(1_000));
+    assert_eq!(taken["total_count"], json!(1_200));
     drop(ask("192.0.2.1", &large).await.expect("an answer"));
     let last = ask("192.0.2.1", &large).await.expect("an answer");
     assert_eq!(last.status(), StatusCode::OK);

@@ -252,3 +252,39 @@ fn a_range_of_the_key_history_is_that_part_of_the_whole() {
         }
     }
 }
+
+#[test]
+fn a_page_of_the_key_history_and_the_first_thousand_without_one() {
+    let (fixture, connection) = history("whole-keys-paged");
+    let ask = |more: Value| {
+        let address = text(&heartwood_primitives::Address::from_bytes(ACCOUNT));
+        let mut body = json!({ "account_identifier": { "address": address } });
+        (body.as_object_mut().unwrap()).extend(more.as_object().unwrap().clone());
+        fixture.ask("/account/keys", body).body
+    };
+    let whole = ask(json!({}));
+    assert!(whole.get("total_count").is_none() && whole.get("next_offset").is_none());
+    let events = whole["events"].as_array().unwrap().clone();
+    let page = ask(json!({ "offset": 40, "limit": 7, "min_block": 11 }));
+    assert_eq!(page["events"].as_array().unwrap(), &events[50..57]);
+    assert_eq!(
+        (&page["total_count"], &page["next_offset"]),
+        (&json!(290), &json!(47))
+    );
+    assert_eq!(page["authentication"], whole["authentication"]);
+    connection
+        .execute_batch(
+            "INSERT INTO transactions SELECT height, position + 10 * n, randomblob(32), 1, 6, 'X', sender,
+                 nonce, fee, memo, 0, bytes FROM transactions,
+                 (SELECT 1 n UNION SELECT 2 UNION SELECT 3) WHERE position = 2;
+             INSERT INTO key_events SELECT height, position + 10 * n, 0, account, 'account_key_rotated',
+                 key_id, public_key, NULL, NULL FROM key_events, (SELECT 1 n UNION SELECT 2 UNION SELECT 3);",
+        )
+        .unwrap();
+    let cut = ask(json!({}));
+    assert_eq!(cut["events"].as_array().unwrap().len(), 1_000);
+    assert_eq!(
+        (&cut["total_count"], &cut["next_offset"]),
+        (&json!(1_200), &json!(1_000))
+    );
+}

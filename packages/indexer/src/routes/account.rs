@@ -6,9 +6,9 @@ use serde_json::{Value, json};
 use super::errors::ApiError;
 use super::facts::Facts;
 use super::render::{self, block_identifier, transaction_identifier};
-use super::request::{Fields, currency, heights};
+use super::request::{Fields, Paging, currency, heights};
 use super::search::{
-    Where, blob, counted, finish_list, height_of, id32, int, page_rows, start, u128_of,
+    Where, blob, counted, finish, finish_list, height_of, id32, int, page_rows, start, u128_of,
 };
 use super::{Answer, Context, text};
 use crate::received::{ALL_KINDS, TRANSACTION_KINDS, TRANSACTION_KINDS_SQL};
@@ -250,11 +250,24 @@ impl Authentication {
     }
 }
 
+/// The most events of an answer of `/account/keys` to a request that asks for no page.
+const EVENTS_MAX: u64 = 1_000;
+
 /// `/account/keys` (section 2.8). The authentication record is the account's at the stamp; the
-/// events are those of `min_block` to `max_block`, in chronological order.
+/// events are those of `min_block` to `max_block`, in chronological order: a page of them, or the
+/// first 1,000 of them.
 pub fn keys(context: &Context, fields: &Fields) -> Answer {
     let account = super::request::account_identifier(context, fields, "account_identifier")?;
     let include_keys = fields.flag("include_keys", false)?;
+    let paged = fields.get("offset").is_some() || fields.get("limit").is_some();
+    let page = match paged {
+        true => fields.paging()?,
+        false => Paging {
+            offset: 0,
+            limit: EVENTS_MAX,
+        },
+    };
+    let shown = page.offset..page.offset.saturating_add(page.limit);
     context.read(|snapshot| {
         let tip = snapshot.tip.ok_or_else(ApiError::unavailable)?;
         let (min, max) = heights(fields, tip.height)?;
@@ -273,6 +286,7 @@ pub fn keys(context: &Context, fields: &Fields) -> Answer {
         ])?;
         let mut authentication = Authentication::default();
         let mut events = Vec::new();
+        let mut matching: u64 = 0;
         // One row at a time: an event outside the range is replayed and not held.
         while let Some(row) = rows.next()? {
             let event = StoredKeyEvent {
@@ -289,6 +303,11 @@ pub fn keys(context: &Context, fields: &Fields) -> Answer {
             let replaced = authentication.apply(&event)?;
             let at = height_of(event.height)?;
             if at < min || at > max {
+                continue;
+            }
+            let entry = matching;
+            matching = matching.saturating_add(1);
+            if !shown.contains(&entry) {
                 continue;
             }
             let mut entry = json!({
@@ -324,7 +343,12 @@ pub fn keys(context: &Context, fields: &Fields) -> Answer {
         }
         let mut answer = start(context, tip)?;
         answer.insert("authentication".into(), authentication.record(include_keys));
+        let returned = events.len();
         answer.insert("events".into(), Value::Array(events));
+        // An answer that holds every event to a request without a page has neither count.
+        if paged || matching > EVENTS_MAX {
+            finish(&mut answer, &page, returned, matching);
+        }
         Ok(answer)
     })
 }

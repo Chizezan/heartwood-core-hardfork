@@ -424,8 +424,9 @@ Order: the reverse of the table order of section 3 (newest block first). Errors:
 ### 2.8 `/account/keys`
 
 The account's key history. Request: `account_identifier`, `include_keys` (optional, default
-`false`), `min_block`, `max_block`. Response: the stamp, `authentication` (the account's record at
-the stamp, as in `/account/details` of `api.md`) and `events`, in chronological order:
+`false`), `min_block`, `max_block`, `offset`, `limit`. Response: the stamp, `authentication` (the
+account's record at the stamp, as in `/account/details` of `api.md`), `events`, in chronological
+order, and, as below, `total_count` and `next_offset`:
 
 | Field | Value |
 |---|---|
@@ -435,6 +436,12 @@ the stamp, as in `/account/details` of `api.md`) and `events`, in chronological 
 | `replaced_key_id` | Optional: the key a rotation replaced |
 | `threshold`, `members` | For `multisig_registered`: the threshold and the member key ids |
 | `public_key` | Optional hexadecimal key (`include_keys`), for the events that have `key_id` |
+
+With `offset` or `limit` the answer is a page of the events, as in the other lists, with
+`total_count` and, when more events follow, `next_offset`. With neither, it holds the first 1,000
+events of the range; `total_count` and `next_offset` are present only when it leaves events out, and
+the rest is read with `offset` from `next_offset` on. `authentication` is the current record in
+either case.
 
 Errors: `indexer_behind`. The validators portal checks a signed account link against this list after a key rotation: the
 link's key must be one of the account's keys at the time of the link.

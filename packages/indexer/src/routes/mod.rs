@@ -278,7 +278,14 @@ pub const ROUTES: &[RouteSpec] = &[
     ),
     post!(
         "/account/keys",
-        [ACCOUNT, "include_keys", "min_block", "max_block"],
+        [
+            ACCOUNT,
+            "include_keys",
+            "min_block",
+            "max_block",
+            "offset",
+            "limit"
+        ],
         [ACCOUNT],
         account::keys
     ),
