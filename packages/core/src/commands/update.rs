@@ -12,8 +12,9 @@
 //!    its release, no features, its store schema and, since it is stated, its index schema).
 //! 4. Before anything stops: each role to restart must run this file and pass its start checks,
 //!    the new binary must parse its command line (`internal parse-argv`, which also refuses a
-//!    start whose `app.json` the new binary would refuse for a package listed twice in a profile,
-//!    so that the update of a role that runs with such a file stops here), the version floor in
+//!    start whose `app.json` the new binary would refuse for a package listed twice in a profile
+//!    or for its peer-to-peer options, such as an address range in `whitelist`, so that the update
+//!    of a role that runs with such a file stops here), the version floor in
 //!    force must admit the new version, and a store or index schema change needs `--yes`. An
 //!    indexer whose index the binary to be run does not read, or whose index cannot be read, is
 //!    left as it is and named, and the other roles go on (`unread_index`).
@@ -124,8 +125,8 @@ pub enum Internal {
     /// Check the stopped store against this release and offer a guarded rollback.
     OfferRollback(super::snapshot::RollbackFlags),
     /// Exit 0 when this binary parses the command line after `--` (the program first), 2 when not,
-    /// or when it is a role's start or run whose `app.json` lists a package twice in a profile
-    /// (this binary would refuse to start it).
+    /// or when it is a role's start or run whose `app.json` lists a package twice in a profile or
+    /// holds peer-to-peer options that a relay or core refuses (this binary would not start it).
     ParseArgv {
         /// The command line.
         #[arg(last = true, num_args = 0.., allow_hyphen_values = true)]
@@ -179,11 +180,15 @@ fn started(command: &super::Command) -> Option<(Role, heartwood_cli::instance::I
 
 /// For `internal parse-argv`: the refusal of a role's start `command` whose `app.json` lists a
 /// package twice in a profile, which this binary refuses to start since 0.2.3 (the relay read
-/// the last entry, the forger the first). An earlier binary that updates to this one asks before
-/// anything stops, so a role that runs with such a file is left running and the text says what
-/// to change. Any other trouble with the file is left to the role's own start.
+/// the last entry, the forger the first), or whose peer-to-peer options a relay or core refuses,
+/// such as an address range in `whitelist` or `blacklist`, which 0.2.1 started with. An earlier
+/// binary that updates to this one asks before anything stops, so a role that runs with such a
+/// file is left running and the text says what to change. The options are read without the
+/// variables, which the role's own start may see otherwise. Any other trouble with the file is
+/// left to that start.
 fn app_refusal(command: &super::Command) -> Option<String> {
-    use heartwood_kernel::config::{Role as Profile, app};
+    use crate::config::Package;
+    use heartwood_kernel::config::{Env, Role as Profile, app};
     let (role, flags) = started(command)?;
     let env = |name: &str| std::env::var(name).ok();
     let (home, cwd) = (std::env::home_dir(), std::env::current_dir());
@@ -195,14 +200,21 @@ fn app_refusal(command: &super::Command) -> Option<String> {
         Role::Core => Profile::Core,
         Role::Indexer => Profile::Indexer,
     };
-    match app::load(&instance.paths.config, profile) {
-        Err(twice @ app::AppConfigError::Twice { .. }) => Some(format!(
-            "{}: {twice}, then run the update again: this release does not start the {} with that file; nothing was stopped",
-            instance.paths.config.join("app.json").display(),
-            role.name()
-        )),
-        _ => None,
-    }
+    let why = match app::load(&instance.paths.config, profile) {
+        Err(twice @ app::AppConfigError::Twice { .. }) => twice.to_string(),
+        Ok(app) if matches!(role, Role::Relay | Role::Core) => {
+            let named = |p: &&app::PluginEntry| Package::named(&p.package) == Some(Package::P2p);
+            let entry = app.plugins.iter().find(named)?;
+            let refused = crate::options::p2p(&entry.options, &Env::default()).err()?;
+            format!("{refused}: correct it")
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "{}: {why}, then run the update again: this release does not start the {} with that file; nothing was stopped",
+        instance.paths.config.join("app.json").display(),
+        role.name()
+    ))
 }
 
 /// Run `update`.

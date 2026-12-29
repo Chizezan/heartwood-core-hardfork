@@ -1743,7 +1743,7 @@ These options are also in the `heartwood-p2p` entry of `app.json`; none has an e
 
 | What | Default | Option |
 | --- | --- | --- |
-| The addresses a candidate peer must match to be taken as a peer, as the kernel's address globs (`203.0.113.*`) or addresses in any spelling (`2001:DB8::7`, `::ffff:203.0.113.7`); any other entry (a CIDR block such as `203.0.113.0/24`, a range, a name) matches no one and stops the start. An IPv6 glob is written as the address is written (`2001:db8::*`): one with zeros written out before the first `::` (`2001:db8:0:0:*`), a group with a leading zero (`2001:0db8:*`) or a dotted part (`::ffff:203.0.113.*`, written `203.0.113.*`) stops the start too | every address (`["*"]`) | `whitelist` |
+| The addresses a candidate peer must match to be taken as a peer, as the kernel's address globs (`203.0.113.*`) or addresses in any spelling (`2001:DB8::7`, `::ffff:203.0.113.7`); any other entry (a CIDR block such as `203.0.113.0/24`, a range, a name) matches no one and stops the start. An IPv6 glob is written as the address is written (`2001:db8::*`): one with zeros written out before the first `::` (`2001:db8:0:0:*`), a group with a leading zero (`2001:0db8:*`) or a dotted part (`::ffff:203.0.113.*`, written `203.0.113.*`) matches no one; the node starts with it, and the start's log and the doctor's `config.load` name it in a warning. A `whitelist` that holds only such entries takes no candidate peer; correct them rather than remove them, as an empty list (`[]`) matches every address | every address (`["*"]`) | `whitelist` |
 | The addresses never taken as a peer, read as `whitelist`. Both lists judge the candidate peers the node would take into its peer list; they do not refuse an incoming connection, which the connection limits and bans govern | none | `blacklist` |
 | How long a new peer's ping may take, and the ping of a full check of the peer list, in milliseconds | 60,000 (60 s) | `verifyTimeout` |
 | How long a `getBlocks` request that names no timeout of its own may take, in milliseconds | 30,000 (30 s) | `getBlocksTimeout` |
@@ -2489,7 +2489,12 @@ heartwood update --network testnet --reinstall             download, check and i
    node started before 0.2.3 runs with and 0.2.3 refuses (section 4), stops the update here with
    `<name>: the new binary refuses its command line: <config>/app.json: app.json lists <package> twice
    in its <profile> profile: keep one of the two entries, then run the update again: ... nothing was
-   stopped`, and the role runs on.
+   stopped`, and the role runs on. The `heartwood-p2p` options of a relay's or core's profile that
+   stop its start end the update here in the same way (`... app.json: the heartwood-p2p option
+   whitelist is not valid: ...: correct it, then run the update again: ...`), such as an address range
+   in `whitelist` or `blacklist`, which 0.2.1 ran with (section 15).
+   An update that restarts nothing (`--yes` alone, or `--no-restart`) asks none of this: correct
+   `app.json` first, or the role stays stopped at its next restart or crash.
    A forger or a relay with sealed keys needs a passphrase file in its recorded command line, a
    `--passphrase-file` or `--relay-passphrase-file` given to `update`, or a terminal. A node run with
    `run` in a terminal, or under a system unit when you are not root, is refused, as its own `restart`

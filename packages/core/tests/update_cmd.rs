@@ -505,6 +505,64 @@ fn internal_parse_argv_refuses_a_start_whose_app_json_lists_a_package_twice() {
 }
 
 #[test]
+fn internal_parse_argv_refuses_a_start_whose_lists_the_relay_would_refuse() {
+    // A relay that an earlier release runs with such a list: the update that brings this release
+    // stops before anything is stopped, with the entry and the way out. An entry that is only
+    // warned about, a file that is not read here, and a role that reads no list pass.
+    let home = Home::new("parse-argv-lists");
+    let config = home.dir.join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    let parse = |role: &str, options: &str| {
+        let p2p = format!(r#"[{{"package": "heartwood-p2p", "options": {options}}}]"#);
+        let app = format!(
+            r#"{{"core": {{"plugins": {p2p}}}, "relay": {{"plugins": {p2p}}}, "forger": {{"plugins": []}}}}"#
+        );
+        fs::write(config.join("app.json"), app).unwrap();
+        let mut command = Command::new(BIN);
+        command.args(["internal", "parse-argv", "--", "/x/heartwood", role, "run"]);
+        command.args(["--token", "a", "--network", "testnet"]);
+        command.env("HOME", home.dir.join("home"));
+        command.env("HEARTWOOD_PATH_CONFIG", &config);
+        command.output().unwrap()
+    };
+    for role in ["relay", "core"] {
+        for key in ["whitelist", "blacklist"] {
+            for (list, named) in [
+                (r#"["*", "203.0.113.0/24"]"#, "\"203.0.113.0/24\""),
+                (r#"["203.0.113.1-203.0.113.9"]"#, "203.0.113.1-203.0.113.9"),
+                (r#"["peer.example"]"#, "peer.example"),
+                (r#"[" "]"#, "entry \" \""),
+                (r#"[""]"#, "must hold non-empty strings"),
+                ("[7]", "must hold non-empty strings"),
+                (r#""*""#, "must be an array"),
+            ] {
+                let out = parse(role, &format!(r#"{{"{key}": {list}}}"#));
+                refused(&out, 2, named);
+                let stderr = text(&out.stderr);
+                for part in [
+                    "app.json: the heartwood-p2p option",
+                    key,
+                    "run the update again",
+                    &format!("does not start the {role} with that file"),
+                    "nothing was stopped",
+                ] {
+                    assert!(stderr.contains(part), "{part}: {stderr}");
+                }
+            }
+            for list in [
+                r#"["2001:db8:0:0:*"]"#,
+                r#"["2001:0db8:*", "::ffff:203.0.113.*"]"#,
+                r#"["203.0.113.*", "2001:db8::*"]"#,
+                "[]",
+            ] {
+                ok(&parse(role, &format!(r#"{{"{key}": {list}}}"#)));
+            }
+        }
+    }
+    ok(&parse("forger", r#"{"whitelist": ["203.0.113.0/24"]}"#));
+}
+
+#[test]
 fn check_says_what_is_newer_and_changes_nothing() {
     let home = Home::new("check");
     home.good_release();

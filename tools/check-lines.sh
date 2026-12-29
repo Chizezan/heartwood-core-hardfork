@@ -1177,7 +1177,10 @@ CHECKS=(
     # signals, the timer and oneshot callers, the update download's total time, the announcements keyed by source, the
     # package listed twice and the version floor beside the open-files limit and the other fixes of 0.2.2; together it
     # measures 14,540, nothing trimmed.
-    "heartwood-core:packages/core/src !packages/core/src/harness.rs !packages/core/src/selftest_seams.rs:14550"
+    # heartwood-core goes from 14,550 to 14,600 for the peer-to-peer options an update asks the new binary about
+    # before anything stops, and the start's warnings of list entries that match no peer; it measures 14,562, nothing
+    # trimmed.
+    "heartwood-core:packages/core/src !packages/core/src/harness.rs !packages/core/src/selftest_seams.rs:14600"
     "heartwood-core test support (difftest only):packages/core/src/harness.rs packages/core/src/selftest_seams.rs:"
     # The secret memory crate (new): 280 measured; the one unsafe file is listed apart.
     "heartwood-memlock:packages/memlock/src:300"
