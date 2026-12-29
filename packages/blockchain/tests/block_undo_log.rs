@@ -11,14 +11,18 @@ mod lifted;
 use common::{Actor, LATE, Net, Scratch};
 use heartwood_blockchain::{ChainRules, ChainStore, Processed, RestorePath, restore, rollback};
 use heartwood_crypto::Milestones;
+use heartwood_crypto::assets::{EscrowId, SwapOffer, hash_lock, native_asset_id};
 use heartwood_crypto::transactions::builders::Builder;
 use heartwood_crypto::transactions::types::Operation;
 use heartwood_crypto::transactions::{MemberKey, Transaction, UnsignedTransaction};
 use heartwood_database::{AssetFilter, ChainRead};
-use heartwood_primitives::{Address, Amount, Hrp};
-use heartwood_state::State;
+use heartwood_primitives::{Address, Amount, AssetId, Hrp};
 use heartwood_state::digest::csd2;
+use heartwood_state::finality::stall::Pause;
 use heartwood_state::persist::{encode_block_undo, export_layers, export_records};
+use heartwood_state::undo::UndoLog;
+use heartwood_state::{ApplyContext, BlockScope, Ledger, State, TransactionHandlers};
+use heartwood_transactions::Handlers;
 use heartwood_transactions::handlers::transaction::fee_floor;
 use heartwood_transactions::pool_query::tx_rules;
 use lifted::{Lifted, SEATS, SetHash};
@@ -28,11 +32,13 @@ use lifted::{Lifted, SEATS, SetHash};
 fn net() -> Net {
     let later = r#", {"height": 3, "seedbed.assets": true, "seedbed.timeLocks": true,
         "timeLocks.maxEntries": 256, "timeLocks.minEntryWholeUnits": 1,
+        "seedbed.htlc": true, "htlc.minLockBlocks": 5, "seedbed.swaps": true,
         "dynamicFees.addonBytes": {"transfer": 85, "validatorUpdate": 98,
         "validatorRegistration": 98, "vote": 98, "assetCreate": 2400000,
         "assetMetadataUpdate": 32000, "authorityPropose": 32000, "authorityAccept": 32000,
         "authorityCancel": 32000, "authorityRenounce": 32000, "assetExit": 0,
-        "timeLockTransfer": 32000, "timeLockClaim": 0}}"#;
+        "timeLockTransfer": 32000, "timeLockClaim": 0, "htlcLock": 32000, "htlcClaim": 0,
+        "htlcRefund": 0, "swap": 0}}"#;
     let extra = r#""finality.rulesFrom": true, "finality.electionCheckRounds": 24,"#;
     let text = lifted::milestones_text(extra, later);
     let milestones =
@@ -338,4 +344,136 @@ fn the_index_names_the_transaction_of_each_asset_that_a_block_creates() {
     assert_eq!(world.restart(), RestorePath::Replayed);
     assert_eq!(world.bytes(), after);
     assert_eq!(rows(&world), sorted(wanted));
+}
+
+/// One asset in the hands of two accounts, by eight transactions: created, sent there and back,
+/// locked and claimed, swapped for ROOT, taken out of the supply, and sent once more. The asset and
+/// the block's transactions.
+fn trade(net: &Net, state: &State) -> (AssetId, Vec<Transaction<Operation>>) {
+    let [maker, taker] = [&net.others[4], &net.others[5]];
+    let nonce = |who: &Actor| (state.ledger().account(&who.address)).map_or(0, |a| a.nonce());
+    let chain = &net.chain_scope.chain;
+    let (id, hash) = (chain.chain_id, &chain.genesis_hash);
+    let asset = native_asset_id(id, hash, &maker.address, nonce(maker) + 1);
+    let to = |who: &Actor, units| [(who.address, Amount::new(units))];
+    let secret = [7; 32];
+    let create = signed(net, state, maker, 1, &|b| {
+        b.asset_create("Test asset", "ONE", 0, 1_000, None, &[(taker.address, 10)])
+            .expect("a creation")
+    });
+    let there = signed(net, state, maker, 2, &|b| {
+        b.transfer_asset(asset, &to(taker, 200))
+            .expect("a transfer")
+    });
+    let back = signed(net, state, taker, 1, &|b| {
+        b.transfer_asset(asset, &to(maker, 5)).expect("a transfer")
+    });
+    let lock = signed(net, state, maker, 3, &|b| {
+        b.htlc_lock(asset, taker.address, 30, hash_lock(&secret), 5_000)
+            .expect("a lock")
+    });
+    let claim = signed(net, state, taker, 2, &|b| {
+        b.htlc_claim(asset, EscrowId::htlc(&lock.id()), secret)
+            .expect("a claim")
+    });
+    // The swap takes the maker's fourth nonce.
+    let named = nonce(maker) + 3;
+    let offer = SwapOffer::new(maker.address, asset, 7, AssetId::ROOT, 9, 5_000, named);
+    let offer = offer.expect("an offer");
+    let swap = signed(net, state, taker, 3, &|b| {
+        let key = MemberKey {
+            member: 0,
+            secret: &maker.secret,
+        };
+        let witness = b.sign_offer(&offer, &[key], false).expect("signed");
+        b.swap(offer, witness).expect("a swap")
+    });
+    let exit = signed(net, state, maker, 5, &|b| {
+        b.asset_exit(asset, 50).expect("an exit")
+    });
+    let last = signed(net, state, taker, 4, &|b| {
+        b.transfer_asset(asset, &to(maker, 1)).expect("a transfer")
+    });
+    let block = vec![create, there, back, lock, claim, swap, exit, last];
+    (asset, block)
+}
+
+/// The log of each transaction of `block`, each applied in a scope of its own.
+fn single_logs(net: &Net, state: &State, block: &[Transaction<Operation>]) -> Vec<UndoLog> {
+    let mut ledger = state.ledger().clone();
+    let ctx = ApplyContext {
+        finalized_height: Some(state.finalized_height().unwrap_or(0)),
+        ..net.block_context(state.height() + 1)
+    };
+    let mut scope = BlockScope::plain(Pause::Free);
+    let apply = |transaction| {
+        ledger.begin_scope();
+        let verdict = Handlers.apply(&ctx, &mut ledger, transaction, &mut scope);
+        let log = ledger.end_scope();
+        verdict.expect("a valid transaction");
+        log
+    };
+    block.iter().map(apply).collect()
+}
+
+/// What a join of `logs` has to be, made without joining: the image of every record that one of
+/// them names, and of the counters of ROOT and `asset`, taken from `before`, the ledger before the
+/// first of them.
+fn images_of(before: &Ledger, logs: &[UndoLog], asset: AssetId) -> UndoLog {
+    let mut join = UndoLog::new();
+    for log in logs {
+        (log.touched_accounts()).for_each(|at| join.capture_account(before.accounts(), at));
+        (log.touched_validators()).for_each(|at| join.capture_validator(before.validators(), at));
+        (log.touched_keys()).for_each(|key| join.capture_key(before.key_index(), key));
+        (log.touched_names()).for_each(|name| join.capture_name(before.names(), name));
+        (log.asset_images().records.keys()).for_each(|id| join.capture_asset(before.assets(), id));
+        (log.escrow_images().entries.keys())
+            .for_each(|id| join.capture_escrow(before.escrow(), id, &asset));
+    }
+    // Every credit and debit names the counters of the asset it moves; a fee moves ROOT.
+    join.capture_supply(before.supply(), &AssetId::ROOT);
+    join.capture_supply(before.supply(), &asset);
+    join
+}
+
+#[test]
+fn a_block_that_writes_one_asset_and_one_account_many_times_keeps_the_oldest_images() {
+    let net = net();
+    let mut world = World::new(&net, "undo-trade");
+    let start = world.payments(1);
+    world.accept(6, &start);
+    let (before, state) = (world.bytes(), world.chain.state.clone());
+    let (asset, block) = trade(&net, &state);
+    let logs = single_logs(&net, &state, &block);
+    // What the test is about: records with an image in several logs.
+    let maker = net.others[4].address;
+    let held = |test: &dyn Fn(&UndoLog) -> bool| logs.iter().filter(|log| test(log)).count();
+    assert!(held(&|log| log.touched_accounts().any(|at| *at == maker)) >= 7);
+    assert_eq!(held(&|log| !log.escrow_images().is_empty()), 2);
+
+    let bytes = world.accept(7, &block);
+    let after = world.bytes();
+    let (_, undo) = world.chain.state.newest_undo().expect("a record");
+    assert_eq!(undo.transactions, [images_of(state.ledger(), &logs, asset)]);
+    // The logs one by one, as an earlier release stores them, hold more bytes and restore the same.
+    let mut one_by_one = undo.clone();
+    one_by_one.transactions = logs;
+    let stored = encode_block_undo(undo).expect("encoded");
+    assert!(stored.len() < encode_block_undo(&one_by_one).expect("encoded").len());
+
+    world.revert();
+    assert_eq!(world.bytes(), before);
+    assert_eq!(world.restart(), RestorePath::FromRecords);
+    assert_eq!(world.bytes(), before);
+    world.take(&bytes);
+    assert_eq!(world.bytes(), after);
+    assert_eq!(world.restart(), RestorePath::FromRecords);
+    let (_, read) = world.chain.state.newest_undo().expect("a record");
+    assert_eq!(encode_block_undo(read).expect("encoded"), stored);
+    world.revert();
+    assert_eq!(
+        world.bytes(),
+        before,
+        "taken back through the stored record"
+    );
 }
