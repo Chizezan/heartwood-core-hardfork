@@ -643,7 +643,10 @@ CHECKS=(
     # the merged head, measures 8,243 and its ceiling is set to 8,250, the measured count rounded up to the next 50 (under the asset stage's cap of 8,745 on this counter; over the FIN-4 cap of 7,945; caps are judged once on the final tree).
     # heartwood-state goes from 9,650 to 9,700 for the jail leave rule and the recovery set id bound from the security test; it measures 9,661.
     # Election milestone, activity records, opener transitions and restoration. Measured 9,991 lines, rounded up to 10,000.
-    "heartwood-state:packages/state/src:10000"
+    # heartwood-state goes from 10,000 to 10,050 for the one undo log of a block's transactions (the joined log and the
+    # assets the block created, handed to the commit) and the one pass over the vote weights of a changed balance; it
+    # measures 10,043, nothing trimmed.
+    "heartwood-state:packages/state/src:10050"
     "heartwood-state account keys:packages/state/src/wallets/keys.rs:"
     "heartwood-state delegate keys:packages/state/src/wallets/validator_keys.rs:"
     "heartwood-state wallets, ranking and rounds:packages/state/src/wallets packages/state/src/dpos packages/state/src/round_state.rs:"
