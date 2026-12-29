@@ -1364,6 +1364,11 @@ place before it is answered
 `unavailable` (503); a client's second heavy read while its first runs is answered `unavailable` at
 once.
 
+The indexer holds at most 256 MiB of large answers (more than 256 KiB each) that clients have not
+taken yet, 32 MiB of them for one client, and closes the connection of a client that takes an answer
+at less than 4 KiB a second for longer than a minute. An edge that takes an answer whole and passes it
+on at the pace of its own client does not meet the second bound.
+
 The edge in front of an indexer should limit the number of requests each client address has in
 flight, and how long a request may take, as well as the rate of requests. A rate limit alone does
 not keep a few slow reads from holding the indexer's four read connections. With the proxy listed

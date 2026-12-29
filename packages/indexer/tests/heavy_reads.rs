@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use axum::body::{Body, to_bytes};
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
+use heartwood_indexer::budget::ANSWER_SHARE;
 use heartwood_indexer::reader::Reader;
 use heartwood_indexer::routes::Context;
 use heartwood_indexer::server::{ServerConfig, router};
@@ -260,6 +261,70 @@ async fn the_key_history_and_the_declarations_take_the_place_for_heavy_reads_and
         let (status, _) = waiting.await.expect("the request ran");
         assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
+}
+
+/// Give `account` a key of 1,952 bytes in each of `events` transactions of block 1, at the
+/// positions after `first`.
+fn rotate(fixture: &Fixture, account: &Address, first: u32, events: u32) {
+    let connection = rusqlite::Connection::open(&fixture.path).expect("the index");
+    let account = hex(account.as_bytes());
+    let numbers = format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {events})"
+    );
+    connection
+        .execute_batch(&format!(
+            "BEGIN;
+             INSERT INTO transactions {numbers} SELECT 1, {first} + i, randomblob(32), 1, 6,
+                 'KEY_ROTATE', x'{account}', zeroblob(8), zeroblob(16), '', 0, x'00' FROM n;
+             INSERT INTO key_events {numbers} SELECT 1, {first} + i, 0, x'{account}',
+                 'account_key_rotated', randomblob(32), zeroblob(1952), NULL, NULL FROM n;
+             COMMIT;"
+        ))
+        .expect("the events");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_large_answers_a_client_has_not_taken_yet_are_bounded() {
+    let mut fixture = Fixture::new("held-answers");
+    let producer = actor();
+    fixture.push(&BlockSpec::new(1, *producer.address.as_bytes(), Vec::new()));
+    let (large, small) = (Address::from_bytes([7; 32]), Address::from_bytes([8; 32]));
+    rotate(&fixture, &large, 1_000, 8_000);
+    rotate(&fixture, &small, 10_000, 20);
+    let mut config = ServerConfig::new(([127, 0, 0, 1], 0).into());
+    config.clients.exempt = Vec::new();
+    let app = router(four_connections(&fixture), &config);
+    let ask = |from: &str, of: &Address| {
+        let mut body = network();
+        body["account_identifier"] = json!({ "address": text(of) });
+        body["include_keys"] = json!(true);
+        app.clone()
+            .oneshot(request(from, "/api/account/keys", &body))
+    };
+    // An answer of more than a client's share is served to a client that holds none.
+    let held = ask("192.0.2.1", &large).await.expect("an answer");
+    assert_eq!(held.status(), StatusCode::OK);
+    let length = held.headers()["content-length"].to_str().expect("a length");
+    let length: usize = length.parse().expect("a number");
+    assert!(length > ANSWER_SHARE, "{length}");
+    // While the client has not taken it, it gets small answers and no other large one, and another
+    // client gets its own.
+    let again = ask("192.0.2.1", &large).await.expect("an answer");
+    assert_eq!(again.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let light = ask("192.0.2.1", &small).await.expect("an answer");
+    assert_eq!(light.status(), StatusCode::OK);
+    let other = ask("192.0.2.2", &large).await.expect("an answer");
+    assert_eq!(other.status(), StatusCode::OK);
+    // Taken, it is the whole answer, and its bytes are free again; so are those of one dropped.
+    let taken = to_bytes(held.into_body(), usize::MAX)
+        .await
+        .expect("a body");
+    assert_eq!(taken.len(), length);
+    let taken: Value = serde_json::from_slice(&taken).expect("JSON");
+    assert_eq!(taken["events"].as_array().map(Vec::len), Some(8_000));
+    drop(ask("192.0.2.1", &large).await.expect("an answer"));
+    let last = ask("192.0.2.1", &large).await.expect("an answer");
+    assert_eq!(last.status(), StatusCode::OK);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

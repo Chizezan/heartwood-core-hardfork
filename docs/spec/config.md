@@ -356,6 +356,8 @@ not started. The base path is `/api` and is not an option (`indexer.md`, section
 | Request read window | 60 seconds | The clock starts on the first read that supplies bytes. A later read that supplies bytes at or after the deadline fails. Starting the response write clears the clock |
 | Connection life | 600 seconds | The connection closes when idle between requests after this age. A request being served or an open event stream keeps it busy |
 | Buffered request bodies | 64 MiB across the listener, 8 MiB per counted client | The initial reservation is the declared `Content-Length` clamped to 1 byte through 64 KiB, or 1 byte if absent. It grows as body bytes arrive. A request over budget is answered `unavailable` (503) |
+| Large answers held | 256 MiB across the listener, 32 MiB per counted client | An answer of more than 256 KiB is counted from when it is finished until the client has taken it. One over either bound is answered `unavailable` (503); a bound of which nothing is held lets one answer of any size through |
+| Answer pace | 4,096 bytes a second, judged from 60 seconds on | The average since the answer started. The connection of a client that takes an answer more slowly is closed at the next write. An event stream is not judged |
 | Search totals remembered | 256 | At the newest indexed tip |
 | Snapshot pages remembered | 16 | Across the reader's snapshot cache |
 | Event stream keepalive | 15 seconds | An idle stream sends a comment line after this long |

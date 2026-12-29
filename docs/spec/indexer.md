@@ -130,9 +130,10 @@ Every request to `/name/list`, `/validator/snapshot`, `/validator/sharing`, `/va
 `/validator/reliability`, `/validator/declarations`, `/account/keys` or `/asset/holders` is a heavy
 read. The last is heavy whatever page it asks for, because a block below the indexed tip is read by
 scanning the whole history of the asset; `/account/keys` replays every key event of the account, and
-`/validator/declarations` looks through the transactions the validator sent. A request to `/asset/transactions`, `/lock/list`, `/swap/list`, `/finality/rounds`,
-`/validator/penalties`, `/validator/rounds`, `/validator/terms` or `/account/received` is heavy if its
-`offset` is at least 1,000, because the rows before the page are read and dropped. Each search below
+`/validator/declarations` looks through the transactions the validator sent. A request to
+`/asset/transactions`, `/lock/list`, `/swap/list`, `/finality/rounds`, `/validator/penalties`,
+`/validator/rounds`, `/validator/terms` or `/account/received` is heavy if its `offset` is at least
+1,000, because the rows before the page are read and dropped. Each search below
 is heavy if it names none of its key fields, its `offset` is at least 1,000, or it uses `operator: or`.
 
 | Search | Key fields |
@@ -150,6 +151,14 @@ read permits of the server. A client that already holds its heavy read permit is
 `unavailable` (503) if none frees in that time. It does not wait for a reader before it has a
 permit. It remembers up to 256 totals of searches and lists
 (and of holders) at the newest indexed tip: the same request at the same tip is counted once.
+
+The indexer holds a finished answer in memory until the client has taken it. Answers of more than
+256 KiB are counted while they are held: 256 MiB over all clients and 32 MiB for one counted client. An
+answer that finds no room is answered `unavailable` (503); it may be asked again when the client has
+taken its earlier answers. A bound of which nothing is held lets one answer of any size through, so a
+client that holds no other large answer gets the longest one too. A client must take an answer at 4 KiB a
+second on average, counted from the start of the answer and judged from 60 seconds after it on; the
+connection of a slower one is closed. The event stream (section 4) is not judged by this.
 
 ## 2. Routes
 
