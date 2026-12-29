@@ -989,3 +989,34 @@ fn a_resigned_validator_of_ours_fails_with_the_revoke_and_the_height_it_is_accep
         (1, Status::Pass, vec![("count", Fact::Int(2))])
     );
 }
+
+/// A resignation ends a validator's right to a new seat, not the seat it holds (`operations.md`,
+/// `VALIDATOR_RESIGN`), and `/validator` gives the status without the seat: no text of the check
+/// may say that a resigned validator is without a seat now, and each names the seat it may keep.
+#[test]
+fn no_text_about_a_resigned_validator_says_that_it_has_lost_its_seat_already() {
+    let docs = heartwood_cli::doctor::docs::docs().unwrap();
+    let entry = docs
+        .checks
+        .iter()
+        .find(|doc| doc.id == "slots.status")
+        .unwrap();
+    let mut texts = vec![("fail", &entry.rules["fail"])];
+    for key in [
+        "resigned-inactivity",
+        "resigned-temporary",
+        "resigned-permanent",
+    ] {
+        texts.push((key, &entry.advice[key]));
+    }
+    for (key, text) in texts {
+        for denied in [
+            "holds no seat and",
+            "it holds no seat",
+            "forges nothing, though",
+        ] {
+            assert!(!text.contains(denied), "{key} says {denied:?}: {text}");
+        }
+        assert!(text.contains("a seat it still holds"), "{key}: {text}");
+    }
+}

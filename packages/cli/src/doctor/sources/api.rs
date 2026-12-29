@@ -320,7 +320,7 @@ pub(crate) fn validator_address(
 pub enum ApiValidatorStatus {
     /// `active`.
     Active,
-    /// `resigned_temporary`: no seat until a revoke of the resignation.
+    /// `resigned_temporary`: no new seat until a revoke of the resignation.
     ResignedTemporary,
     /// `resigned_permanent`: for good.
     ResignedPermanent,

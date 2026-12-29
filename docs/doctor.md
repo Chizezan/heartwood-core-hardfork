@@ -49,7 +49,10 @@ What the doctor reads of this node, and what it says it cannot:
 - Our validators are the ones named with `--validator`, else the ones the forger's "Loaded" line
   and its "forged a new block" lines in the window name. `slots.status` asks the relay's
   `/validator` for each: a validator resigned temporarily (for inactivity too) or for good is a
-  `fail`, since it holds no seat and forges nothing while its forger runs on; the advice names the
+  `fail`, since it gets no new seat while its forger runs on. A seat it still holds it keeps, and
+  forges in, until the chain gives that seat to another validator; `/validator` does not say
+  whether it holds one (`ranking.seated` there tells the rank, and is false for every resigned
+  validator; `/round/validators` lists the seats), so the texts say both. The advice names the
   revoke and, for a resignation for inactivity, the earliest height it is accepted at. The forger
   itself warns once, at its start and whenever one of its validators loses its seat, when the
   relay's round seats a validator of it nowhere.

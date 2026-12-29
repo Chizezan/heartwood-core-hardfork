@@ -246,7 +246,9 @@ pub fn active(input: &CheckInput<'_>) -> Vec<Finding> {
 }
 
 /// `slots.status`: our validators' status on the chain, from the local relay's `/validator`. A
-/// validator that is resigned holds no seat and forges nothing while its forger runs on.
+/// validator that is resigned gets no new seat while its forger runs on. It keeps the seat it
+/// holds, and forges in it, until the chain replaces it; `/validator` does not say whether it
+/// still holds one, so the texts say both.
 pub fn status(input: &CheckInput<'_>) -> Vec<Finding> {
     about(input, |out| {
         let ours = ours(input.view, input.options);
