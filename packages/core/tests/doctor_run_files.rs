@@ -347,3 +347,73 @@ fn doctor_fails_the_forger_s_configuration_that_lists_a_package_twice() {
     assert_eq!(forger.len(), 1, "{:#?}", report.findings);
     assert_eq!(forger[0].advice.key, "refused", "{:#?}", forger[0]);
 }
+
+/// An IPv6 glob in the relay's lists that matches no peer: the relay starts with it, and the
+/// doctor's `config.load` warns, naming the entry and the form that works in its printed text too,
+/// where addresses are masked and an excerpt is cut. An entry the start refuses still fails.
+#[test]
+fn doctor_warns_of_a_list_entry_that_matches_no_peer() {
+    use heartwood_cli::doctor::registry::CheckId;
+    use heartwood_cli::doctor::seams::Subject;
+    use heartwood_cli::doctor::{DoctorOptions, DoctorScope, HostWorld, render, run};
+    use serde_json::{Value, json};
+    use std::fs;
+
+    let node = Node::new("relay-list-warnings", "");
+    let network = json!({
+        "name": "devnet",
+        "chainId": 1,
+        "hrp": "tice",
+        "epoch": "2026-01-01T00:00:00Z",
+        "genesisHash": "06".repeat(32),
+    });
+    node.write("crypto/network.json", &network.to_string());
+    node.write(
+        "crypto/milestones.json",
+        r#"{"milestones":[{"height":1,"activeValidators":6,"blockTime":8}]}"#,
+    );
+    node.write("crypto/genesisBlock.json", "{}");
+    node.write("crypto/exceptions.json", "{}");
+    node.write("peers.json", r#"{"list": []}"#);
+    let mut instance = node.instance(Role::Relay);
+    instance.network = "devnet".into();
+    fs::create_dir_all(instance.lock_path().parent().unwrap()).unwrap();
+    fs::write(instance.lock_path(), "").unwrap();
+    let path = node.config().join("app.json");
+    let first: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let load = |entry: &str| {
+        let mut app = first.clone();
+        for plugin in app["relay"]["plugins"].as_array_mut().unwrap() {
+            if plugin["package"] == "heartwood-p2p" {
+                plugin["options"]["blacklist"] = json!([entry]);
+            } else if plugin["package"] == "heartwood-api" {
+                // The network of this test names no port for it.
+                plugin["options"] = json!({"server": {"http": {"port": 6103}}});
+            }
+        }
+        fs::write(&path, app.to_string()).unwrap();
+        let view = node.view();
+        let scope = DoctorScope::of(&instance, None, None);
+        let world = HostWorld::new(&scope, &view);
+        let options = DoctorOptions {
+            checks: vec![CheckId::parse("config.load").unwrap()],
+            ..DoctorOptions::default()
+        };
+        let report = run(&world, &scope, &options);
+        let relay = |f: &&heartwood_cli::doctor::report::Finding| f.subject == Subject::Relay;
+        let key = report.findings.iter().find(relay).unwrap().advice.key;
+        (key.to_owned(), render::render_text(&report, false))
+    };
+    let (key, shown) = load("2001:db8:0:0:*");
+    assert_eq!(key, "warnings", "{shown}");
+    for part in [
+        "2001:db8:0:0:*",
+        "blacklist",
+        "matches no peer",
+        "the first zero groups as",
+        "::",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    assert_eq!(load("203.0.113.0/24").0, "refused");
+}

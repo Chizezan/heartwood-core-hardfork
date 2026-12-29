@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 
 use heartwood_cli::instance::check_name;
 use heartwood_crypto::transactions::registry::SeedbedFeature;
+use heartwood_p2p::P2pOptions;
 
 use crate::app::RelayError;
 use crate::commands::forger::ForgerRun;
@@ -275,6 +276,11 @@ impl RelayConfig {
                 ))
             })?;
             check_keys(package, &plugin.options, &mut warnings).map_err(config)?;
+            // Options the p2p package refuses are refused later, where they are read.
+            let p2p = (package == Package::P2p).then(|| P2pOptions::from_json(&plugin.options));
+            if let Some(Ok(p2p)) = p2p {
+                warnings.extend(p2p.warnings);
+            }
             // The core role's forger links to the core's own relay on loopback.
             let linked =
                 (role == Role::Core && package == Package::Forger).then_some(&plugin.options);
@@ -947,6 +953,47 @@ mod tests {
             warnings.iter().all(|text| !text.contains("heartwood-p2p")),
             "{warnings:?}"
         );
+    }
+
+    /// A relay whose lists hold an IPv6 glob that matches no peer starts, as it did before 0.2.3,
+    /// and its start and the doctor's `config.load` (which read these warnings) name the entry.
+    #[test]
+    fn a_list_entry_that_matches_no_peer_is_a_warning_of_the_configuration() {
+        let tree = crate::app::testing::Tree::new("p2p-list-warnings");
+        let package = |name: &str| serde_json::json!({"package": format!("heartwood-{name}")});
+        let write = |lists: serde_json::Value| {
+            let p2p = serde_json::json!({"package": "heartwood-p2p", "options": lists});
+            let plugins: Vec<_> = ["logger", "state", "database", "transactions", "pool"]
+                .into_iter()
+                .map(package)
+                .chain([p2p, package("blockchain"), package("api")])
+                .collect();
+            let profile = serde_json::json!({"plugins": []});
+            let relay = serde_json::json!({"plugins": plugins});
+            let app = serde_json::json!({"core": profile, "relay": relay, "forger": profile});
+            fs::write(tree.config().join("app.json"), app.to_string()).unwrap();
+        };
+        let warned = |config: &RelayConfig| -> Vec<String> {
+            let named = |text: &&String| text.contains("heartwood-p2p");
+            config.warnings.iter().filter(named).cloned().collect()
+        };
+        write(serde_json::json!({"whitelist": ["2001:db8:0:0:*"], "blacklist": ["2001:0db8:*"]}));
+        let config = tree.load();
+        let warnings = warned(&config);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].contains("whitelist: entry \"2001:db8:0:0:*\""),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[1].contains("blacklist: entry \"2001:0db8:*\""),
+            "{warnings:?}"
+        );
+        let p2p = crate::options::p2p(&config.entry(Package::P2p), &config.env).unwrap();
+        assert_eq!(p2p.whitelist, ["2001:db8:0:0:*"]);
+        assert_eq!(p2p.blacklist, ["2001:0db8:*"]);
+        write(serde_json::json!({"whitelist": ["2001:db8::*"], "blacklist": ["203.0.113.*"]}));
+        assert!(warned(&tree.load()).is_empty());
     }
 
     /// The known keys are the keys the readers read: the peer-to-peer reader's relay role,
