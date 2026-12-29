@@ -1106,6 +1106,55 @@ async fn a_fee_below_the_floor_and_a_transaction_already_on_the_chain_are_refuse
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transaction_over_the_row_limit_is_told_in_words_to_be_split_and_no_other_refusal_changes()
+ {
+    let mut setup = Setup::new(1);
+    setup.pool = |options| options.max_touched_balance_rows = 1;
+    let served = Served::start("submit-rows", setup).await;
+    // Two credits of an account that holds one balance, under a limit of one.
+    let line = (
+        served.net.others[1].address,
+        heartwood_primitives::Amount::new(5),
+    );
+    let sender = &served.net.others[0];
+    let twice = (served.net).signed_with_nonce(&served.mirror, sender, 1, &|b| {
+        b.transfer(&[line, line]).expect("a transfer")
+    });
+    let gap = (served.net).signed_with_nonce(&served.mirror, sender, 3, &|b| {
+        b.transfer(&[line]).expect("a transfer")
+    });
+    let (status, body) = served
+        .ask(
+            "/transaction/submit",
+            json!({ "transactions": [
+                { "signed_transaction": hex::encode(twice.bytes()) },
+                { "signed_transaction": hex::encode(gap.bytes()) },
+            ] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["invalid"][0]["error"],
+        json!({
+            "code": 3000,
+            "message": "transaction_refused",
+            "description": "too_many_balance_rows: the transaction has to be split into several with fewer credits each: every credit counts all the balances of the account it pays, and together they pass the limit of 1",
+            "retriable": false,
+            "details": { "refusal": "too_many_balance_rows" },
+        })
+    );
+    // Any other refusal keeps its answer to the byte.
+    assert_eq!(
+        body["invalid"][1].to_string(),
+        format!(
+            r#"{{"index":1,"transaction_identifier":{{"hash":"{}"}},"error":{{"code":3000,"message":"transaction_refused","retriable":false,"details":{{"refusal":"bad_nonce"}}}}}}"#,
+            hex::encode(&gap.id().0)
+        )
+    );
+    served.node.stop().expect("a clean stop");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_valid_transaction_the_pool_has_no_room_for_is_an_excess_and_not_an_invalid_one() {
     let mut setup = Setup::new(1);
     setup.pool = |options| options.max_transactions_per_sender = 1;
