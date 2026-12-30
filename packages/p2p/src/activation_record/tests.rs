@@ -792,7 +792,7 @@ fn a_withdrawal_is_kept_across_a_restart_and_an_older_tagged_attestation_does_no
 }
 
 #[test]
-fn an_older_tagged_attestation_after_a_newer_untagged_one_does_not_count_on_a_fresh_record() {
+fn note_attested_on_an_empty_record_remembers_the_round_of_an_untagged_attestation() {
     let seated = unmatched(53);
     let record = ActivationRecord::new();
     attest(&record, 0, ROUND, None);

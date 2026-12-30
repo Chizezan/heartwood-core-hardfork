@@ -275,7 +275,11 @@ verified attestation names `(H, v)`, whichever peer carried it: only the validat
 can make that signature, the signing message is bound to the chain id and genesis, and an
 attestation counts only in its round or the next. An attestation of a lower round than the one the
 node holds for the validator changes nothing; a newer one replaces it, so a seat whose newer
-attestation names nothing, or another activation, no longer counts toward `(H, v)`. A tag for an
+attestation names nothing, or another activation, no longer counts toward `(H, v)`. Over a restart
+the node keeps the attestations that name an activation, and the first of a validator that names none
+after one that did; it may lose any other that names none. So after a restart one of the round
+before that names `(H, v)` can count although the node had seen a newer one that names nothing, until a
+newer attestation of the validator reaches the node again. A tag for an
 activation the node's milestones schedule, or with `v` at or below the node's own protocol version,
 is ignored, and so are the attestations of validators that hold no seat. A seat counts once,
 whether its relay's hello, its own attestation or both vouch for it. A relay that predates the
