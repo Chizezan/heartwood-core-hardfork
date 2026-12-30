@@ -7,7 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use heartwood_cli::process::{StopMarks, Supervisors, follow_once, mark_stop, path_env, tail};
+use heartwood_cli::process::{
+    StopMarks, Supervisors, follow_once, given_up, mark_stop, path_env, tail,
+};
 use heartwood_cli::process_table::{self, render};
 use heartwood_cli::seams::{Instance, Role, StatusRow, SupervisedStatus};
 use heartwood_cli::supervisor::signals::{
@@ -391,6 +393,36 @@ fn online_state() -> SupervisorState {
         unstable: 0,
         last_exit: None,
         version: "0.1.0".into(),
+    }
+}
+
+/// A supervisor that runs is given up on once it has started its node again three times since the
+/// first look, whatever it had counted by then, and another supervisor is counted anew.
+#[test]
+fn a_running_supervisor_is_given_up_on_at_its_third_restart_since_the_first_look() {
+    let relay = instance(&scratch("restarts-seen"), Role::Relay);
+    run_dir(&relay).unwrap();
+    let _lock = take_lock(&relay.supervisor_lock_path()).unwrap().unwrap();
+    let looks = [
+        (41, 7, false),
+        (41, 9, false),
+        (41, 10, true),
+        (43, 12, false),
+        (43, 14, false),
+        (43, 15, true),
+    ];
+    for (supervisor_pid, restarts, given) in looks {
+        let state = SupervisorState {
+            supervisor_pid,
+            restarts,
+            last_exit: Some("exit status: 1".into()),
+            ..online_state()
+        };
+        state.write(&relay.state_path()).unwrap();
+        let why = given_up(&relay).map(|e| e.to_string());
+        assert_eq!(why.is_some(), given, "{supervisor_pid} {restarts}: {why:?}");
+        let says = |why: String| why.contains("(exit status: 1; it keeps restarting)");
+        assert!(why.is_none_or(says));
     }
 }
 

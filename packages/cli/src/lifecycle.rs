@@ -249,7 +249,8 @@ pub trait Lifecycle {
     }
 
     /// The failed start of the relay or core `instance` when its supervisor has given up on it
-    /// (the role is `errored`), as [`crate::process::given_up`] says it, or, for a node its unit
+    /// (the role is `errored`) or keeps starting its node again, as
+    /// [`crate::process::given_up`] says it, or, for a node its unit
     /// runs, when the unit has failed or keeps starting its node again
     /// ([`crate::systemctl::UnitNode::failing`]): a wait for its sync then ends at once, with that
     /// reason, and an update is undone. `None` otherwise and by default.

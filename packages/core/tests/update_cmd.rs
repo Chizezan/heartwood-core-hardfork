@@ -4106,6 +4106,51 @@ fn a_relay_given_up_during_the_sync_wait_of_an_update_ends_the_wait_and_the_upda
     assert_eq!(home.status("relay"), "online");
 }
 
+/// A relay whose node on the new binary keeps ending after its first second, which its supervisor
+/// starts again each time and so never gives up on: the wait for its sync ends once the supervisor
+/// has started it again three times, not at `--sync-timeout`, as for a relay under its unit, and
+/// the update is undone: the earlier binary is put back and both roles run on it.
+#[test]
+fn a_relay_its_supervisor_keeps_starting_again_during_the_sync_wait_of_an_update_is_undone() {
+    let (home, synced, pass) = running_pair("supervisor-keeps-failing");
+    let ends = "\"relay run\") exec timeout --foreground 2";
+    let node = wrapper(TAG).replace(
+        "  *) exec",
+        &format!("  {ends} '{BIN}' \"$@\" ;;\n  *) exec"),
+    );
+    assert!(node.contains(ends), "{node}");
+    home.publish(&node, &home.key);
+    let old = home.inode(&home.bin());
+    let restart = ["--yes", "--restart", "--sync-timeout", "40s"];
+    let restart = [&restart[..], &["--passphrase-file", &pass]].concat();
+    let mut child = home
+        .updater(&restart)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let began = SystemClock.now_ms();
+    // The relay on the earlier binary, once that is put back, is in sync.
+    let mut replaced = false;
+    while child.try_wait().unwrap().is_none() {
+        let back = home.inode(&home.bin()) == old;
+        replaced |= !back;
+        if replaced && back {
+            synced.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let took = SystemClock.now_ms() - began;
+    let out = child.wait_with_output().unwrap();
+    refused(&out, 1, "rolled back to the previous binary");
+    refused(&out, 1, "(exit status: 124; it keeps restarting)");
+    assert!(took < 35_000, "{took} ms");
+    assert!(!text(&out.stderr).contains("not synced after"));
+    assert_eq!(home.inode(&home.bin()), old);
+    assert_eq!(home.status("relay"), "online");
+    assert_eq!(home.status("forger"), "online");
+}
+
 /// A Ctrl-C or SIGTERM that the caller ignores (a script's `trap '' INT TERM`, or a background job
 /// of a script) does not end the wait for a relay's sync: the run goes on as if none came, here to
 /// its timeout, since the stub relay never syncs.

@@ -50,7 +50,7 @@ const SETTLE_CHECKS: u32 = 4;
 
 /// How many times the manager may start a unit's node again, after this command started it (or
 /// first looked at it), before a wait for that node gives up ([`UnitNode::failing`]).
-const RESTARTS_GIVEN_UP: u32 = 3;
+pub(crate) const RESTARTS_GIVEN_UP: u32 = 3;
 
 /// The count of restarts (`NRestarts`) each unit had when this command started it or first looked
 /// at it since ([`UnitNode::failing`]), by the unit's name.

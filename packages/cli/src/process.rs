@@ -39,6 +39,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -56,6 +57,7 @@ use crate::supervisor::signals::{
 };
 use crate::supervisor::state::SupervisorState;
 use crate::supervisor::{RunDir, SuperviseArgs, VERSION, at, run_dir, write_json};
+use crate::systemctl::RESTARTS_GIVEN_UP;
 
 /// The lines `log` prints by default.
 pub const LOG_LINES: usize = 15;
@@ -66,6 +68,9 @@ const START_WAIT: Duration = Duration::from_secs(10);
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 /// How often the commands look at a lock, a process or a file.
 const POLL: Duration = Duration::from_millis(50);
+/// The count of restarts in the record of each supervisor, by its pid, when this command first
+/// looked at it ([`given_up`]).
+static RESTARTS_SEEN: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
 /// How often `log` looks for new lines when following.
 const FOLLOW: Duration = Duration::from_millis(250);
 
@@ -630,12 +635,22 @@ pub fn confirm_start(instance: &Instance) -> Result<StatusRow, ProcessError> {
 
 /// The failed start of `instance` when its supervisor has given up on it since: the supervisor has
 /// ended (its lock is free), its record says `errored`, and no node holds the role's lock. The
-/// error is the one [`confirm_start`] gives for a supervisor that gave up at the start. `None`
-/// otherwise, also for a role that a service manager or a hand runs, or that was stopped.
+/// error is the one [`confirm_start`] gives for a supervisor that gave up at the start. Also when
+/// its supervisor runs and has started its node again three times, as for a
+/// unit, since this command first looked at it: a node that ends after its first second, on which
+/// a supervisor never gives up. `None` otherwise, also for a role that a service manager or a hand
+/// runs, or that was stopped.
 pub fn given_up(instance: &Instance) -> Option<ProcessError> {
     let state = SupervisorState::read(&instance.state_path())
         .ok()
         .flatten()?;
+    if is_locked(&instance.supervisor_lock_path()).is_ok_and(|held| held) {
+        let (supervisor, restarts) = (state.supervisor_pid, state.restarts);
+        let mut seen = RESTARTS_SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let again = restarts.saturating_sub(*seen.entry(supervisor).or_insert(restarts));
+        let failing = again >= RESTARTS_GIVEN_UP;
+        return failing.then(|| exited_at_start(instance, Some(state), false));
+    }
     let free = |lock: &Path| is_locked(lock).is_ok_and(|held| !held);
     let gone = free(&instance.supervisor_lock_path()) && free(&instance.lock_path());
     (gone && state.status == SupervisedStatus::Errored)
