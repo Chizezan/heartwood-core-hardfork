@@ -4,8 +4,10 @@
 #   tools/check-licences-test.sh
 #
 # A good tree passes. An Apache-2.0 crate that depends on an AGPL-3.0-only crate (as a normal, a
-# dev or a target-specific dependency), a crate whose licence differs from REUSE.toml, an Apache-2.0
-# crate without its own LICENSE, and a crate with a licence of neither kind each fail. Runs no cargo
+# dev or a target-specific dependency, under its own name or under another one given in the crate or
+# in its workspace's table), a crate whose licence differs from REUSE.toml, an Apache-2.0
+# crate without its own LICENSE, and a crate with a licence of neither kind each fail, and so do two
+# crates of one name and a tree without a crate. Runs no cargo
 # command and needs no network.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -81,6 +83,41 @@ expect "an Apache crate with a target-specific AGPL dev-dependency fails" 1 "$wo
 make_tree "$work/renamed"
 printf '[dependencies]\nother = { package = "node", path = "../node" }\n' >>"$work/renamed/packages/lib/Cargo.toml"
 expect "an Apache crate with a renamed AGPL dependency fails" 1 "$work/renamed"
+
+make_tree "$work/shared"
+printf '[workspace.dependencies]\nother = { package = "node", path = "packages/node" }\n' >>"$work/shared/Cargo.toml"
+printf '[dev-dependencies]\nother = { workspace = true }\n' >>"$work/shared/packages/lib/Cargo.toml"
+expect "an Apache crate with an AGPL dependency renamed in the workspace's table fails" 1 "$work/shared"
+
+make_tree "$work/own"
+mkdir -p "$work/own/packages/lib/fuzz"
+printf '[package]\nname = "lib-fuzz"\nlicense = "Apache-2.0"\n[workspace]\n' >"$work/own/packages/lib/fuzz/Cargo.toml"
+printf 'Apache License\nVersion 2.0, January 2004\n' >"$work/own/packages/lib/fuzz/LICENSE"
+expect "an Apache crate that is a workspace of its own passes" 0 "$work/own"
+printf '[workspace.dependencies]\nother = { package = "node", path = "../../node" }\n[dependencies]\nother.workspace = true\n' >>"$work/own/packages/lib/fuzz/Cargo.toml"
+expect "an AGPL dependency renamed in the table of a workspace of its own fails" 1 "$work/own"
+
+make_tree "$work/shared-apache"
+printf '[workspace.dependencies]\nother = { package = "lib", path = "packages/lib" }\nnode = "1"\n' >>"$work/shared-apache/Cargo.toml"
+mkdir -p "$work/shared-apache/packages/lib/more"
+printf '[package]\nname = "more"\nlicense = "Apache-2.0"\n[dependencies]\nother = { workspace = true }\n' >"$work/shared-apache/packages/lib/more/Cargo.toml"
+printf 'Apache License\nVersion 2.0, January 2004\n' >"$work/shared-apache/packages/lib/more/LICENSE"
+expect "an Apache crate with an Apache dependency renamed in the workspace's table passes" 0 "$work/shared-apache"
+
+make_tree "$work/unknown"
+printf '[dependencies]\nother = { workspace = true }\n' >>"$work/unknown/packages/lib/Cargo.toml"
+expect "a dependency that the workspace's table does not hold fails" 1 "$work/unknown"
+
+make_tree "$work/twice"
+mkdir -p "$work/twice/tools/node"
+printf '[package]\nname = "node"\nlicense.workspace = true\n' >"$work/twice/tools/node/Cargo.toml"
+expect "two crates of one name fail" 1 "$work/twice"
+
+mkdir -p "$work/empty"
+make_tree "$work/empty/source"
+cp "$work/empty/source/Cargo.toml" "$work/empty/source/REUSE.toml" "$work/empty/"
+mv "$work/empty/source" "$work/moved"
+expect "a tree without a crate fails" 1 "$work/empty"
 
 make_tree "$work/mismatch"
 sed -i 's/license = "Apache-2.0"/license = "AGPL-3.0-only"/' "$work/mismatch/packages/lib/Cargo.toml"

@@ -364,9 +364,10 @@ fuzz-manifest: ## every fuzz/fuzz_targets/*.rs has one [[bin]] entry and every e
 	tools/check-fuzz-manifest-test.sh
 
 # The gate tools' own tests (plain Python, no build): the devnet launcher and the endpoint stand-in, which
-# start no devnet, no node and no indexer.
-gate-tool-test: ## the tests of the gate tools (tools/gate-devnet-test.sh)
+# start no devnet, no node and no indexer, and the check of the removed names.
+gate-tool-test: ## the tests of the gate tools (tools/gate-devnet-test.sh, tools/id-clean-check.sh)
 	tools/gate-devnet-test.sh
+	python3 -W error -B tools/id_clean_check_test.py
 
 # The devnet partition tool's own tests (plain Python, no build).
 partition-tool-test: ## the tests of tools/devnet_partition.py
