@@ -48,20 +48,51 @@ fn with_flags<'a>(words: &[&'a str]) -> Vec<&'a str> {
 }
 
 #[test]
+fn a_clear_for_an_instance_that_does_not_exist_is_refused_and_makes_nothing() {
+    let home = scratch("unknown");
+    fs::create_dir_all(home.join("config/node1/devnet")).unwrap();
+    fs::create_dir_all(home.join("data/node1/devnet")).unwrap();
+    for group in ["pool", "state"] {
+        for (token, network) in [("node1", "devnett"), ("nod1", "devnet")] {
+            for force in [true, false] {
+                let mut args = vec![group, "clear", "--token", token, "--network", network];
+                args.extend(force.then_some("--yes"));
+                let out = heartwood(&home, &args)
+                    .stdin(Stdio::null())
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.code(), Some(1), "{args:?}: {said}");
+                assert!(said.contains(&format!("{token}-{network}")), "{said}");
+                assert!(out.stdout.is_empty(), "{args:?}: nothing is asked or done");
+                assert!(!home.join("temp").exists(), "{args:?}");
+                for dir in ["config", "data", "cache", "state"] {
+                    assert!(!home.join(dir).join(token).join(network).exists(), "{dir}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_forced_clear_writes_only_its_marker_in_the_temp_directory() {
-    for (words, marker, other) in [
+    for (words, marker, other, kind) in [
         (
             ["pool", "clear", "--force"],
             "clear-pool.lock",
             "clear-saved-states.lock",
+            "config",
         ),
         (
             ["state", "clear", "--force"],
             "clear-saved-states.lock",
             "clear-pool.lock",
+            "data",
         ),
     ] {
         let home = scratch(marker);
+        // One of the two directories is enough for the instance to exist.
+        fs::create_dir_all(home.join(kind).join("node1/devnet")).unwrap();
         let out = run(&home, &with_flags(&words));
         assert!(
             out.status.success(),
@@ -78,6 +109,7 @@ fn a_forced_clear_writes_only_its_marker_in_the_temp_directory() {
 #[test]
 fn an_unforced_clear_writes_its_marker_only_after_a_yes() {
     let home = scratch("confirm");
+    fs::create_dir_all(home.join("config/node1/devnet")).unwrap();
     let marker = home.join("temp").join("clear-pool.lock");
     for (answer, written) in [("n\n", false), ("\n", false), ("y\n", true)] {
         let _ = fs::remove_dir_all(home.join("temp"));

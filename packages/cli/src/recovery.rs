@@ -4,7 +4,8 @@
 //!
 //! Each command asks the reference's question on a terminal, or goes on with `--force`; without
 //! either it refuses with the reference's text. It resolves the relay's instance as the relay does
-//! (the five `HEARTWOOD_PATH_*` included), so the marker lands where the relay reads it; a missing temp
+//! (the five `HEARTWOOD_PATH_*` included), so the marker lands where the relay reads it; it refuses an
+//! instance that has neither a configuration nor a data directory, before it asks; a missing temp
 //! directory is created with mode 0700 (the relay does not create it); and it writes the empty
 //! marker without following a symbolic link. A marker that cannot be written is an error, exit
 //! status 1, where the reference writes nothing and exits 0.
@@ -201,6 +202,16 @@ pub enum RecoveryError {
     /// The instance could not be resolved.
     #[error(transparent)]
     Instance(#[from] InstanceError),
+    /// The instance has neither a configuration nor a data directory: a mistyped name, say.
+    #[error("there is no {name} here: neither {} nor {} exists", config.display(), data.display())]
+    NoInstance {
+        /// The instance's token and network.
+        name: String,
+        /// Its configuration directory.
+        config: PathBuf,
+        /// Its data directory.
+        data: PathBuf,
+    },
     /// The command runs as another user than the relay's: nothing is made, as the relay would
     /// ignore it, and the command run as the relay's user would refuse it.
     #[error(
@@ -391,9 +402,25 @@ impl Confirm for io::Stdin {
     }
 }
 
+/// `instance`, unless neither its configuration nor its data directory exists. A directory that
+/// cannot be looked at counts as there.
+fn existing(instance: Instance) -> Result<Instance, RecoveryError> {
+    let (config, data) = (&instance.paths.config, &instance.paths.data);
+    let missing = |dir: &Path| matches!(dir.try_exists(), Ok(false));
+    if missing(config) && missing(data) {
+        return Err(RecoveryError::NoInstance {
+            name: format!("{}-{}", instance.token, instance.network),
+            config: config.clone(),
+            data: data.clone(),
+        });
+    }
+    Ok(instance)
+}
+
 /// `pool clear` (`marker` [`Marker::ClearPool`]) or `state clear` ([`Marker::ClearSavedStates`]):
 /// the relay's instance of `flags`, resolved with the process's environment, home and working
-/// directory; the question on a terminal unless `force` (`--yes`); [`request`]; the marker
+/// directory, refused when neither its configuration nor its data directory exists;
+/// the question on a terminal unless `force` (`--yes`); [`request`]; the marker
 /// written and its effect on success, the error's message and exit status 1 otherwise.
 pub fn clear(flags: &InstanceFlags, marker: Marker, force: bool) -> ExitCode {
     let env = |name: &str| std::env::var(name).ok();
@@ -401,6 +428,7 @@ pub fn clear(flags: &InstanceFlags, marker: Marker, force: bool) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_default();
     let done = resolve(Role::Relay, flags, &env, &home, &cwd)
         .map_err(RecoveryError::from)
+        .and_then(existing)
         .and_then(|instance| request(&instance, marker, force, &mut io::stdin()))
         .inspect(|path| println!("wrote {}: {}", path.display(), marker.effect()))
         .inspect_err(|error| eprintln!("{error}"));
