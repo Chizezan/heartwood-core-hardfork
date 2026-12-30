@@ -1517,6 +1517,21 @@ async fn a_lost_seed_brings_the_next_network_status_in_60_s_with_enough_peers() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_seed_replaced_by_its_node_at_another_address_brings_the_next_network_status_in_60_s() {
+    use heartwood_p2p::tls::NodeId;
+    let net = net_with_enough_peers().await;
+    let seed: IpAddr = address(5).ip.parse().unwrap();
+    net.repository.identify(seed, NodeId([5; 32]));
+    net.repository.identify(ip(10), NodeId([5; 32]));
+    assert!(!net.repository.has(seed));
+    settle().await;
+    tick(59).await;
+    assert!(net.acceptor.accepted().is_empty());
+    tick(1).await;
+    assert_eq!(accepted_seeds(&net), [(5, true)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn with_every_seed_held_the_network_status_stays_at_600_s() {
     let net = net_with_seeds_held(1, 6).await;
     assert_eq!(net.repository.len(), 5);
