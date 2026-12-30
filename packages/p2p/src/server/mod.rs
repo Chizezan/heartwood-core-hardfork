@@ -5,6 +5,7 @@
 //!   message limit; [`session`]: the nes server session of one socket.
 //! - [`ban_hammer`]: the bans by address, node id and subnet, and one session per node id;
 //!   [`caps`]: the inbound caps per subnet; [`handshake_limit`]: the handshake rate limits;
+//!   [`received`]: the budget of the received bytes;
 //!   [`wire`]: the TLS side of the listener (`wss://`, with the handshake time limit), the only
 //!   transport a node's server has.
 //! - [`plugins`]: the plugin chain in the reference's order, with [`rate_limit`] (the inbound
@@ -25,6 +26,7 @@ pub mod hello;
 pub mod listener;
 pub mod plugins;
 pub mod rate_limit;
+pub mod received;
 pub mod seams;
 pub mod session;
 pub mod validation;
@@ -49,6 +51,7 @@ use self::caps::{CapRefusal, InboundCaps, SubnetLimits, TotalLimit};
 use self::hello::HelloGate;
 use self::listener::{ReplyBudget, Upgrade};
 use self::plugins::{PluginParts, Plugins};
+use self::received::ReceiveBudget;
 use self::seams::{RouteHandlers, SessionEvents, SessionId};
 use self::session::{Control, ServerSession, SessionEnd, SessionParts};
 use self::wire::{Refusal, Wire};
@@ -224,6 +227,8 @@ struct Shared {
     serial: AtomicU64,
     /// The unwritten reply bytes of all the sockets that are no forger's.
     replies: Arc<ReplyBudget>,
+    /// The received bytes of the strangers' sockets, and those of the trusted peers' sockets.
+    received: [Arc<ReceiveBudget>; 2],
     /// The sockets told to end to make room for a new address, until they have ended.
     evicted: Mutex<HashSet<SessionId>>,
     /// Told whenever a socket has ended and released its place.
@@ -330,6 +335,7 @@ impl P2pServer {
             idle_after_hello,
             serial: AtomicU64::new(0),
             replies: Arc::default(),
+            received: Default::default(),
             evicted: Mutex::default(),
             released: Notify::new(),
             sessions: Mutex::default(),
@@ -492,6 +498,13 @@ impl P2pServer {
         self.shared.replies.set_limit(limit);
     }
 
+    /// The budget of the received bytes of the peers this node trusts (`known`: seeds and the peers
+    /// it dialled), or of all others that are no forger's.
+    pub fn received(&self, known: bool) -> &ReceiveBudget {
+        let [strangers, trusted] = &self.shared.received;
+        if known { trusted } else { strangers }
+    }
+
     /// The sessions open now from the address `ip`, in the order they opened.
     pub fn sessions_of(&self, ip: IpAddr) -> Vec<SessionId> {
         let ip = ip.to_canonical();
@@ -615,12 +628,14 @@ impl Shared {
         if let Some(id) = id {
             self.ban_hammer.identified(session, id);
         }
-        // The forger's links are not held to the budget the strangers share.
-        let budget = match self.plugins.is_forger(ip) {
-            true => Arc::default(),
-            false => Arc::clone(&self.replies),
+        // The forger's links are not held to the budgets the strangers share.
+        let [strangers, trusted] = &self.received;
+        let (budget, received) = match self.plugins.is_forger(ip) {
+            true => (Arc::default(), Arc::default()),
+            false if self.peers.is_trusted(ip) => (Arc::clone(&self.replies), Arc::clone(trusted)),
+            false => (Arc::clone(&self.replies), Arc::clone(strangers)),
         };
-        listener::upgrade_with(stream, budget).await
+        listener::upgrade_with(stream, budget, received).await
     }
 
     /// Whether a private relay admits the connection from `ip` that proved `id`, if it did; every

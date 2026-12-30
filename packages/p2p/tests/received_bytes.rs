@@ -1,0 +1,468 @@
+//! The bytes a node has received and is not done with: what the unfinished messages and the
+//! unanswered requests of all sockets hold together, who waits when that is over the budget, whose
+//! socket ends, and that every way out of a message gives its bytes back. A message over its
+//! route's limit ends its socket as soon as its first bytes name the route.
+//!
+//! The tests run on tokio's paused clock over in-memory connections with small pipes: what a peer
+//! has written, the server has read, but for a pipe's room.
+
+#![cfg(all(feature = "node", feature = "difftest"))]
+
+mod server_support;
+
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use heartwood_p2p::node_services::QueueState;
+use heartwood_p2p::server::session::SessionEnd;
+use heartwood_p2p::testing::server::StubAnswer;
+use heartwood_p2p_wire::RouteId;
+use heartwood_p2p_wire::codecs::transactions::{
+    PostTransactionsInput, post_transactions_encode_request,
+};
+use heartwood_p2p_wire::limits;
+use heartwood_p2p_wire::messages::Proto;
+use heartwood_p2p_wire::messages::blocks::PostBlockRequest;
+use heartwood_p2p_wire::nes::{Kind, Message};
+use server_support::*;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep, timeout};
+
+const MIB: usize = 1024 * 1024;
+/// The room of a connection's pipe.
+const PIPE: usize = 16 * 1024;
+/// The budget of the tests, for the strangers and for the known peers.
+const BUDGET: usize = 8 * MIB;
+
+fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+/// Hold the node to `bytes` received from strangers, and as many from known peers.
+fn limit(bench: &Bench, bytes: usize) {
+    for known in [false, true] {
+        bench.server.received(known).set_limit(bytes as u64);
+    }
+}
+
+/// The bytes the node counts, of strangers and known peers.
+fn held(bench: &Bench) -> u64 {
+    bench.server.received(false).used() + bench.server.received(true).used()
+}
+
+/// A connected client from `ip` over a small pipe, its hello done.
+async fn helloed(bench: &Bench, ip: IpAddr) -> Raw {
+    let (client, served) = tokio::io::duplex(PIPE);
+    bench.server.accept(Box::new(served), ip);
+    let mut raw = Raw::open(client).await.unwrap();
+    raw.hello().await;
+    raw
+}
+
+/// A postBlock of a block of `size` bytes, as the client's frame.
+fn block_post(id: u32, size: usize) -> Vec<u8> {
+    let request = PostBlockRequest {
+        block: Some(vec![7; size]),
+        ..PostBlockRequest::default()
+    };
+    binary(&Message::request(id, RouteId::PostBlock, request.encode()))
+}
+
+/// A postTransactions of one transaction of `size` bytes: its payload.
+fn transactions(size: usize) -> Vec<u8> {
+    post_transactions_encode_request(&PostTransactionsInput {
+        transactions: vec![vec![7; size]],
+        ..PostTransactionsInput::default()
+    })
+}
+
+/// Whether the server closed a socket of `ip`.
+fn closed(bench: &Bench, ip: IpAddr) -> bool {
+    let events = bench.fakes.events.events();
+    events.iter().any(|(_, from, open)| *from == ip && !*open)
+}
+
+/// The node processes a block, or has done with it.
+fn processing(bench: &Bench, running: bool) {
+    bench.fakes.node.set_queue(QueueState {
+        new_block: true,
+        running,
+    });
+}
+
+/// `count` strangers that each send a block of 4 MiB less its last byte as far as the server takes
+/// it, and then hold their sockets open and send nothing.
+async fn holders(bench: &Bench, count: u8) -> Vec<(IpAddr, Raw, usize)> {
+    let message = Arc::new(block_post(2, 4 * MIB));
+    let mut sending = Vec::new();
+    for last in 100..100 + count {
+        let mut raw = helloed(bench, peer(last)).await;
+        let message = Arc::clone(&message);
+        sending.push(tokio::spawn(async move {
+            let part = &message[..message.len() - 1];
+            let written = raw.write_while_taken(part, ms(500)).await;
+            (peer(last), raw, written)
+        }));
+    }
+    let mut holding = Vec::new();
+    for sender in sending {
+        holding.push(sender.await.unwrap());
+    }
+    holding
+}
+
+/// Send `message` whole from `ip` and read until the answer to request `id`; how long it took, or
+/// `None` when the socket ended first.
+async fn answered(mut raw: Raw, message: Arc<Vec<u8>>, id: u32) -> Option<(Raw, Duration)> {
+    let start = Instant::now();
+    let mut written = 0;
+    while written < message.len() {
+        // A peer whose bytes are not taken waits, as TCP does.
+        let more = raw
+            .write_while_taken(&message[written..], ms(600_000))
+            .await;
+        if more == 0 {
+            return None;
+        }
+        written += more;
+    }
+    loop {
+        match raw.next().await {
+            Sent::Binary(Message {
+                kind: Kind::Request,
+                id: answered,
+                ..
+            }) if answered == id => return Some((raw, Instant::now() - start)),
+            Sent::Binary(_) => {}
+            _ => return None,
+        }
+    }
+}
+
+/// Nobody was scored, reported or banned, `ips` least of all.
+fn blameless(bench: &Bench, ips: impl IntoIterator<Item = IpAddr>) {
+    assert_eq!(bench.fakes.peers.violations(), []);
+    for ip in ips {
+        assert_eq!(bench.server.ban_reason(ip), None, "{ip}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unfinished_messages_hold_no_more_than_the_node_budget() {
+    let bench = Bench::new().await;
+    limit(&bench, 2 * BUDGET);
+    let holding = holders(&bench, 16).await;
+    let open = holding.iter().filter(|(ip, ..)| !closed(&bench, *ip));
+    let taken: usize = open.map(|(_, _, written)| written).sum();
+    assert!(
+        taken <= 3 * BUDGET,
+        "{taken} bytes of unfinished messages, over the budget of {} and its reserve",
+        2 * BUDGET
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn requests_that_wait_for_a_block_are_counted_and_all_answered_after_it() {
+    let bench = Bench::new().await;
+    limit(&bench, BUDGET);
+    processing(&bench, true);
+    let mut raw = helloed(&bench, peer(2)).await;
+    let mut posts = Vec::new();
+    for id in 2..22 {
+        let post = Message::request(id, RouteId::PostTransactions, transactions(MIB));
+        posts.extend(binary(&post));
+    }
+    let taken = raw.write_while_taken(&posts, ms(500)).await;
+    assert!(
+        taken <= BUDGET,
+        "{taken} bytes of requests that wait, over the budget of {BUDGET}"
+    );
+    // The block is done: the rest is read, and every post has its answer on the same socket.
+    processing(&bench, false);
+    let rest = raw.write_while_taken(&posts[taken..], ms(5_000)).await;
+    assert_eq!(taken + rest, posts.len());
+    let mut answers = 0;
+    while answers < 20 {
+        match timeout(ms(5_000), raw.next()).await.unwrap() {
+            Sent::Binary(Message {
+                kind: Kind::Request,
+                ..
+            }) => answers += 1,
+            Sent::Binary(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(!closed(&bench, peer(2)));
+    blameless(&bench, [peer(2)]);
+    assert_eq!(held(&bench), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_over_its_routes_limit_ends_the_socket_before_it_is_whole() {
+    let hello = || binary(&Message::client_hello(1));
+    let cases = [
+        (RouteId::GetStatus, MIB),
+        (RouteId::GetUnconfirmedTransactions, MIB),
+        (RouteId::PostTransactions, 2 * MIB),
+        (RouteId::PostBlock, 6 * MIB),
+        (RouteId::GetSlotNumber, 2 * MIB),
+    ];
+    for ip in [peer(2), FORGER] {
+        for (route, size) in cases {
+            let whole = binary(&Message::request(2, route, vec![7; size]));
+            let part = whole[..64 * 1024].to_vec();
+            let (one, two) = (Fakes::new(), Fakes::new());
+            let end = session_end(&one, ip, &[hello(), whole]).await;
+            assert!(matches!(end, SessionEnd::Terminated { .. }), "{end:?}");
+            assert_eq!(session_end(&two, ip, &[hello(), part]).await, end);
+            assert_eq!(one.peers.calls(), two.peers.calls());
+        }
+        // The same bytes as a text message are no request: they close it as text that is not UTF-8.
+        let text = Message::request(2, RouteId::GetStatus, vec![7; MIB]);
+        let text = frame(0x81, &text.encode().unwrap());
+        let end = session_end(&Fakes::new(), ip, &[hello(), text]).await;
+        assert_eq!(end, SessionEnd::Closed);
+        // In fragments: the first names the route and is within its limit, the second is not.
+        let message = Message::request(2, RouteId::GetStatus, vec![7; MIB]);
+        let message = message.encode().unwrap();
+        let first = frame(0x02, &message[..200]);
+        let second = frame(0x80, &message[200..])[..1024].to_vec();
+        let whole = binary(&Message::request(2, RouteId::GetStatus, vec![7; MIB]));
+        let (one, two) = (Fakes::new(), Fakes::new());
+        let end = session_end(&one, ip, &[hello(), whole]).await;
+        assert_eq!(session_end(&two, ip, &[hello(), first, second]).await, end);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_at_its_routes_limit_is_read_to_its_end() {
+    let bench = Bench::new().await;
+    let most = limits::transactions_limit(40, limits::DEFAULT_MAX_TRANSACTION_BYTES);
+    let payload = transactions(most - (transactions(MIB).len() - MIB));
+    assert_eq!(payload.len(), most);
+    let message = binary(&Message::request(2, RouteId::PostTransactions, payload));
+    let raw = helloed(&bench, peer(2)).await;
+    assert!(answered(raw, Arc::new(message), 2).await.is_some());
+    // One byte more is refused.
+    let payload = transactions(most + 1 - (transactions(MIB).len() - MIB));
+    let message = binary(&Message::request(2, RouteId::PostTransactions, payload));
+    let raw = helloed(&bench, peer(3)).await;
+    assert!(answered(raw, Arc::new(message), 2).await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn half_messages_that_hold_the_budget_do_not_keep_another_from_finishing() {
+    let bench = Bench::new().await;
+    limit(&bench, 4 * BUDGET);
+    let holding = holders(&bench, 24).await;
+    let block = Arc::new(block_post(2, 4 * MIB));
+    // A small request is answered at once.
+    let status = binary(&Message::request(
+        2,
+        RouteId::GetStatus,
+        status_request(VERSION),
+    ));
+    let raw = helloed(&bench, peer(2)).await;
+    let (raw, took) = answered(raw, Arc::new(status), 2).await.unwrap();
+    assert!(took < ms(100), "{took:?}");
+    let sent = answered(raw, block, 2);
+    let (_raw, took) = timeout(ms(30_000), sent).await.unwrap().unwrap();
+    assert!(took <= ms(15_000), "{took:?}");
+    blameless(&bench, holding.iter().map(|(ip, ..)| *ip));
+}
+
+/// A stranger that holds a message as [`holders`] do, over a new socket each time one ends.
+fn holds_for_ever(bench: &Arc<Bench>, ip: IpAddr) -> JoinHandle<()> {
+    let bench = Arc::clone(bench);
+    tokio::spawn(async move {
+        let message = block_post(2, 4 * MIB);
+        loop {
+            let mut raw = helloed(&bench, ip).await;
+            let mut written = 0;
+            while written < message.len() - 1 {
+                let part = &message[written..message.len() - 1];
+                match raw.write_while_taken(part, ms(1_000)).await {
+                    0 if closed_now(&bench, ip) => break,
+                    more => written += more,
+                }
+                sleep(ms(1)).await;
+            }
+            while !closed_now(&bench, ip) {
+                sleep(ms(100)).await;
+            }
+        }
+    })
+}
+
+/// Whether no socket of `ip` is open.
+fn closed_now(bench: &Bench, ip: IpAddr) -> bool {
+    bench.server.sessions_of(ip).is_empty()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_finishes_among_strangers_that_come_back_with_new_half_messages() {
+    let bench = Arc::new(Bench::new().await);
+    limit(&bench, 4 * BUDGET);
+    let strangers: Vec<_> = (100..124)
+        .map(|last| holds_for_ever(&bench, peer(last)))
+        .collect();
+    sleep(ms(20_000)).await;
+    let mut raw = helloed(&bench, peer(2)).await;
+    for id in 2..7 {
+        let sent = answered(raw, Arc::new(block_post(id, 4 * MIB)), id);
+        let (kept, took) = timeout(ms(120_000), sent).await.unwrap().unwrap();
+        assert!(took <= ms(60_000), "post {id} took {took:?}");
+        raw = kept;
+        sleep(ms(2_000)).await;
+    }
+    assert!(!closed(&bench, peer(2)));
+    blameless(&bench, [peer(2)]);
+    strangers.iter().for_each(JoinHandle::abort);
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_peers_that_post_a_full_block_at_once_are_all_answered_and_none_is_ended() {
+    let bench = Bench::new().await;
+    limit(&bench, BUDGET);
+    // The node processes the first copy for 3 s: the others wait whole until it is done.
+    processing(&bench, true);
+    let block = Arc::new(block_post(2, 4 * MIB));
+    let mut posts = Vec::new();
+    for last in 2..34 {
+        let raw = helloed(&bench, peer(last)).await;
+        posts.push(tokio::spawn(answered(raw, Arc::clone(&block), 2)));
+    }
+    sleep(ms(3_000)).await;
+    processing(&bench, false);
+    let mut open = Vec::new();
+    for (post, last) in posts.into_iter().zip(2..) {
+        let done = timeout(ms(30_000), post).await.unwrap().unwrap();
+        assert!(done.is_some(), "the socket of {} ended", peer(last));
+        open.push(done);
+    }
+    assert!((2..34).all(|last| !closed(&bench, peer(last))));
+    blameless(&bench, (2..34).map(peer));
+    assert_eq!(held(&bench), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_forger_and_the_known_peers_have_room_that_strangers_cannot_use() {
+    let bench = Bench::new().await;
+    limit(&bench, BUDGET);
+    let known = peer(3);
+    bench.fakes.peers.trust(known);
+    let _holding = holders(&bench, 16).await;
+    for ip in [FORGER, known] {
+        let raw = helloed(&bench, ip).await;
+        let block = Arc::new(block_post(2, 4 * MIB));
+        let (_raw, took) = answered(raw, block, 2).await.unwrap();
+        assert!(took < ms(100), "{ip} took {took:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_socket_ended_for_its_unfinished_message_is_neither_banned_nor_scored() {
+    let bench = Bench::new().await;
+    // Synced long ago: a socket that closes with no request made is banned otherwise.
+    let long_ago = START_MS - 600_000;
+    bench.fakes.node.set_first_synced(Some(long_ago));
+    limit(&bench, BUDGET);
+    let holding = holders(&bench, 16).await;
+    // Somebody waits for the room.
+    let raw = helloed(&bench, peer(2)).await;
+    let waits = tokio::spawn(answered(raw, Arc::new(block_post(2, 4 * MIB)), 2));
+    sleep(ms(7_000)).await;
+    let ended = holding.iter().filter(|(ip, ..)| closed(&bench, *ip));
+    assert!(ended.count() > 0, "no holder was ended");
+    assert!(waits.await.unwrap().is_some());
+    blameless(&bench, holding.iter().map(|(ip, ..)| *ip));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_the_node_does_not_read_is_not_closed_as_idle() {
+    let bench = Bench::new().await;
+    limit(&bench, BUDGET);
+    // Three blocks whose requests are answered after 50 s hold more than the budget.
+    let slow = StubAnswer::After(ms(50_000), Vec::new());
+    bench.fakes.handlers.answer(RouteId::PostBlock, slow);
+    let mut busy = Vec::new();
+    for last in 3..6 {
+        let raw = helloed(&bench, peer(last)).await;
+        busy.push(tokio::spawn(answered(
+            raw,
+            Arc::new(block_post(2, 4 * MIB)),
+            2,
+        )));
+    }
+    sleep(ms(100)).await;
+    let raw = helloed(&bench, peer(2)).await;
+    let post = Message::request(2, RouteId::PostTransactions, transactions(MIB));
+    let (_raw, took) = answered(raw, Arc::new(binary(&post)), 2).await.unwrap();
+    assert!(took > ms(40_000), "the node read on: {took:?}");
+    assert!(!closed(&bench, peer(2)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_way_out_of_a_message_gives_its_bytes_back() {
+    let bench = Bench::new().await;
+    limit(&bench, BUDGET);
+    let block = block_post(2, 2 * MIB);
+    let half = &block[..MIB];
+    let request = |route, payload| binary(&Message::request(2, route, payload));
+    // Answered.
+    let raw = helloed(&bench, peer(2)).await;
+    let raw = answered(raw, Arc::new(block.clone()), 2).await;
+    assert!(raw.is_some() && held(&bench) == 0);
+    // Refused: over its route's limit, a route that is none, a body that does not decode.
+    let refused = [
+        request(RouteId::GetStatus, vec![7; MIB]),
+        request(RouteId::PostBlock, vec![7; MIB]),
+        frame(0x81, &vec![b'a'; MIB]),
+    ];
+    for (last, message) in (3..).zip(refused) {
+        let raw = helloed(&bench, peer(last)).await;
+        assert!(answered(raw, Arc::new(message), 2).await.is_none());
+        sleep(ms(10)).await;
+        assert_eq!(held(&bench), 0, "refused, {last}");
+    }
+    // The connection broke in the middle of a message.
+    let mut raw = helloed(&bench, peer(7)).await;
+    assert_eq!(raw.write_while_taken(half, ms(100)).await, half.len());
+    sleep(ms(10)).await;
+    assert!(held(&bench) >= (MIB - PIPE) as u64, "{}", held(&bench));
+    drop(raw);
+    sleep(ms(10)).await;
+    assert_eq!(held(&bench), 0, "broken");
+    // The heartbeat closed it, and the wait for its close frame ended.
+    let mut raw = helloed(&bench, peer(8)).await;
+    raw.write_while_taken(half, ms(100)).await;
+    sleep(ms(70_000)).await;
+    assert!(closed(&bench, peer(8)));
+    assert_eq!(held(&bench), 0, "timed out");
+    // The socket closed while its request waited: the bytes come back as the wait ends.
+    processing(&bench, true);
+    let mut raw = helloed(&bench, peer(9)).await;
+    raw.write_while_taken(&block, ms(100)).await;
+    sleep(ms(10)).await;
+    drop(raw);
+    sleep(ms(10)).await;
+    assert!(held(&bench) >= 2 * MIB as u64);
+    processing(&bench, false);
+    sleep(ms(10)).await;
+    assert_eq!(held(&bench), 0, "closed while it waited");
+    // The holders of the whole budget, ended for one that waits, by the heartbeat and by the
+    // node's stop.
+    let holding = holders(&bench, 16).await;
+    assert!(held(&bench) > BUDGET as u64);
+    let (stop, stopped) = watch::channel(false);
+    let server = Arc::clone(&bench.server);
+    let serving = tokio::spawn(async move { server.serve(stopped).await });
+    sleep(ms(7_000)).await;
+    stop.send_replace(true);
+    drop(holding);
+    serving.await.unwrap();
+    sleep(ms(10)).await;
+    assert_eq!(held(&bench), 0, "stopped");
+}

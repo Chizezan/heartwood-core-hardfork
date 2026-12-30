@@ -21,6 +21,9 @@
 //!   sockets together hold more than [`NODE_BACKLOG`]; the writes go on after the session ends for at most
 //!   [`DRAIN_TIMEOUT`], or until a newer socket from the address opens, where the reference
 //!   buffers without a bound.
+//! - What a socket has received of a message is counted against a budget too, and so is a request
+//!   until it is answered; over it the sockets are read in turn (see [`super::received`]). A
+//!   message over the payload limit of its route is refused once its first bytes name the route.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +38,7 @@ use tokio::task::AbortHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
+use super::received::{ReceiveBudget, SocketBytes};
 use crate::transport::Stream;
 
 /// The largest message a socket takes: 20 MiB.
@@ -49,6 +53,13 @@ const MAX_HEAD: usize = 16 * 1024;
 const MAX_LENGTH: u64 = (1 << 53) - 1;
 /// The buffer capacity a frame reader keeps once a message is taken: 64 KiB, as the client's.
 const KEEP_BUFFER: usize = 64 * 1024;
+/// The most bytes one read takes: what a socket may bring between two looks at the budget.
+const READ: u64 = 64 * 1024;
+/// The longest beginning of a message that shows its route: the frame's header, the longest path
+/// and the longest socket id.
+pub(super) const HEAD: usize = 14 + 255 + 255;
+/// The smallest payload limit of a route: a message no longer than this is over none.
+const SHORT: u64 = 1024;
 /// The most bytes a socket may have queued and not yet written: twice the largest message.
 pub const MAX_BACKLOG: u64 = 2 * MAX_MESSAGE as u64;
 /// The most unwritten reply bytes all sockets of a node hold together: 1 GiB. Past it, a socket
@@ -156,14 +167,19 @@ fn http_date(unix_ms: i64) -> String {
     )
 }
 
-/// Read the request head from `stream` and answer it; the socket's unwritten bytes count against
-/// a budget of their own.
+/// Read the request head from `stream` and answer it; the socket's unwritten bytes and its received
+/// ones count against budgets of their own.
 pub async fn upgrade(stream: Box<dyn Stream>) -> Upgrade {
-    upgrade_with(stream, Arc::default()).await
+    upgrade_with(stream, Arc::default(), Arc::default()).await
 }
 
-/// [`upgrade`], with the socket's unwritten bytes counted against `budget`.
-pub async fn upgrade_with(mut stream: Box<dyn Stream>, budget: Arc<ReplyBudget>) -> Upgrade {
+/// [`upgrade`], with the socket's unwritten bytes counted against `budget` and the received ones
+/// against `received`.
+pub async fn upgrade_with(
+    mut stream: Box<dyn Stream>,
+    budget: Arc<ReplyBudget>,
+    received: Arc<ReceiveBudget>,
+) -> Upgrade {
     let mut buffer = Vec::new();
     let head = timeout(HEAD_TIMEOUT, async {
         loop {
@@ -254,6 +270,11 @@ pub async fn upgrade_with(mut stream: Box<dyn Stream>, budget: Arc<ReplyBudget>)
         total: 0,
         message: Vec::new(),
         max_message: MAX_MESSAGE,
+        judge: None,
+        longest: None,
+        expected: 0,
+        over: false,
+        received: received.open(),
         #[cfg(test)]
         drains: 0,
     };
@@ -315,9 +336,15 @@ pub enum Frame {
     /// The connection failed: with the reason the nes socket bans with, or without one (an
     /// invalid UTF-8 text message or close reason, which closes the WebSocket with 1007).
     Failed(Option<String>),
+    /// A message over the payload limit of its route: its first bytes, which show the route, and
+    /// the length its frames have declared. Nothing more is read.
+    TooLong(Vec<u8>, usize),
     /// The stream ended or failed.
     Ended,
 }
+
+/// The longest message that may begin with these bytes, or `None` while they do not show it.
+pub(super) type Judge = Box<dyn Fn(&[u8]) -> Option<u64> + Send>;
 
 /// The receiving side of a WebSocket.
 pub struct FrameReader {
@@ -332,6 +359,16 @@ pub struct FrameReader {
     message: Vec<u8>,
     /// The longest message taken, [`MAX_MESSAGE`] until a caller lowers it.
     max_message: usize,
+    /// What the first bytes of a message allow it, once a session has said so.
+    judge: Option<Judge>,
+    /// What they allow the message in progress, once they have come.
+    longest: Option<u64>,
+    /// The bytes the message in progress may still grow to.
+    expected: u64,
+    /// A message was over its route's limit: nothing more is read.
+    pub(super) over: bool,
+    /// The bytes this socket holds of its budget.
+    received: Arc<SocketBytes>,
     /// How often the buffer's front was drained, for the tests.
     #[cfg(test)]
     drains: u32,
@@ -350,9 +387,29 @@ impl FrameReader {
         self.max_message = max.min(MAX_MESSAGE);
     }
 
+    /// Hold each message to what `judge` allows its first bytes.
+    pub(super) fn judge_heads(&mut self, judge: Judge) {
+        self.judge = Some(judge);
+    }
+
+    /// The bytes this socket holds of its budget.
+    pub(super) fn received(&self) -> Arc<SocketBytes> {
+        Arc::clone(&self.received)
+    }
+
+    /// Count what the reader holds; `new` after a message was taken.
+    fn count(&self, new: bool) {
+        let bytes = self.buffer.len().saturating_add(self.message.len());
+        let missing = self.expected.saturating_sub(bytes as u64);
+        self.received.unfinished(bytes, missing, new);
+    }
+
     /// The next message or control frame. Cancel safe: a frame is taken from the buffer only
     /// once it is whole.
     pub async fn next(&mut self) -> Frame {
+        if self.over {
+            return std::future::pending().await;
+        }
         loop {
             let frame = match self.frame() {
                 Ok(Some(frame)) => frame,
@@ -360,7 +417,11 @@ impl FrameReader {
                 Err(Some(frame)) => return frame,
                 Err(None) => {
                     self.compact();
-                    match self.half.read_buf(&mut self.buffer).await {
+                    self.received.room().await;
+                    let mut half = (&mut self.half).take(READ);
+                    let read = half.read_buf(&mut self.buffer).await;
+                    self.count(false);
+                    match read {
                         Ok(1..) => continue,
                         _ => return Frame::Ended,
                     }
@@ -412,6 +473,9 @@ impl FrameReader {
         }
         let mask = self.take::<4>(at)?;
         let start = at.saturating_add(4);
+        if opcode == 2 {
+            self.expect(fin, length, start, mask)?;
+        }
         let end = usize::try_from(length)
             .ok()
             .and_then(|n| start.checked_add(n));
@@ -440,11 +504,50 @@ impl FrameReader {
         }
         let message = std::mem::take(&mut self.message);
         (self.fragmented, self.total) = (None, 0);
+        (self.longest, self.expected) = (None, 0);
+        self.count(true);
         Ok(Some(match opcode {
             2 => Frame::Binary(message),
             _ if std::str::from_utf8(&message).is_ok() => Frame::Text,
             _ => Frame::Failed(None),
         }))
+    }
+
+    /// Hold the message in progress, whose frame at the front has `length` bytes masked with `mask`
+    /// from `start` on, to the limit of the route its first bytes name.
+    fn expect(
+        &mut self,
+        fin: bool,
+        length: u64,
+        start: usize,
+        mask: [u8; 4],
+    ) -> Result<(), Option<Frame>> {
+        let declared = self.total.saturating_add(length);
+        if let (Some(judge), None, true) = (&self.judge, self.longest, declared > SHORT) {
+            self.longest = judge(&self.head(length, start, mask));
+        }
+        let most = (self.longest.unwrap_or(u64::MAX)).min(self.max_message as u64);
+        if declared > most {
+            let head = self.head(length, start, mask);
+            (self.buffer, self.message) = (Vec::new(), Vec::new());
+            (self.taken, self.over) = (0, true);
+            self.count(true);
+            let declared = usize::try_from(declared).unwrap_or(usize::MAX);
+            return Err(Some(Frame::TooLong(head, declared)));
+        }
+        self.expected = if fin { declared } else { most };
+        Ok(())
+    }
+
+    /// The first bytes of the message in progress, at most [`HEAD`], as far as they have come.
+    fn head(&self, length: u64, start: usize, mask: [u8; 4]) -> Vec<u8> {
+        let payload = self.pending().get(start..).unwrap_or_default().iter();
+        let payload = payload.take(usize::try_from(length).unwrap_or(usize::MAX));
+        let payload = payload.zip(mask.iter().cycle()).map(|(b, m)| b ^ m);
+        (self.message.iter().copied())
+            .chain(payload)
+            .take(HEAD)
+            .collect()
     }
 
     /// The bytes read and not yet taken as frames.
@@ -475,6 +578,13 @@ impl FrameReader {
         let end = at.saturating_add(N);
         let bytes = self.pending().get(at..end).ok_or(None)?;
         bytes.try_into().map_err(|_| None)
+    }
+}
+
+impl Drop for FrameReader {
+    /// The requests of the socket may still wait; what the reader held is gone.
+    fn drop(&mut self) {
+        self.received.unfinished(0, 0, true);
     }
 }
 
@@ -805,6 +915,11 @@ mod tests {
             total: 0,
             message: Vec::new(),
             max_message: MAX_MESSAGE,
+            judge: None,
+            longest: None,
+            expected: 0,
+            over: false,
+            received: Arc::<ReceiveBudget>::default().open(),
             drains: 0,
         };
         (reader, far)

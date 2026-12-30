@@ -521,8 +521,11 @@ or if the node-wide backlog exceeds 1 GiB and the socket has more than 1 MiB que
 the node budget, reads pause on sockets with more than 1 MiB queued. Reads resume once the
 socket has at most 1 MiB queued or the node backlog falls to half the budget or below.
 Between the 15-second heartbeat checks, a socket must write at least 64 KiB of the bytes that were
-waiting at the previous check, or all of those bytes if fewer were waiting. These are local node
-limits.
+waiting at the previous check, or all of those bytes if fewer were waiting. Received bytes have a
+budget too: once the unfinished messages and unanswered requests of all strangers, or those of all
+known peers, exceed 384 MiB, the node reads the messages of sockets that hold more than 576 KiB in
+turn, oldest first, and drops, without a ban, a socket whose turn brings less than 64 KiB in
+5 seconds. These are local node limits.
 
 Discovery samples entries from collected `getPeers` replies and merges them in query order. The
 first sampled reply in merge order that includes an address supplies its candidate port. Selected

@@ -30,8 +30,12 @@
 //!   than [`CLOSE_BACKLOG`] unwritten; one with more than [`super::listener::LOW_BACKLOG`]
 //!   unwritten when the unwritten bytes of all sockets pass the node's budget
 //!   ([`super::listener::NODE_BACKLOG`]). While they pass half of it, a socket with more than
-//!   that unwritten is read for no new request. The reference keeps such sockets,
+//!   that unwritten is read for no new request. One is also dropped whose large message does not
+//!   come on although it is its turn, when all sockets together hold too many received bytes
+//!   ([`super::received`]). The reference keeps such sockets,
 //!   and their unwritten messages, without a bound.
+//! - A message over the payload limit of its route is answered as such as soon as its first bytes
+//!   show the route, and nothing more of it is read.
 //! - A WebSocket ping or pong frame ends the socket ("Malicious ping frame received", "Malicious
 //!   pong frame received"), and so does a frame fault, with the WebSocket library's text.
 //!
@@ -57,6 +61,7 @@ use super::listener::{
     CLOSE_BACKLOG, Frame, FrameReader, FrameWriter, MAX_BACKLOG, MAX_MESSAGE, Writes,
 };
 use super::plugins::{Answer, Plugins};
+use super::received::SocketBytes;
 use super::seams::{PoolAnswer, SessionId, SocketClosed};
 use crate::handshake::{HelloRefusal, refusal_answer};
 use crate::scoring::Violation;
@@ -189,17 +194,23 @@ enum Stop {
 }
 
 /// Wait up to `wait` for the client's close frame (or the end of its stream), or for an order that
-/// replaces the session; the socket is released when the session returns.
+/// replaces the session or ends its unfinished message; the socket is released when the session
+/// returns.
 async fn await_close(
     reader: &mut FrameReader,
     control: &mut mpsc::UnboundedReceiver<Control>,
     wait: Duration,
 ) {
+    if reader.over {
+        return;
+    }
+    let received = reader.received();
     let _ = timeout(wait, async {
         while !tokio::select! {
             frame = reader.next() => {
-                matches!(frame, Frame::Close(_) | Frame::Ended | Frame::Failed(_))
+                !matches!(frame, Frame::Binary(_) | Frame::Text | Frame::Ping | Frame::Pong)
             }
+            () = received.told_to_end() => true,
             order = control.recv() => order != Some(Control::Close),
         } {}
     })
@@ -259,6 +270,9 @@ impl ServerSession {
             // The first message is a hello: no more than its size is read before it is accepted.
             reader.limit_messages(FIRST_MESSAGE);
         }
+        let plugins = Arc::clone(&self.parts.plugins);
+        reader.judge_heads(Box::new(move |head| plugins.longest_message(head)));
+        let received = reader.received();
         let hello_by =
             (self.parts.hello.as_ref()).and_then(|gate| Instant::now().checked_add(gate.within));
         let (answers, mut answered) = mpsc::unbounded_channel::<(u32, Answer)>();
@@ -273,6 +287,13 @@ impl ServerSession {
                     Some(Control::Close) => break Stop::Close(1005),
                     Some(Control::Destroy) | None => break Stop::Terminate(None),
                 },
+                () = received.told_to_end() => {
+                    let ip = self.parts.ip;
+                    debug!("Dropped the socket of {ip}, whose large message did not come on in its turn");
+                    // The node had no room for it: the close bans nobody.
+                    self.parts.plugins.close_without_ban(self.parts.id);
+                    break Stop::Terminate(None);
+                }
                 () = sleep_until(beat) => {
                     send(&writer, &Message::ping(1));
                     check = beat.checked_add(HEARTBEAT_TIMEOUT);
@@ -281,6 +302,8 @@ impl ServerSession {
                 () = sleep_until(check_at), if check.is_some() => {
                     check = None;
                     let writes = writer.check();
+                    // A socket the node did not read is not idle.
+                    self.pinged |= received.was_kept_waiting();
                     if writes == Writes::Stalled {
                         debug!("Dropped the socket of {}, which reads nothing", self.parts.ip);
                         break Stop::Terminate(None);
@@ -324,7 +347,7 @@ impl ServerSession {
                     writer.room_for_requests().await;
                     reader.next().await
                 } => {
-                    if let Some(stop) = self.frame(frame, &writer, &answers, &closed) {
+                    if let Some(stop) = self.frame(frame, &writer, &answers, &closed, &received) {
                         break stop;
                     }
                     if self.helloed {
@@ -406,9 +429,16 @@ impl ServerSession {
         writer: &FrameWriter,
         answers: &mpsc::UnboundedSender<(u32, Answer)>,
         closed: &SocketClosed,
+        received: &Arc<SocketBytes>,
     ) -> Option<Stop> {
         match frame {
-            Frame::Binary(bytes) => self.message(&bytes, writer, answers, closed),
+            Frame::Binary(bytes) => {
+                let read = (bytes.as_slice(), bytes.len());
+                self.message(read, writer, answers, closed, received)
+            }
+            Frame::TooLong(head, length) => {
+                self.message((&head, length), writer, answers, closed, received)
+            }
             Frame::Text => self.fault("Invalid message received"),
             Frame::Ping => self.fault("Malicious ping frame received"),
             Frame::Pong => self.fault("Malicious pong frame received"),
@@ -439,13 +469,15 @@ impl ServerSession {
         None
     }
 
-    /// A nes message (`_onMessage` and `_lifecycle`).
+    /// A nes message (`_onMessage` and `_lifecycle`): its bytes, or its first ones when it is over
+    /// its route's limit, and its length.
     fn message(
         &mut self,
-        bytes: &[u8],
+        (bytes, length): (&[u8], usize),
         writer: &FrameWriter,
         answers: &mpsc::UnboundedSender<(u32, Answer)>,
         closed: &SocketClosed,
+        received: &Arc<SocketBytes>,
     ) -> Option<Stop> {
         let message = match Message::parse(bytes) {
             Ok(message) => message,
@@ -495,8 +527,12 @@ impl ServerSession {
                 let plugins = Arc::clone(&self.parts.plugins);
                 let (ip, session, answers) = (self.parts.ip, self.parts.id, answers.clone());
                 let (id, payload, closed) = (message.id, message.payload, closed.clone());
+                let missing = length.saturating_sub(bytes.len());
+                let waiting = received.waiting(payload.len());
                 tokio::spawn(async move {
-                    let answer = plugins.handle(route, payload, ip, session, closed).await;
+                    let payload = (payload, missing);
+                    let answer = plugins.answer(route, payload, ip, session, closed).await;
+                    drop(waiting);
                     let _ = answers.send((id, answer));
                 });
                 None

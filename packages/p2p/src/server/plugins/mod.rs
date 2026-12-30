@@ -18,16 +18,21 @@ use std::sync::Arc;
 use heartwood_kernel::Clock;
 use heartwood_p2p_wire::RouteId;
 use heartwood_p2p_wire::limits::BlockParams;
+use heartwood_p2p_wire::nes::{Kind, Message};
 use tokio::time::Instant;
 
 use super::ServerOptions;
 use super::await_block::await_block;
 use super::ban_hammer::BanHammer;
+use super::listener::HEAD;
 use super::rate_limit::InboundLimiter;
 use super::seams::{
     PoolAnswer, PoolNote, RouteHandlers, ServerRefusal, ServerRequest, SessionId, SocketClosed,
 };
-use super::validation::{VersionGate, check_derived_size, check_request, check_size};
+use super::session::route_of;
+use super::validation::{
+    VersionGate, check_derived_size, check_request, check_size, longest_payload,
+};
 use crate::node_services::{AwaitRecord, NodeServices, PeerSide};
 use crate::scoring::{Offence, Source, Violation};
 
@@ -99,6 +104,44 @@ impl Plugins {
         session: SessionId,
         closed: SocketClosed,
     ) -> Answer {
+        (self.answer(route, (payload, 0), ip, session, closed)).await
+    }
+
+    /// The longest message that may begin with `head`: its frame and the payload its route takes.
+    /// `None` while `head` does not show the route; no limit for a message that names none, which
+    /// is judged when it is whole.
+    pub(super) fn longest_message(&self, head: &[u8]) -> Option<u64> {
+        let Ok(message) = Message::parse(head) else {
+            return (head.len() >= HEAD).then_some(u64::MAX);
+        };
+        let route = match message.kind {
+            Kind::Request => route_of(&message.path).ok().flatten(),
+            _ => None,
+        };
+        let Some(route) = route else {
+            return Some(u64::MAX);
+        };
+        let largest = BlockParams::largest(self.parts.node.chain().milestones());
+        let limit = longest_payload(route, &largest, self.parts.options.post_limit());
+        let frame = head.len().saturating_sub(message.payload.len());
+        Some(frame.saturating_add(limit) as u64)
+    }
+
+    /// The close of `session` bans nobody.
+    pub(super) fn close_without_ban(&self, session: SessionId) {
+        self.parts.ban_hammer.refused(session);
+    }
+
+    /// [`Plugins::handle`] of a payload of which so many bytes were not read: none, but for one over
+    /// its route's limit.
+    pub(super) async fn answer(
+        &self,
+        route: Option<RouteId>,
+        payload: (Vec<u8>, usize),
+        ip: IpAddr,
+        session: SessionId,
+        closed: SocketClosed,
+    ) -> Answer {
         let from_forger = self.is_forger(ip);
         let pool = PoolNote::default();
         let note = pool.clone();
@@ -142,7 +185,7 @@ impl Plugins {
     async fn chain(
         &self,
         route: RouteId,
-        payload: Vec<u8>,
+        (payload, missing): (Vec<u8>, usize),
         ip: IpAddr,
         session: SessionId,
         closed: SocketClosed,
@@ -161,9 +204,10 @@ impl Plugins {
         // postBlock and postTransactions (the largest over every milestone, so the tip does not
         // change it). A payload over either is refused at once, and not held through the wait for
         // the block.
-        check_size(route, payload.len())?;
+        let length = payload.len().saturating_add(missing);
+        check_size(route, length)?;
         let largest = BlockParams::largest(parts.node.chain().milestones());
-        check_derived_size(route, payload.len(), &largest, parts.options.post_limit())?;
+        check_derived_size(route, length, &largest, parts.options.post_limit())?;
         if public {
             let tip = || parts.node.chain().last_block().height();
             let (tip_before, at_ms) = (tip(), parts.clock.now_ms());

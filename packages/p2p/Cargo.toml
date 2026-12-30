@@ -177,6 +177,11 @@ name = "limits"
 [[test]]
 name = "limits_wss"
 
+# The budget of the received bytes: unfinished messages and unanswered requests of all sockets.
+[[test]]
+name = "received_bytes"
+required-features = ["node", "difftest"]
+
 [[test]]
 name = "reference_clients"
 
