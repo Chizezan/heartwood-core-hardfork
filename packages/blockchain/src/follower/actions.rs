@@ -463,13 +463,14 @@ impl<N: Network, H: Handoff> Follower<N, H> {
         self.shun((id, None), ABANDON_FOR, 0);
     }
 
-    /// A candidate whose branch the node could not judge yet is not chosen again until the slot
+    /// A candidate whose branch the node could not judge yet is not chosen again (from any peer, or
+    /// only from `by` when one is named) until the slot
     /// that starts at `slot_start` has started (at most [`ABANDON_FOR`]), or without a slot for
     /// [`RETRY_FIRST`] doubled with each such wait in a row (at most [`RETRY_STEPS`] times); the
     /// follower looks for a candidate at its next poll after that.
-    fn postpone(&mut self, id: BlockId, slot_start: Option<u32>) {
+    fn postpone(&mut self, (id, by): (BlockId, Option<IpAddr>), slot_start: Option<u32>) {
         let waits = (self.abandoned.iter())
-            .find(|(of, peer, ..)| *of == id && peer.is_none())
+            .find(|(of, peer, ..)| (*of, *peer) == (id, by))
             .map_or(0, |(.., waits)| *waits);
         let wait = slot_start.map_or(
             RETRY_FIRST.saturating_mul(1 << waits.min(RETRY_STEPS)),
@@ -478,7 +479,7 @@ impl<N: Network, H: Handoff> Follower<N, H> {
                 Duration::from_secs(u64::from(start.saturating_sub(now))).min(ABANDON_FOR)
             },
         );
-        self.shun((id, None), wait.max(RETRY_FIRST), waits.saturating_add(1));
+        self.shun((id, by), wait.max(RETRY_FIRST), waits.saturating_add(1));
     }
 
     /// Choose the tip `id` again only `wait` from now, from any peer or only from `peer` when one
@@ -547,7 +548,8 @@ impl<N: Network, H: Handoff> Follower<N, H> {
     /// later. A refused page is reported to the network side as a bad object of its peer (a body
     /// or a signature that does not match its block) or as a bad branch (a rule the branch
     /// breaks); a block the node could not judge yet blames no one. A
-    /// candidate whose peer served no page, or refused for a bad object, is not abandoned: its
+    /// candidate whose peer did not serve the tip (no page, or one that does not follow, ends below
+    /// the tip or holds another refused block), or refused for a bad object, is not abandoned: its
     /// supplier is no source of it any more,
     /// and another peer's copy of the same tip is fetched at the next look.
     ///
@@ -568,6 +570,10 @@ impl<N: Network, H: Handoff> Follower<N, H> {
         // Whether the peer served the tip it named and the node judged it valid, or the node's own
         // trouble ended the branch.
         let (mut served, mut own_trouble, mut wait_for) = (false, false, None);
+        // Whether what ended the branch holds for the tip whoever serves it: the last page held the
+        // tip (its id binds the blocks below it), the branch is too deep, or the trouble is the
+        // node's own.
+        let mut of_the_tip = false;
         let reached = loop {
             if self.stopped() {
                 break true;
@@ -598,6 +604,7 @@ impl<N: Network, H: Handoff> Follower<N, H> {
             }
             let last = last.link();
             let holds_tip = blocks.iter().any(|block| block.id == claim.id);
+            of_the_tip = holds_tip;
             // Below the claimed height the branch goes on, unless the peer serves no more.
             let goes_on = last.height < claim.height && more;
             let offer = BranchOffer {
@@ -674,11 +681,16 @@ impl<N: Network, H: Handoff> Follower<N, H> {
                 }
                 Ok(outcome) => {
                     served = holds_tip && matches!(outcome, SwitchOutcome::Validated { .. });
+                    of_the_tip = match outcome {
+                        SwitchOutcome::DoesNotLink => false,
+                        SwitchOutcome::BelowFloor { .. } | SwitchOutcome::TooDeep => true,
+                        _ => holds_tip,
+                    };
                     break false;
                 }
                 Err(NodeError::Stopped(_)) => return Err(FollowerError::NodeStopped),
                 Err(error) => {
-                    own_trouble = true;
+                    (own_trouble, of_the_tip) = (true, true);
                     warning!("The branch of {} was not taken: {error}", claim.peer);
                     break false;
                 }
@@ -698,8 +710,9 @@ impl<N: Network, H: Handoff> Follower<N, H> {
             self.leave_alone(claim.peer, wait);
         }
         if let Some(slot_start) = not_yet {
-            self.postpone(claim.id, slot_start);
-        } else if unserved {
+            let by = slot_start.filter(|_| !of_the_tip).map(|_| claim.peer);
+            self.postpone((claim.id, by), slot_start);
+        } else if unserved || !(reached || object || of_the_tip) {
             // The peer is no source of this tip for a while; another peer's copy is fetched at the
             // next look.
             self.shun((claim.id, Some(claim.peer)), ABANDON_FOR, 0);

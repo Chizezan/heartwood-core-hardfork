@@ -1571,6 +1571,185 @@ fn when_no_supplier_serves_a_page_each_is_asked_once() {
     node.stop().unwrap();
 }
 
+/// A peer whose page is not the branch of the tip it named (it does not follow the common block,
+/// has a gap, breaks a rule, ends below the tip, or holds a block whose slot is far ahead) is left
+/// out for that tip alone: another peer that names the same tip is asked for it, and it is taken.
+#[test]
+fn a_page_that_is_not_the_named_branch_does_not_hide_the_tip_another_peer_serves() {
+    let mut seen = Vec::new();
+    let cases = ["unlinked", "gap", "rule", "short", "ahead"];
+    for case in cases {
+        let fixture = Fixture::new(&format!("branch-page-{case}"));
+        let (ours, states) = fixture.chain(7);
+        let mut theirs = ours[..3].to_vec();
+        theirs.extend(fixture.branch(&states[3], 5));
+        fixture.clock_after(theirs.last().unwrap());
+        let mut state = states[3].clone();
+        (fixture.net)
+            .process(&mut state, theirs[3].clone(), common::LATE)
+            .expect("a valid block");
+        let scheduled = *state
+            .round()
+            .scheduled(u64::from(state.tip().timestamp) / u64::from(fixture.net.block_time()) + 1)
+            .expect("a producer");
+        let other = (fixture.net.validators.iter())
+            .find(|v| v.account.address != scheduled)
+            .expect("another validator");
+        let knobs = Knobs {
+            producer: (case == "rule").then_some(other.account.address),
+            skip: if case == "ahead" { 1_000 } else { 0 },
+            ..Knobs::default()
+        };
+        let mut wrong = theirs[..4].to_vec();
+        match case {
+            "unlinked" => {
+                wrong = ours[..2].to_vec();
+                wrong.extend(fixture.branch(&states[2], 6));
+            }
+            "gap" => wrong.extend_from_slice(&theirs[5..]),
+            "short" => {}
+            _ => wrong.push(fixture.net.forge(&state, &[], &knobs)),
+        }
+        let node = holding(&fixture, &ours);
+        let peers = Peers::new(100, ours.clone());
+        *peers.claims.lock().unwrap() = vec![claim_of(&theirs, 4, 1), claim_of(&theirs, 4, 2)];
+        *peers.branch_of.lock().unwrap() = vec![(ip(1), wrong), (ip(2), theirs.clone())];
+        let theirs_tip = peer_block(theirs.last().unwrap(), ip(2)).id;
+        runtime().block_on(async {
+            until("our chain", || node.handle().status().unwrap().height == 8).await;
+            let (task, handle, _hands) = follow(&fixture, &node, &peers, Vec::new());
+            let taken = || node.handle().status().unwrap().id == theirs_tip;
+            let began = tokio::time::Instant::now();
+            while !taken() && began.elapsed() < Duration::from_secs(5) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            seen.push((case, taken(), peers.pages_of(ip(1)), peers.pages_of(ip(2))));
+            assert!(peers.bad_objects.lock().unwrap().is_empty());
+            let named = peers.bad_branches.lock().unwrap().clone();
+            assert_eq!(named.contains(&ip(1)), case == "rule");
+            assert!(!named.contains(&ip(2)));
+            handle.stop();
+            task.await.unwrap().unwrap();
+        });
+        node.stop().unwrap();
+    }
+    assert_eq!(seen, cases.map(|case| (case, true, 1, 1)));
+}
+
+/// However many peers name a tip and serve another branch or none, each is asked once: none is
+/// forgotten and asked again before the last had its turn.
+#[test]
+fn each_of_many_peers_that_do_not_serve_the_tip_they_name_is_asked_once() {
+    for gap in [false, true] {
+        let fixture = Fixture::new(&format!("branch-many-{gap}"));
+        let (ours, theirs) = two_branches(&fixture);
+        fixture.clock_after(theirs.last().unwrap());
+        let node = holding(&fixture, &ours);
+        let peers = Peers::new(100, ours.clone());
+        *peers.claims.lock().unwrap() = (1..=70).map(|n| claim_of(&theirs, 4, n)).collect();
+        if gap {
+            let wrong = [&theirs[..4], &theirs[5..]].concat();
+            *peers.branch.lock().unwrap() = wrong;
+        }
+        runtime().block_on(async {
+            until("our chain", || node.handle().status().unwrap().height == 8).await;
+            let (task, handle, _hands) = follow(&fixture, &node, &peers, Vec::new());
+            until("a page of the last", || {
+                peers.pages.lock().unwrap().len() >= 70
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let asked: Vec<usize> = (1..=70).map(|n| peers.pages_of(ip(n))).collect();
+            assert_eq!(asked, [1; 70], "gap {gap}");
+            handle.stop();
+            task.await.unwrap().unwrap();
+        });
+        node.stop().unwrap();
+    }
+}
+
+/// A tip that breaks a rule itself is judged once: no second peer that names it is asked for it.
+#[test]
+fn a_named_tip_that_breaks_a_rule_is_fetched_from_one_peer_only() {
+    let fixture = Fixture::new("branch-bad-tip");
+    let (ours, states) = fixture.chain(4);
+    let mut theirs = ours[..3].to_vec();
+    theirs.extend(fixture.branch(&states[3], 1));
+    let mut state = states[3].clone();
+    (fixture.net)
+        .process(&mut state, theirs[3].clone(), common::LATE)
+        .expect("a valid block");
+    let scheduled = *state
+        .round()
+        .scheduled(u64::from(state.tip().timestamp) / u64::from(fixture.net.block_time()) + 1)
+        .expect("a producer");
+    let other = (fixture.net.validators.iter())
+        .find(|v| v.account.address != scheduled)
+        .expect("another validator");
+    let knobs = Knobs {
+        producer: Some(other.account.address),
+        ..Knobs::default()
+    };
+    theirs.push(fixture.net.forge(&state, &[], &knobs));
+    fixture.clock_after(theirs.last().unwrap());
+    let node = holding(&fixture, &ours);
+    let peers = Peers::new(100, ours.clone());
+    *peers.claims.lock().unwrap() = vec![claim_of(&theirs, 4, 1), claim_of(&theirs, 4, 2)];
+    *peers.branch.lock().unwrap() = theirs.clone();
+    runtime().block_on(async {
+        until("our chain", || node.handle().status().unwrap().height == 5).await;
+        let (task, handle, _hands) = follow(&fixture, &node, &peers, Vec::new());
+        until("a page", || !peers.pages.lock().unwrap().is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(*peers.pages.lock().unwrap(), vec![(ip(1), 4, 400)]);
+        assert_eq!(*peers.bad_branches.lock().unwrap(), vec![ip(1)]);
+        handle.stop();
+        task.await.unwrap().unwrap();
+    });
+    node.stop().unwrap();
+}
+
+/// While the better chain grows, each of its tips is named first by a peer that takes longer than
+/// a block to serve nothing: the node follows the peer that serves the branch all the same.
+#[test]
+fn a_growing_branch_is_followed_beside_a_peer_that_serves_none_of_its_tips() {
+    let fixture = Fixture::new("branch-growing");
+    let (ours, states) = fixture.chain(7);
+    let mut theirs = ours[..3].to_vec();
+    theirs.extend(fixture.branch(&states[3], 60));
+    fixture.clock_after(&theirs[7]);
+    let node = holding(&fixture, &ours);
+    let peers = Peers::new(100, theirs[..8].to_vec());
+    *peers.slow_pages.lock().unwrap() = vec![(ip(1), Duration::from_millis(400))];
+    let grown_to = |count: usize| {
+        let held = theirs[..count].to_vec();
+        *peers.claims.lock().unwrap() = vec![claim_of(&held, 4, 1), claim_of(&held, 4, 2)];
+        *peers.branch_of.lock().unwrap() = vec![(ip(1), Vec::new()), (ip(2), held.clone())];
+        *peers.chain.lock().unwrap() = held;
+        fixture.clock_after(&theirs[count - 1]);
+    };
+    grown_to(8);
+    let ours_tip = peer_block(ours.last().unwrap(), ip(1)).id;
+    runtime().block_on(async {
+        until("our chain", || node.handle().status().unwrap().height == 8).await;
+        let (task, handle, _hands) = follow(&fixture, &node, &peers, Vec::new());
+        // A block every 150 ms.
+        let mut tips = 1;
+        while tips < 50 && node.handle().status().unwrap().id == ours_tip {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            tips += 1;
+            grown_to(7 + tips);
+        }
+        let (first, second) = (peers.pages_of(ip(1)), peers.pages_of(ip(2)));
+        println!("{tips} tips, pages asked of peer 1: {first}, of peer 2: {second}");
+        assert!(tips < 50, "on its own branch after {tips} tips");
+        assert!((1..=2).contains(&first) && second >= 1);
+        handle.stop();
+        task.await.unwrap().unwrap();
+    });
+    node.stop().unwrap();
+}
+
 /// The claim of the peer at `ip(peer)` to a tip far above every chain here, after the node's block
 /// at `common`.
 fn claim_far_above(common: u32, peer: u8) -> TipClaim {

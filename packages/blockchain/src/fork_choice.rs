@@ -41,7 +41,8 @@ pub const MAX_BRANCH_DEPTH: u32 = 5_000;
 /// The receipt flags kept, for the newest blocks; the lowest heights are dropped first.
 pub const RECEIPT_FLAGS_KEPT: usize = 4_096;
 
-/// How long a candidate that failed is not chosen again (unless its peer names another tip).
+/// How long a candidate that failed is not chosen again (unless its peer names another tip, or
+/// another peer names it and the failure was the first one's).
 pub const ABANDON_FOR: Duration = Duration::from_secs(600);
 
 /// A peer whose branch did not hold the tip it named is left alone for this many times the time
@@ -54,8 +55,9 @@ pub const ASIDE_MOST: Duration = Duration::from_secs(3_600);
 /// The peers left alone that are remembered, at most; the one whose time ends first is forgotten.
 pub const ASIDE_KEPT: usize = 1_024;
 
-/// The failed candidates remembered, at most; the oldest is forgotten first.
-pub const ABANDONED_KEPT: usize = 64;
+/// The failed candidates remembered, at most; the oldest is forgotten first. Each peer that fails
+/// to serve a tip counts as one, and a node holds a thousand peers.
+pub const ABANDONED_KEPT: usize = 1_024;
 
 /// The first wait before a candidate whose branch the node could not judge yet
 /// ([`SwitchOutcome::NotYet`] with no slot) is fetched again; it doubles with each such answer in
