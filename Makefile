@@ -161,8 +161,9 @@ ifneq ($(filter check,$(MAKECMDGOALS)),)
 $(CHECK_GATES) ops-doc-check ops-doc-check-paths test-cli test-operator: | check-prereqs
 endif
 
-check-prereqs: ## the programs make check needs besides Rust (check-vendor, its last step, needs curl and jq)
+check-prereqs: ## the programs make check needs besides Rust (check-vendor, its last step, needs curl and jq; the tests of the tools python3)
 	@for tool in curl jq; do command -v $$tool >/dev/null 2>&1 || { echo "check: $$tool not found; install it and rerun (make check-vendor needs it)" >&2; exit 1; }; done
+	@command -v python3 >/dev/null 2>&1 || { echo "check: python3 not found; install it and rerun (the tests of the tools need it, such as make gate-tool-test)" >&2; exit 1; }
 
 build: ## cargo build (the workspace members)
 	$(TOOLCHAIN) && cargo build --locked
