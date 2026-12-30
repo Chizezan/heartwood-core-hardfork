@@ -786,7 +786,7 @@ fn a_run_that_cannot_read_the_channel_record_says_that_the_dates_were_not_compar
     assert_eq!(fs::read_to_string(&seen).unwrap(), "not json");
     // A directory that cannot be entered (root enters it all the same).
     let root = home.bin().with_added_extension("d");
-    fs::set_permissions(&root, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
     let entered = fs::read_dir(home.update_dir()).is_ok();
     let out = home.update(&["--check"]);
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
@@ -986,7 +986,7 @@ fn a_channel_record_its_user_cannot_read_is_replaced_by_the_next_check() {
     drop(hold_channel_record(&home));
     let seen = home.update_dir().join("channel-seen.json");
     fs::write(&seen, r#"{"issued": {}}"#).unwrap();
-    fs::set_permissions(&seen, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&seen, fs::Permissions::from_mode(0o000)).unwrap();
     ok(&home.update(&["--check"]));
     assert_eq!(fs::metadata(&seen).unwrap().mode() & 0o777, 0o600);
     assert!(fs::read_to_string(&seen).unwrap().contains("testnet"));
