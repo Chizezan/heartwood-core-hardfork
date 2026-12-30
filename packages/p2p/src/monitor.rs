@@ -346,6 +346,8 @@ struct Chunk<'a> {
     quickest: &'a watch::Sender<Option<Duration>>,
     /// The lowest index of a chunk that failed (`usize::MAX`: none yet).
     failed: &'a AtomicUsize,
+    /// Whether a peer that is not dialled again yet is left out, not waited for.
+    skip_paused: bool,
 }
 
 /// How a cleanse runs.
@@ -366,6 +368,9 @@ pub struct CleanseOptions {
     /// an indexer, an explorer or a wallet, cannot, whatever its height). The others are pinged in
     /// the background, and a ping of theirs that runs past the delay gives no infraction here.
     pub quorum_only: bool,
+    /// Do not wait for a peer that is not dialled again yet: its ping goes on in the background, and
+    /// gives no infraction here. For a cleanse that something else of the node waits for.
+    pub leave_paused: bool,
 }
 
 impl Default for CleanseOptions {
@@ -377,6 +382,7 @@ impl Default for CleanseOptions {
             peer_count: None,
             skip_common_blocks: false,
             quorum_only: false,
+            leave_paused: false,
         }
     }
 }
@@ -390,6 +396,7 @@ impl CleanseOptions {
         peer_count: None,
         skip_common_blocks: true,
         quorum_only: false,
+        leave_paused: false,
     };
 }
 
@@ -845,8 +852,9 @@ where
         }
         let tally = Arc::new(Mutex::new(Tally::default()));
         let waited = |peer: &SharedPeer| {
-            !options.quorum_only
-                || peer.with(|p| !p.validators.is_empty() || p.last_pinged.is_none())
+            (!options.quorum_only
+                || peer.with(|p| !p.validators.is_empty() || p.last_pinged.is_none()))
+                && !(options.leave_paused && self.p.client.pauses(peer.ip()))
         };
         lock(&tally).pinging.clone_from(&peers);
         lock(&tally).pinging.retain(|peer| waited(peer));
@@ -1171,6 +1179,7 @@ where
                 late_deadline: adaptive && last && to_try.len() > 1,
                 quickest: &quickest,
                 failed: &failed,
+                skip_paused: check_throttle,
             };
             jobs.push(self.download_chunk(cached, chunk, to_try));
         }
@@ -1352,6 +1361,9 @@ where
             // An attempt is timed from its emission, after the outgoing limiter's wait.
             while !reference && self.throttled(peer, RouteId::GetBlocks) {
                 sleep(crate::utils::rules::RECHECK).await;
+            }
+            if chunk.skip_paused && self.p.client.pauses(peer.ip()) {
+                continue;
             }
             let asked = Instant::now();
             let deadline = chunk.deadline.filter(|_| attempt == 0);
@@ -1633,7 +1645,7 @@ where
     /// before its last one waits for the rest of the 500 ms, and is not broadcast when the ping
     /// has moved to another height by then.
     pub async fn broadcast_block(&self, block: &ChainBlock) {
-        let (peers, chain, at) = (self.all(), &self.p.chain, block.height());
+        let (mut peers, chain, at) = (self.all(), &self.p.chain, block.height());
         let own = |ping: &BlockPing| ping.id == block.id && !ping.from_forger;
         if let Some(ping) = chain.block_ping().filter(own) {
             let seen = ping.last_ms.saturating_sub(ping.first_ms);
@@ -1645,6 +1657,8 @@ where
                 }
             }
         }
+        // One that is not dialled again yet would hold up the next block; it asks for this one.
+        peers.retain(|peer| !self.p.client.pauses(peer.ip()));
         let (height, count) = (grouped(at.into()), plural("peer", peers.len()));
         info!("Broadcasting block {height} to {count} :satellite_antenna:");
         let client = &self.p.client;
@@ -1775,6 +1789,7 @@ where
         info!("Refreshing {count} after fork :fork_and_knife:");
         self.cleanse_peers(CleanseOptions {
             force_ping: true,
+            leave_paused: true,
             ..CleanseOptions::default()
         })
         .await;

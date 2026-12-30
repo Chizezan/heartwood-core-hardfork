@@ -9,6 +9,7 @@ mod peer_fakes;
 mod server_support;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,11 +19,14 @@ use heartwood_p2p::errors::SessionError;
 use heartwood_p2p::monitor::CleanseOptions;
 use heartwood_p2p::seams::PeerTransport;
 use heartwood_p2p::testing::server::StubAnswer;
-use heartwood_p2p::testing::{MockPeer, Reply, Script};
+use heartwood_p2p::testing::{MockPeer, Reply, Script, ServedChain};
 use heartwood_p2p::transport::{Dial, Stream};
 use heartwood_p2p::utils::rules::Rules;
-use heartwood_p2p::{MonitorParts, NetworkMonitor, PeerProcessor, ProcessorParts};
+use heartwood_p2p::{
+    MonitorParts, NetworkMonitor, Peer, PeerProcessor, ProcessorParts, SharedPeer,
+};
 use heartwood_p2p_wire::RouteId;
+use heartwood_primitives::Address;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
@@ -236,6 +240,128 @@ async fn a_healthy_peer_is_kept_after_one_broken_connection_however_long_it_is_n
         }
     }
     assert_eq!(lost, [0; 0], "seconds after which the peer was lost");
+}
+
+/// A peer that is gone is not dialled again before 10 s have passed, and nothing of the node waits
+/// for that: not the poll of the idle follower, which announces no block meanwhile, not the
+/// announcement of a block to the other peers, and not the network state a forger asks for. It is
+/// so when nobody else is left to ask, and the peer is asked again after the pause.
+#[tokio::test(start_paused = true)]
+async fn nothing_waits_out_the_pause_of_a_peer_that_is_gone() {
+    let mut slow = Vec::new();
+    // With no poll before it, the network state is asked for while the pause lasts.
+    for (gone, alive, polls) in [(1, 0, 70), (2, 0, 70), (2, 1, 70), (1, 0, 0), (2, 1, 0)] {
+        let mut peers = Vec::new();
+        for n in 1..=gone + alive {
+            let chain = ServedChain {
+                blocks: (1..=10).map(peer_fakes::block).collect(),
+                attestations: Vec::new(),
+                peers: Vec::new(),
+                empty_first_get_blocks: false,
+            };
+            peers.push(MockPeer::serving(ip(n), chain).await.unwrap());
+        }
+        let (cut, stopped) = (Arc::new(Notify::new()), Arc::new(AtomicBool::new(false)));
+        let up = MockPeer::dial(&peers.iter().collect::<Vec<_>>());
+        let (ending, down) = (cuttable(up.clone(), &cut), Arc::clone(&stopped));
+        let (dial, dials) = timed(Arc::new(move |address: SocketAddr| {
+            if address.ip() > ip(gone) {
+                up(address)
+            } else if down.load(Ordering::SeqCst) {
+                MockPeer::dial(&[])(address)
+            } else {
+                ending(address)
+            }
+        }));
+        let fixture = peer_fakes::Fixture::over(
+            Connector::with_dial(dial),
+            Rules::new(100, 25),
+            peer_fakes::chain_at(10),
+            peer_fakes::options(),
+        );
+        let repository = Arc::clone(&fixture.repository);
+        for peer in &peers {
+            let (ip, port) = (peer.address().ip(), peer.address().port());
+            repository.set(SharedPeer::new(Peer::new(ip, port)));
+        }
+        let client = Arc::new(fixture.communicator);
+        let acceptor = PeerProcessor::new(ProcessorParts {
+            client: Arc::clone(&client),
+            rules: Arc::clone(&fixture.rules),
+            repository: Arc::clone(&fixture.repository),
+            events: fixture.events.clone(),
+            options: Arc::clone(&fixture.options),
+            interfaces: Vec::new(),
+            clock: fixture.clock.clone(),
+        });
+        let monitor = NetworkMonitor::new(MonitorParts {
+            client,
+            acceptor: Arc::new(acceptor),
+            rules: fixture.rules,
+            repository: fixture.repository,
+            chain: fixture.chain,
+            events: fixture.events,
+            options: fixture.options,
+            clock: fixture.clock,
+            sampler: Sampler::from_os().unwrap(),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        let full = CleanseOptions {
+            force_ping: true,
+            ..CleanseOptions::default()
+        };
+        monitor.cleanse_peers(full).await;
+        assert_eq!(repository.len(), peers.len(), "every peer answers");
+        for peer in repository.peers() {
+            // One that carries a validator: a forger's request asks it.
+            peer.with(|peer| peer.validators = vec![Address::from_bytes([7; 32])]);
+        }
+        stopped.store(true, Ordering::SeqCst);
+        cut.notify_waiters();
+        let mut timed = |what, since: Instant| {
+            if since.elapsed() > ms(100) {
+                slow.push((what, gone, alive, since.elapsed()));
+            }
+        };
+        // 35 s of the idle follower: a poll every 500 ms, and a block every 8 s.
+        for tick in 0..polls {
+            sleep(ms(500)).await;
+            let start = Instant::now();
+            let poll = monitor.download_blocks_from_height(10, 1, true, Some(ms(2_000)), true);
+            assert!(poll.await.is_empty());
+            timed("poll", start);
+            if tick % 16 == 0 {
+                let start = Instant::now();
+                monitor.broadcast_block(&peer_fakes::block(10)).await;
+                timed("announcement", start);
+            }
+        }
+        let asked = dials.lock().unwrap().len();
+        let least = if polls == 0 { 0 } else { 4 * usize::from(gone) };
+        assert!(alive > 0 || asked >= least, "{asked} dials");
+        sleep(ms(500)).await;
+        let start = Instant::now();
+        let state = CleanseOptions {
+            quorum_only: true,
+            leave_paused: true,
+            ..CleanseOptions::PING_ALL
+        };
+        monitor.cleanse_peers(state).await;
+        timed("network state", start);
+        // Its ping goes on, and finds the peer gone.
+        sleep(RECONNECT_PAUSE).await;
+        assert_eq!(repository.len(), usize::from(alive));
+        for peer in peers.iter().skip(usize::from(gone)) {
+            let requests = peer.requests();
+            let posts = (requests.iter()).filter(|(route, _)| *route == RouteId::PostBlock);
+            assert_eq!(
+                posts.count(),
+                if polls == 0 { 0 } else { 5 },
+                "every block reaches the peer that is there"
+            );
+        }
+    }
+    assert_eq!(slow, [], "what waited, with how many gone and there");
 }
 
 /// `dial`, and the moment of each time it was used.

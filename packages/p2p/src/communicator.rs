@@ -795,6 +795,10 @@ where
             .would_throttle(ip, route, Instant::now())
     }
 
+    fn pauses(&self, ip: IpAddr) -> bool {
+        self.shared.parts.transport.pauses(ip)
+    }
+
     fn disconnect(&self, ip: IpAddr) {
         self.shared.parts.transport.disconnect(ip);
     }

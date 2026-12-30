@@ -112,6 +112,11 @@ pub trait PeerTransport: Send + Sync {
 
     /// Forget the last error of `ip`.
     fn forget_error(&self, ip: IpAddr);
+
+    /// Whether a request to `ip` would have to wait now before it can open a session.
+    fn pauses(&self, _ip: IpAddr) -> bool {
+        false
+    }
 }
 
 /// The requests to peers, as the reference's peer communicator makes them. A failure is counted
@@ -174,6 +179,11 @@ pub trait PeerClient: Send + Sync {
 
     /// Whether a request on `route` to `ip` would wait for the outgoing rate limiter now.
     fn would_throttle(&self, ip: IpAddr, route: RouteId) -> bool;
+
+    /// Whether a request to `ip` would wait now for the pause between two sessions to it.
+    fn pauses(&self, _ip: IpAddr) -> bool {
+        false
+    }
 
     /// Terminate and forget the session to `ip` (the connector's disconnect).
     fn disconnect(&self, ip: IpAddr);

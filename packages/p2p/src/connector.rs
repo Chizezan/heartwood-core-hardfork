@@ -203,6 +203,15 @@ impl Connector {
     pub fn forget_error(&self, ip: IpAddr) {
         lock(&self.shared.errors).swap_remove(&ip);
     }
+
+    /// Whether a request to `ip` would wait now for the rest of the 10 s: it has no session that a
+    /// request can use, and the last one was created less than 10 s ago.
+    pub fn pauses(&self, ip: IpAddr) -> bool {
+        let session = lock(&self.shared.sessions).get(&ip).cloned();
+        let made = lock(&self.shared.created).get(&ip).map(Instant::elapsed);
+        session.is_none_or(|(_, session)| session.ended() || !session.current())
+            && made.is_some_and(|since| since < RECONNECT_PAUSE)
+    }
 }
 
 impl Shared {
@@ -312,5 +321,9 @@ impl PeerTransport for Connector {
 
     fn forget_error(&self, ip: IpAddr) {
         Connector::forget_error(self, ip);
+    }
+
+    fn pauses(&self, ip: IpAddr) -> bool {
+        Connector::pauses(self, ip)
     }
 }
