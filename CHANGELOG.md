@@ -5,7 +5,7 @@
 - A relay follows a tip that a peer names on another branch only when it has checked that tip: it is one of the blocks it judged, or it is signed by a validator the relay knows as seated. A peer whose tip cannot be checked yet stays a peer.
 - A relay keeps the connection of a peer when its own transaction pool has no room for a moment. Before, it answered with an error, ended the connection and banned the peer for a short time, so that relays with full pools lost each other and slots stayed empty. A post is now answered with no accepted transaction and a request with none listed. A connection that has had nothing else from the pool for a minute is closed without a ban. The API and the forger still get an error.
 - The relay says in its log, at most once a minute, how many calls its pool had no room for, and the new doctor check `relay.pool-busy` adds them up.
-- A peer is no longer lost when its connection breaks while there is nothing to ask it. The node reconnected once by itself, stayed silent, and was cut off and banned by the other side. It now connects again when it next has a request, at most once in ten seconds for each address (#348).
+- A peer is no longer lost when its connection breaks while there is nothing to ask it. The node reconnected once by itself, stayed silent, and was cut off and banned by the other side. It now connects again when it next has a request, at most once in ten seconds for each address. A peer in that pause holds up nothing else: the node leaves it out when it announces a block or asks for new ones, and the peer fetches the block itself (#348).
 - A configured seed that does not become a peer is named in the log with the reason: it could not be reached, a hello was refused, its chain did not pass the check, or it has this node's own node id. Each reason is told at most once in ten minutes (#325).
 - When a seed's node moves to another address, the next look for peers comes after 60 seconds, as after any other lost seed, and not after ten minutes (#317).
 - The message on a refused `peers.json` now describes the whole file, with its `list` and `sources` (#329).
@@ -44,6 +44,9 @@
 - `/account/balance` and `/account/details` read the record of each asset an account holds one by one, so an account with many assets made each request costly. The records are now read together, and a request that names currencies reads only those. The answers are the same (#233).
 - The transaction pool checks a bounded number of failed swap offers of one peer between two blocks. A further swap from that peer is answered `view_unavailable`, which means "send it again later", until the next block. The peer's other transactions, other peers and the node's own posts are not affected.
 - The transaction pool gives a refusal that cannot change before the next block again for the same bytes, without judging them anew. Such repeats no longer count against the sender.
+- A node that catches up asks its other peers within seconds when the peer it asked has no further block. Before, it asked the same one again.
+- When a peer does not serve the branch it announced, the node asks the other peers that announced the same tip. Before, the tip was set aside for all of them.
+- Test harness: four verdicts of the live runs could pass without the thing they name. A node that does not answer now fails "nodes agree", the soak counts the transactions and operations in the blocks, the upgrade run compares two finalized heights, and the log check no longer claims to see refused blocks (#375).
 
 ## v0.2.3-testnet.1
 
