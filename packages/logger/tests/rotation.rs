@@ -257,6 +257,56 @@ fn a_node_that_never_rotates_keeps_its_live_file_bounded() {
 }
 
 #[test]
+fn a_rotation_that_works_again_is_tried_before_a_full_live_file_is_emptied() {
+    let dir = Scratch::new("last-try");
+    let clock = Arc::new(ManualClock::new(LAST_SECOND - 10_000_000));
+    let mut file = RotatingFile::open(&dir, STEM, 1_000, 104_857_600, clock.clone())
+        .unwrap()
+        .max_live_bytes(10_000);
+    for index in 1..=999 {
+        fs::write(dir.join(rotated_name(STEM, "2026-01-01", index)), "").unwrap();
+    }
+    let mut written = 0;
+    let mut lines = |file: &mut RotatingFile, count: usize| {
+        for _ in 0..count {
+            written += 1;
+            let line = format!("line {written:094}\n");
+            file.write_all(line.as_bytes()).unwrap();
+        }
+        written
+    };
+    // Full, then every attempt fails until it gives up.
+    lines(&mut file, 100);
+    for _ in 0..=MAX_RETRIES {
+        lines(&mut file, 1);
+        clock.advance(RETRY_MS);
+    }
+    let live = fs::read_to_string(file.path()).unwrap();
+    assert_eq!(live.matches("giving up until midnight").count(), 1);
+    // While no name is free, a file of twice the limit is emptied, and that counts no attempt.
+    lines(&mut file, 250);
+    let live = fs::read_to_string(file.path()).unwrap();
+    assert!(live.contains("bytes were discarded"), "{live}");
+    assert!(!live.contains("rotation failed"), "{live}");
+    // The fault is gone, long before midnight: from here on no line is lost.
+    let before = lines(&mut file, 0);
+    for index in 1..=999 {
+        fs::remove_file(dir.join(rotated_name(STEM, "2026-01-01", index))).unwrap();
+    }
+    let last = lines(&mut file, 400);
+    let mut kept = fs::read_to_string(file.path()).unwrap();
+    let listed = dir.join(history_name(STEM)).exists();
+    let rotated = if listed { history(&dir) } else { Vec::new() };
+    for name in &rotated {
+        kept.push_str(&gunzip(&dir.join(name)));
+    }
+    let lost = (before + 1..=last).filter(|line| !kept.contains(&format!("line {line:094}\n")));
+    assert_eq!(lost.count(), 0, "lines were lost after the fault was gone");
+    // The failures are forgotten: the file rotates at its limit again, not at twice of it.
+    assert!(rotated.len() >= 3, "{rotated:?}");
+}
+
+#[test]
 fn a_start_appends_and_does_not_rotate() {
     let dir = Scratch::new("restart");
     fs::write(dir.join(current_name(STEM)), "old\n").unwrap();

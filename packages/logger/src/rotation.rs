@@ -299,7 +299,8 @@ impl RotatingFile {
 
     /// One attempt to rotate, after midnight or at the size limit: a failure is noted in the live
     /// file and retried after `RETRY_MS`, at most `MAX_RETRIES` times, then at the next midnight.
-    fn attempt(&mut self, now: i64) {
+    /// At the `last` attempt before lines are lost a failure empties the file and counts for nothing.
+    fn attempt(&mut self, now: i64, last: bool) {
         match self.rotate_now() {
             Ok((_, pruned)) => {
                 self.failures = 0;
@@ -309,6 +310,7 @@ impl RotatingFile {
                     Err(error) => self.note(now, &format!("Log pruning failed: {error}")),
                 }
             }
+            Err(_) if last => self.discard(now),
             Err(error) => {
                 self.failures += 1;
                 let wait = if self.failures > MAX_RETRIES {
@@ -359,10 +361,10 @@ impl Write for RotatingFile {
         }
         let full = self.max_live_bytes > 0 && self.live_len >= self.max_live_bytes;
         if (now >= self.next_rotation_ms || full) && now >= self.retry_at_ms {
-            self.attempt(now);
+            self.attempt(now, false);
         }
         if self.max_live_bytes > 0 && self.live_len >= self.max_live_bytes.saturating_mul(2) {
-            self.discard(now);
+            self.attempt(now, true);
         }
         let written = self.file.write(buf)?;
         self.live_len = self.live_len.saturating_add(written as u64);
