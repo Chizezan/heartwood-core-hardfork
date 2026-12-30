@@ -30,7 +30,9 @@
 //! `service uninstall` keeps a unit that is enabled (its link in the target's `.wants` directory
 //! of the manager's unit directory, or of `--out`'s) or whose node runs (its lock held and its
 //! start's record naming the unit), and says to disable it first: `systemctl disable` fails on a
-//! unit whose file is gone, which would leave the node running and the unit enabled.
+//! unit whose file is gone, which would leave the node running and the unit enabled. A copy in
+//! `--out` that the manager does not use, as it has a file of its own, is kept too, but the command
+//! to remove only that copy is said instead: nothing has to be disabled for it.
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -127,6 +129,23 @@ pub enum ServiceError {
         why: String,
         /// The commands to run, one per line.
         steps: String,
+    },
+    /// `service uninstall` of a copy that the manager does not use, of a unit that is enabled or
+    /// whose node runs: the file is kept, and the unit in use needs no stop for it to go.
+    #[error(
+        "{unit} is {why} and runs from {}, so nothing was removed: {} is a copy the service \
+         manager does not use; to remove only that copy, run:\nrm {}",
+        used.display(), copy.display(), shell_word(copy)
+    )]
+    Copy {
+        /// The unit's name.
+        unit: String,
+        /// What it is: enabled (and where) or running.
+        why: String,
+        /// The file the manager uses.
+        used: PathBuf,
+        /// The copy.
+        copy: PathBuf,
     },
 }
 
@@ -559,6 +578,21 @@ fn in_use(
         .map(|_| "running under the service manager".to_owned()))
 }
 
+/// The file `manager` uses for `unit` when the one in `dir` is only a copy: the manager's own
+/// directory is another one and holds a file of its own (a link there may lead into `dir`), and
+/// `dir` has no enable link of the unit. `None` for all else.
+fn used_instead(manager: Manager, unit: &str, dir: &Path) -> Result<Option<PathBuf>, ServiceError> {
+    let own = unit_dir(manager, None)?;
+    let used = own.join(unit);
+    let link = dir.join(format!("{}.wants", target(manager))).join(unit);
+    let other = match (fs::canonicalize(&own), fs::canonicalize(dir)) {
+        (Ok(own), Ok(dir)) => own != dir,
+        _ => false,
+    };
+    let regular = fs::symlink_metadata(&used).is_ok_and(|meta| meta.is_file());
+    Ok((other && regular && fs::symlink_metadata(link).is_err()).then_some(used))
+}
+
 /// Remove the unit of `role` of `instance` from `dir`, or the manager's own unit directory.
 pub fn uninstall(
     instance: &Instance,
@@ -655,7 +689,8 @@ pub fn install_text_with(
 /// What `service uninstall` prints: the unit removed and the reload that follows; for a system
 /// unit with no `dir`, the steps alone, in their order, as nothing was written to `/etc`. A unit
 /// that is enabled or whose node runs is kept ([`ServiceError::InUse`]), with the steps that
-/// disable it first. With `dir`, a copy placed in the manager's unit directory is named, as it
+/// disable it first, or, when the one in `dir` is a copy the manager does not use, with the command
+/// that removes only that ([`ServiceError::Copy`]). With `dir`, a copy placed in the manager's unit directory is named, as it
 /// stays.
 pub fn uninstall_text(
     instance: &Instance,
@@ -679,6 +714,17 @@ pub fn uninstall_text(
         ));
     }
     if let Some(why) = in_use(instance, role, manager, dir)? {
+        if let Some(dir) = dir
+            && let Some(used) = used_instead(manager, &unit, dir)?
+        {
+            let copy = dir.join(&unit);
+            return Err(ServiceError::Copy {
+                unit,
+                why,
+                used,
+                copy,
+            });
+        }
         let options = [("--system", !user), ("--out", dir.is_some())];
         let flags = options.iter().filter(|(_, on)| *on).map(|(flag, _)| *flag);
         let flags: String = flags.map(|flag| format!(" {flag}")).collect();

@@ -1641,8 +1641,9 @@ systemctl --user daemon-reload
 ```
 
 `service uninstall` removes the named unit from the user unit directory. With `--out DIR` it
-removes only the file in `DIR`, leaving any installed copy in place. For example, remove the
-staged file with `heartwood service uninstall --role relay --network testnet --out ~/units`.
+removes only the file in `DIR`, leaving any installed copy in place. While the installed unit is enabled
+or its node runs, it keeps the staged file too and prints the `rm` that removes only that. For example,
+remove the staged file with `rm ~/units/heartwood-testnet-relay.service`; the running unit needs no stop.
 The command leaves the node's configuration, keys and data alone. It keeps a unit that is
 still enabled or whose node still runs, exits with status 1 and prints the steps above. With `--system`
 and no `--out` it removes nothing and prints the steps for `/etc/systemd/system`.

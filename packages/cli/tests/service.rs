@@ -1127,10 +1127,14 @@ fn uninstall_looks_for_the_enable_link_in_the_managers_own_and_runtime_directori
         std::os::unix::fs::symlink(&placed.path, wants.join(unit)).unwrap();
         in_use(None);
         assert!(placed.path.exists(), "{}", base.display());
-        // A unit written elsewhere is kept too while the manager has it enabled.
+        // A unit written elsewhere is kept too while the manager has it enabled, as the copy it is.
         let out = root.join("units");
         install(&relay, Role::Relay, user, binary, None, Some(&out)).unwrap();
-        in_use(Some(&out));
+        let refused = uninstall_text(&relay, Role::Relay, user, Some(&out));
+        assert!(
+            matches!(refused, Err(ServiceError::Copy { .. })),
+            "{refused:?}"
+        );
         assert!(out.join(unit).exists());
         fs::remove_file(wants.join(unit)).unwrap();
     }
@@ -1168,6 +1172,65 @@ fn uninstall_looks_for_the_enable_link_in_the_managers_own_and_runtime_directori
         other => panic!("an enabled system unit was not kept: {other:?}"),
     }
     assert!(written.path.exists());
+}
+
+#[test]
+fn uninstall_of_a_staged_copy_names_the_step_that_removes_only_it() {
+    let name = "uninstall_of_a_staged_copy_names_the_step_that_removes_only_it";
+    let (root, child) = isolated(name, |_| Vec::new());
+    if !child {
+        return;
+    }
+    let (own, _) = user_dirs(&root);
+    let relay = instance(&root, Role::Relay);
+    let unit = "node1-devnet-relay.service";
+    let (binary, user) = (Path::new(BINARY), Manager::SystemdUser);
+    let out = root.join("my units");
+    let refused = |dir: &Path| {
+        let refused = uninstall_text(&relay, Role::Relay, user, Some(dir));
+        refused.expect_err("a unit in use is kept").to_string()
+    };
+    let staged = install(&relay, Role::Relay, user, binary, None, Some(&out)).unwrap();
+    let placed = install(&relay, Role::Relay, user, binary, None, None).unwrap();
+    let wants = own.join("default.target.wants");
+    fs::create_dir_all(&wants).unwrap();
+    std::os::unix::fs::symlink(&placed.path, wants.join(unit)).unwrap();
+    let copy_only = |said: &str| {
+        assert!(!said.contains("systemctl"), "{said}");
+        assert!(said.contains(&placed.path.display().to_string()), "{said}");
+        let step = format!("\nrm '{}'", staged.path.display());
+        assert!(said.ends_with(&step), "{said}");
+        assert!(staged.path.exists() && placed.path.exists());
+    };
+    // Enabled, from the manager's own file: the staged one is a copy that nothing uses.
+    copy_only(&refused(&out));
+
+    // The manager's own directory under another name is no staged copy, nor is a directory that
+    // enables the unit itself, nor one the manager's own file is a link into.
+    let disable = format!("systemctl --user disable --now {unit}");
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&own, &alias).unwrap();
+    assert!(refused(&alias).contains(&disable));
+    let enabling = out.join("default.target.wants");
+    fs::create_dir_all(&enabling).unwrap();
+    std::os::unix::fs::symlink(&staged.path, enabling.join(unit)).unwrap();
+    assert!(refused(&out).contains(&disable));
+    fs::remove_file(enabling.join(unit)).unwrap();
+    fs::remove_file(&placed.path).unwrap();
+    std::os::unix::fs::symlink(&staged.path, &placed.path).unwrap();
+    assert!(refused(&out).contains(&disable));
+    fs::remove_file(&placed.path).unwrap();
+    install(&relay, Role::Relay, user, binary, None, None).unwrap();
+
+    // Not enabled, but its node runs: from the manager's file too.
+    fs::remove_file(wants.join(unit)).unwrap();
+    run_dir(&relay).unwrap();
+    let lock = take_lock(&relay.lock_path()).unwrap().unwrap();
+    let dir = RunDir::beside(&relay.lock_path()).unwrap();
+    let env = |name: &str| (name == MANAGER_VARIABLE).then(|| "systemd".to_owned());
+    record_manager(&dir, &relay, &env).unwrap();
+    copy_only(&refused(&out));
+    drop(lock);
 }
 
 #[test]
