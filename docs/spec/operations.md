@@ -143,7 +143,9 @@ code is reported, so it is fixed here.
   number of times (`view_unavailable`, until the next block), as it does with a peer's swaps once their
   offer witnesses have failed a bounded number of times at the tip, and for each peer it builds only a bounded
   number of views per tip for transactions whose witness it did not verify first, where the sender has
-  transactions held (`view_unavailable`, until the next block). The witness order, the budgets and their
+  transactions held (`view_unavailable`, until the next block). A pool may keep a bounded number of the refusals
+  that stand for the tip and give them again without a check; it keeps them for the exact bytes, the witness
+  included, since transactions with different witnesses share an id. The witness order, the budgets and their
   sizes are rules of the pool, not of a block: a block is judged by the stages above in their order.
 
 ## 4. Effects common to every operation

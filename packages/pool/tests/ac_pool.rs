@@ -552,6 +552,26 @@ fn a_spent_bound_reaches_neither_the_candidates_of_a_block_nor_the_stored_rows()
     assert_eq!(back.added, vec![honest.id()]);
 }
 
+/// A swap refused for its offer is refused again at the same tip with no signature verified, and
+/// a repeat takes none of the peer's bound.
+#[test]
+fn a_failed_offer_posted_again_costs_no_check_and_none_of_the_bound() {
+    let takers = [Actor::new(), Actor::new()];
+    let (mut world, maker, _, offer) = offered(&[&takers[0], &takers[1]]);
+    let dir = TempDir::new("ac-pool-offer-again");
+    let mut pool = pool_in(&dir, |_| {});
+    let swap = swap_signed(&world, &takers[0], &key(), &offer, 0);
+    let (first, checks) = post_as(&mut pool, &mut world, peer(1), &swap);
+    assert!(checks > 0);
+    for n in 0..OFFER_CHECK_BUDGET + 2 {
+        let (again, checks) = post_as(&mut pool, &mut world, peer(1), &swap);
+        assert_eq!(again, first, "repeat {n}");
+        assert_eq!(checks, 0, "repeat {n}");
+    }
+    let honest = swap_by(&world, &takers[1], &maker, &offer, 0);
+    assert_eq!(post_as(&mut pool, &mut world, peer(1), &honest).0, Ok(()));
+}
+
 /// A node a block ahead of the peer that sent the swap: the block changed the maker's key and so
 /// its nonce. A node a block behind: the offer names the nonce and is signed by the key of a block
 /// this node lacks. Both are refused on the nonce, with no signature verified and nobody blamed.

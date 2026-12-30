@@ -38,6 +38,7 @@ mod index;
 pub mod nonce_reservation;
 pub mod options;
 pub mod pool;
+mod refused_bytes;
 pub mod revalidate;
 mod rows;
 pub mod storage;

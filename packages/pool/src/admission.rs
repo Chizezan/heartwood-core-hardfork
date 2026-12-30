@@ -78,8 +78,9 @@ pub(crate) struct Judgement<'a> {
 }
 
 /// The transaction on `ledger`, the view it is judged in: stages 3 and 4 without signatures, the
-/// pool's policy, then the signatures.
-pub(crate) fn judge(judgement: &Judgement<'_>, ledger: &Ledger) -> Result<(), Refusal> {
+/// pool's policy, then the signatures. With a refusal comes whether the rules gave it, on the view
+/// alone; the pool's policy reads what the pool holds and has heard, which moves while the view stands.
+pub(crate) fn judge(judgement: &Judgement<'_>, ledger: &Ledger) -> Result<(), (Refusal, bool)> {
     let Judgement {
         ctx,
         slots,
@@ -89,8 +90,9 @@ pub(crate) fn judge(judgement: &Judgement<'_>, ledger: &Ledger) -> Result<(), Re
         key_change_pending,
         witness_checked,
     } = judgement;
-    admit(ctx, *slots, ledger, transaction).map_err(|error| of_error(&error, None))?;
-    check_pool_entry(ledger, transaction, *pool, *online).map_err(of_entry)?;
+    admit(ctx, *slots, ledger, transaction).map_err(|error| (of_error(&error, None), true))?;
+    check_pool_entry(ledger, transaction, *pool, *online)
+        .map_err(|refusal| (of_entry(refusal), false))?;
     verify_proofs(ctx, ledger, transaction, *witness_checked).map_err(|failure| {
         // A proof of possession is bound to the sender, the nonce and the role by its own bytes,
         // and a claim's authorization is judged against the holder's confirmed record with the
@@ -99,7 +101,8 @@ pub(crate) fn judge(judgement: &Judgement<'_>, ledger: &Ledger) -> Result<(), Re
         // pending key change, so all are the sender's failure. A witness follows the sender's
         // keys, which a pending change of them may have moved.
         let attributable = failure.stage == SignatureStage::Embedded || !key_change_pending;
-        of_error(&failure.error, Some((failure.stage, attributable)))
+        let refusal = of_error(&failure.error, Some((failure.stage, attributable)));
+        (refusal, true)
     })
 }
 
