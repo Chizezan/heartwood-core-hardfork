@@ -215,6 +215,35 @@ pub fn unit_node(
     Ok(file.map(|(unit, scope, file)| node(unit, scope, Some(file))))
 }
 
+/// What a status says of `instance` when it does not run and its unit is `failed`: the manager
+/// starts it no more, and a start is refused while its start limit lasts. The line names the unit,
+/// its journal and the way back. `None` otherwise, and when the manager does not answer.
+pub fn given_up(instance: &Instance) -> Option<String> {
+    if is_locked(&instance.lock_path()).ok()? {
+        return None;
+    }
+    let unit = unit_node(instance, &mut |_| {}).ok()??;
+    let values = unit.show(&["ActiveState", "NRestarts", "Result"])?;
+    if values.get("ActiveState")? != "failed" {
+        return None;
+    }
+    let sudo = match unit.scope == Scope::System && !nix::unistd::geteuid().is_root() {
+        true => "sudo ",
+        false => "",
+    };
+    let (role, token, network) = (instance.role, &instance.token, &instance.network);
+    Some(format!(
+        "{}: the service manager has given up on it and does not start it again: its unit {} is \
+         failed ({}). See `{}` and repair the cause, then run `{sudo}{}` and `heartwood {role} \
+         start --token {token} --network {network}`",
+        instance.name(),
+        unit.unit,
+        values.get("Result").map_or("unknown", String::as_str),
+        unit.journal_command(),
+        unit.systemctl_words("reset-failed").join(" "),
+    ))
+}
+
 /// Whether the login session's variables `systemctl --user` needs are there: the runtime
 /// directory (which must exist), and the session bus (its address, or the bus socket in the runtime directory, where
 /// systemctl looks when the address is not set).

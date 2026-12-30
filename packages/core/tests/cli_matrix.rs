@@ -1343,12 +1343,14 @@ fn a_forger_unit_that_would_start_a_stopped_relay_is_refused_by_restart_all_befo
     // The forger runs as its unit's; the relay is stopped.
     home.run_unsupervised("forger");
     home.record("forger", &forger, Some("user"));
+    // The wait for the forger may have asked the manager about its unit before its lock was held.
+    let before = home.calls().len();
     let out = home.run(&["restart", "all"]);
     refused(&out, 1, &format!("its unit wants {}", home.name("relay")));
     refused(&out, 1, "nothing was stopped or started");
     // The one call is the read of the forger unit's drop-ins (for its `Wants=`): nothing changed.
     let drop_ins = format!("systemctl --user show --property=DropInPaths --value {forger}");
-    assert_eq!(home.calls(), [drop_ins]);
+    assert_eq!(home.calls()[before..], [drop_ins]);
 }
 
 impl Home {

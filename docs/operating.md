@@ -1495,8 +1495,10 @@ backslash in it is refused, as systemd could not start it.
 later the pause is 1 s at first and grows with each restart since you last started the unit, up to 60 s;
 with an older systemd it is always 5 s. The manager gives up, and the unit is `failed`, when more than 20
 starts (180 with an older systemd) fall within 21 minutes: a node that ends at once is given up after
-about 15 minutes. Starts by hand count too. When the cause is gone, run
-`systemctl --user reset-failed <unit>`, then `heartwood start <role>`; a start during a pause waits for
+about 15 minutes. A node that keeps ending after runs of 2 to 18 s (about 2 s with an older systemd) is
+given up too. Starts by hand count too. `heartwood status` then shows `stopped`, with a line under the
+table that the service manager has given up on the role (on standard error with `--json`). Repair the
+cause, run `systemctl --user reset-failed <unit>`, then `heartwood start <role>`; a start during a pause waits for
 the pause to end, so stop the node first to start it at once. The three restarts after which
 `heartwood update` undoes an update (section 17) take about 7 s of pauses, or 15 s with an older systemd.
 A unit written by an earlier version has no pause and is given up after five quick failures, in about a

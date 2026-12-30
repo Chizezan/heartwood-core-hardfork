@@ -16,7 +16,7 @@ use heartwood_cli::lifecycle::{
 };
 use heartwood_cli::process::{self, Stopped};
 use heartwood_cli::seams::{NodeApi, StatusRow};
-use heartwood_cli::{Instance, Role, process_table, systemctl};
+use heartwood_cli::{Instance, Role, systemctl};
 
 use super::say;
 
@@ -372,9 +372,6 @@ fn print_status(status: &AllStatus) -> Result<(), String> {
     let network = status.network.as_deref();
     let instances = lifecycle::instances(&status.tokens, network).map_err(|e| e.to_string())?;
     let rows = lifecycle::status_rows(&instances).map_err(|e| e.to_string())?;
-    match status.json {
-        true => print!("{}", process_table::render_json(&rows)),
-        false => print!("{}", process_table::render(&rows)),
-    }
+    super::print_rows(&rows, &instances, status.json);
     Ok(())
 }

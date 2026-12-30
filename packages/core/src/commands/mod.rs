@@ -45,6 +45,7 @@ use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use heartwood_cli::instance::InstanceFlags;
 use heartwood_cli::lifecycle::{already_stopped, restarted, started, stopped};
 use heartwood_cli::process::{RunningForger, Stopped};
+use heartwood_cli::seams::StatusRow;
 use heartwood_cli::{Instance, ProcessError, Role, process, process_table, systemctl};
 
 /// What `heartwood --help` says after the command list.
@@ -550,11 +551,24 @@ pub(crate) fn core_forges(i: &Instance) -> bool {
 /// Print the process table's row of `instance`, as JSON when asked.
 pub(crate) fn status(instance: &Instance, json: bool) -> Result<(), ProcessError> {
     let rows = [process::status(instance)?];
-    match json {
-        true => print!("{}", process_table::render_json(&rows)),
-        false => print!("{}", process_table::render(&rows)),
-    }
+    print_rows(&rows, std::slice::from_ref(instance), json);
     Ok(())
+}
+
+/// Print `rows`, then a line for each of `instances` the service manager has given up on
+/// ([`systemctl::given_up`]); with `json` those lines go to standard error.
+pub(crate) fn print_rows(rows: &[StatusRow], instances: &[Instance], json: bool) {
+    let given_up = instances.iter().filter_map(systemctl::given_up);
+    match json {
+        true => {
+            print!("{}", process_table::render_json(rows));
+            given_up.for_each(tell);
+        }
+        false => {
+            print!("{}", process_table::render(rows));
+            given_up.for_each(|line| println!("{line}"));
+        }
+    }
 }
 
 /// The commands of a started role, as every role shares them. Their help texts are the role's

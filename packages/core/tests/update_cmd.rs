@@ -2060,7 +2060,7 @@ fn an_update_restarts_a_node_hidden_where_proc_is_mounted_hidepid() {
 /// reported a second after boot (before any replacement), a `crashing` file makes every look at
 /// the unit's state count one more restart, as for a node the manager starts again and again, and a
 /// `reload` file makes the manager say that the unit's files changed since it read them
-/// (`NeedDaemonReload=yes`).
+/// (`NeedDaemonReload=yes`). A `given-up` file makes the unit `failed`.
 const UNIT_STAND_IN: &str = r#"#!/bin/sh
 dir="$FAKE_SYSTEMD"
 echo "systemctl $*" >> "$dir/calls.log"
@@ -2114,7 +2114,9 @@ case "$verb" in
         [ -f "$dir/crashing" ] && n=$((n + 1)) && echo "$n" > "$dir/$unit.restarts"
         state=inactive
         alive && state=active
-        printf 'ActiveState=%s\nNRestarts=%s\nResult=success\n' "$state" "$n" ;;
+        result=success
+        [ -f "$dir/given-up" ] && state=failed && result=exit-code
+        printf 'ActiveState=%s\nNRestarts=%s\nResult=%s\n' "$state" "$n" "$result" ;;
     esac ;;
 esac
 exit 0
@@ -2247,6 +2249,52 @@ impl Drop for UnitRoles<'_> {
         let stop = self.0.built(&["stop", "all", "--network", "testnet"]);
         let _ = under_units(stop, self.1).output();
     }
+}
+
+/// A relay whose user unit is `failed` (the unit stand-in, [`UNIT_STAND_IN`]) is `stopped` in the
+/// process table, and a line under it says that the service manager has given it up and names the
+/// way back. A unit that is only stopped, and one whose node runs, has no such line; the JSON rows
+/// stay as they are, with the line on standard error.
+#[test]
+fn a_status_says_that_the_service_manager_has_given_a_role_up_and_names_the_way_back() {
+    let home = Home::new("unit-given-up");
+    let pass = home.sealed_node_key();
+    install_relay_unit(&home, &pass);
+    let units = unit_stand_in(&home);
+    let _roles = UnitRoles(&home, &units);
+    let run = |args: &[&str]| {
+        let out = under_units(home.command(args), &units).output().unwrap();
+        ok(&out);
+        (text(&out.stdout), text(&out.stderr))
+    };
+    let all = ["status", "--network", "testnet"];
+    let relay = ["relay", "status", "--network", "testnet"];
+    let words = "the service manager has given up on it";
+    let quiet = || {
+        for args in [&all[..], &relay] {
+            let (out, err) = run(args);
+            assert!(!format!("{out}{err}").contains(words), "{out}{err}");
+        }
+    };
+    quiet();
+    let rows = |args: &[&str]| run(&[args, &["--json"]].concat());
+    let before = rows(&all);
+    fs::write(units.join("given-up"), "").unwrap();
+    let unit = "heartwood-testnet-relay.service";
+    let line = format!(
+        "heartwood-testnet-relay: {words} and does not start it again: its unit {unit} is failed \
+         (exit-code). See `journalctl --user -u {unit} -n 50` and repair the cause, then run \
+         `systemctl --user reset-failed {unit}` and `heartwood relay start --token heartwood \
+         --network testnet`\n"
+    );
+    for args in [&all[..], &relay] {
+        let (out, _) = run(args);
+        assert!(out.contains("stopped") && out.ends_with(&line), "{out}");
+        assert_eq!(rows(args), (before.0.clone(), line.clone()));
+    }
+    fs::remove_file(units.join("given-up")).unwrap();
+    run(&["relay", "start", "--network", "testnet"]);
+    quiet();
 }
 
 /// A relay under its user unit (the unit stand-in, [`UNIT_STAND_IN`]) whose node keeps ending after
