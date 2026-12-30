@@ -33,9 +33,10 @@
 //! which may not hold its lock yet ([`kill`]). `kill` refuses a node a service manager runs, as
 //! `stop` does: the manager would start it again.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -54,7 +55,7 @@ use crate::supervisor::signals::{
     KILL_AFTER, held_pid, is_locked, leads_group, leads_session, send, send_group, signal_if_locked,
 };
 use crate::supervisor::state::SupervisorState;
-use crate::supervisor::{SuperviseArgs, VERSION, at, run_dir};
+use crate::supervisor::{RunDir, SuperviseArgs, VERSION, at, run_dir, write_json};
 
 /// The lines `log` prints by default.
 pub const LOG_LINES: usize = 15;
@@ -391,6 +392,60 @@ pub fn stop_if_running(instance: &Instance) -> Result<Stopped, ProcessError> {
     match stop(instance) {
         Err(ProcessError::NotRunning { .. }) => Ok(Stopped::Already),
         done => done.map(|()| Stopped::Now),
+    }
+}
+
+/// Mark, beside the locks of `instance` (`<role>.stop.json`), that a person asks for its stop
+/// (`<role> stop`, `stop all`): a run that has begun (`restart all`, `start all`, `update`) then
+/// leaves the role stopped ([`StopMarks`]). The mark is made before the stop looks whether the role
+/// runs: a run that starts the role beside it finds the mark, or the stop finds the role running.
+/// The stops a run makes itself, those of an undone update included, make none. With no run
+/// directory nothing of the instance ever ran, and nothing is made.
+pub fn mark_stop(instance: &Instance) -> Result<(), ProcessError> {
+    let path = stop_mark_path(instance);
+    let Some(dir) = RunDir::beside_if_there(&path)? else {
+        return Ok(());
+    };
+    // Told from any other mark by the process that makes it and the time.
+    let mark = serde_json::json!({ "pid": std::process::id(), "at": SystemClock.now_ms() });
+    write_json(&dir, &path, &mark, 0o666)
+}
+
+fn stop_mark_path(instance: &Instance) -> PathBuf {
+    let run = instance.run_dir();
+    run.join(format!("{}.stop.json", instance.role))
+}
+
+/// The text of the stop mark of `instance`; `None` when there is none. One that cannot be read
+/// gives its error, which is no mark read before.
+fn stop_mark(instance: &Instance) -> Option<String> {
+    let path = stop_mark_path(instance);
+    match RunDir::beside_if_there(&path) {
+        Ok(dir) => match dir?.read(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            read => Some(read.unwrap_or_else(|e| e.to_string())),
+        },
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// The stop marks ([`mark_stop`]) of a run's roles as the run found them when it began. A mark
+/// only counts when it is another one than then, so one left by an earlier stop holds back no
+/// later run; the start of one role reads none.
+#[derive(Debug, Clone, Default)]
+pub struct StopMarks(BTreeMap<String, Option<String>>);
+
+impl StopMarks {
+    /// The marks of `instances` now.
+    pub fn read(instances: &[Instance]) -> StopMarks {
+        let marks = instances.iter().map(|i| (i.name(), stop_mark(i)));
+        StopMarks(marks.collect())
+    }
+
+    /// Whether a person has asked for the stop of `instance` since these marks were read.
+    pub fn asked_since(&self, instance: &Instance) -> bool {
+        let then = self.0.get(&instance.name());
+        then.is_some_and(|then| *then != stop_mark(instance))
     }
 }
 

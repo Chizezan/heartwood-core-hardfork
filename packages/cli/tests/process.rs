@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use heartwood_cli::process::{Supervisors, follow_once, path_env, tail};
+use heartwood_cli::process::{StopMarks, Supervisors, follow_once, mark_stop, path_env, tail};
 use heartwood_cli::process_table::{self, render};
 use heartwood_cli::seams::{Instance, Role, StatusRow, SupervisedStatus};
 use heartwood_cli::supervisor::signals::{
@@ -432,6 +432,38 @@ fn a_lock_left_as_a_link_is_refused_and_its_target_left_alone() {
     std::os::unix::fs::symlink(&target, run.join("relay.lock")).unwrap();
     assert!(take_lock(&relay.lock_path()).is_err());
     assert_eq!(fs::read_to_string(&target).unwrap(), "kept");
+}
+
+/// A stop's mark counts only for a run that began before it: one left by an earlier stop, and one
+/// that no run could read before either, hold nothing back. A role that never ran here gets none.
+#[test]
+fn a_stop_mark_counts_only_for_a_run_that_began_before_it() {
+    let root = scratch("stop-mark");
+    let (relay, forger) = (instance(&root, Role::Relay), instance(&root, Role::Forger));
+    mark_stop(&forger).unwrap();
+    assert!(!forger.run_dir().exists(), "a directory was made");
+    let run = run_dir(&forger).unwrap();
+    let both = [relay.clone(), forger.clone()];
+    let before = StopMarks::read(&both);
+    assert!(!before.asked_since(&forger));
+    mark_stop(&forger).unwrap();
+    assert!(before.asked_since(&forger));
+    assert!(!before.asked_since(&relay));
+    let mark = run.join("forger.stop.json");
+    let earlier = fs::read(&mark).unwrap();
+    let next = StopMarks::read(&both);
+    assert!(!next.asked_since(&forger));
+    // A later stop of the same role is told from the one before.
+    std::thread::sleep(Duration::from_millis(5));
+    mark_stop(&forger).unwrap();
+    assert_ne!(fs::read(&mark).unwrap(), earlier);
+    assert!(next.asked_since(&forger));
+    // A mark that becomes unreadable during the run is taken for a stop, one that was so before
+    // the run is not.
+    fs::remove_file(&mark).unwrap();
+    std::os::unix::fs::symlink(root.join("elsewhere"), &mark).unwrap();
+    assert!(next.asked_since(&forger));
+    assert!(!StopMarks::read(&both).asked_since(&forger));
 }
 
 #[test]

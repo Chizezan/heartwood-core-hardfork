@@ -14,7 +14,7 @@ use heartwood_cli::instance::NETWORK_HELP;
 use heartwood_cli::lifecycle::{
     self, Known, Lifecycle, PlanError, SYNC_TIMEOUT, Step, parse_duration,
 };
-use heartwood_cli::process::{self, Stopped};
+use heartwood_cli::process::{self, StopMarks, Stopped};
 use heartwood_cli::seams::{NodeApi, StatusRow};
 use heartwood_cli::{Instance, Role, systemctl};
 
@@ -118,9 +118,12 @@ pub struct AllStatus {
 
 /// The process operations of this binary: through a role's systemd unit when one runs it or is
 /// installed for it ([`heartwood_cli::systemctl`]), else through the supervisor.
+#[derive(Default)]
 pub(crate) struct Ops {
     pub(crate) passphrases: PassphraseFlags,
     pub(crate) quiet: bool,
+    /// The stop marks of the roles when this run began, read before their running state.
+    pub(crate) marks: StopMarks,
 }
 
 impl Ops {
@@ -163,6 +166,10 @@ impl Lifecycle for Ops {
             Some(unit) => unit.stop(instance, &mut |line| say(self.quiet, line)),
             None => lifecycle::stop_confirmed(instance),
         }
+    }
+
+    fn stop_asked(&self, instance: &Instance) -> bool {
+        self.marks.asked_since(instance)
     }
 
     fn how(&self, instance: &Instance) -> &'static str {
@@ -271,14 +278,27 @@ pub(crate) fn known(tokens: &[String], network: &Option<String>) -> Result<Vec<K
     lifecycle::known_of(&instances).map_err(|e| e.to_string())
 }
 
-/// Run `steps` with `passphrases`, printing unless `quiet`.
+/// The stop marks of the roles of `flags`, read before their running state. Flags that name no
+/// instance give none: [`known`] refuses them.
+fn marks(flags: &AllFlags) -> StopMarks {
+    let instances = lifecycle::instances(&flags.tokens, flags.network.as_deref());
+    StopMarks::read(&instances.unwrap_or_default())
+}
+
+/// Run `steps` with `passphrases`, the roles' stop marks having been `marks`, printing unless
+/// `quiet`.
 fn execute(
     steps: Result<Vec<Step>, String>,
+    marks: StopMarks,
     passphrases: PassphraseFlags,
     timeout: Duration,
     quiet: bool,
 ) -> ExitCode {
-    let ops = Ops { passphrases, quiet };
+    let ops = Ops {
+        passphrases,
+        quiet,
+        marks,
+    };
     let done = steps.and_then(|steps| {
         let mut out = |line: String| say(quiet, line);
         lifecycle::execute(&steps, &ops, timeout, &mut out).map_err(|e| e.to_string())
@@ -295,7 +315,10 @@ pub fn run(command: AllCommand) -> ExitCode {
         }
         AllCommand::Status(status) => crate::exit(print_status(&status)),
         AllCommand::Stop(flags) => {
-            let steps = known(&flags.tokens, &flags.network).map(|k| lifecycle::plan_stop(&k));
+            let steps = known(&flags.tokens, &flags.network).map(|known| {
+                known.iter().for_each(|k| super::mark_stop(&k.instance));
+                lifecycle::plan_stop(&known)
+            });
             let none = "nothing to stop: no role is known here".to_owned();
             let steps = steps.map(|s| {
                 if s.is_empty() {
@@ -304,10 +327,12 @@ pub fn run(command: AllCommand) -> ExitCode {
                     s
                 }
             });
-            execute(steps, PassphraseFlags::default(), SYNC_TIMEOUT, flags.quiet)
+            let (marks, files) = (StopMarks::default(), PassphraseFlags::default());
+            execute(steps, marks, files, SYNC_TIMEOUT, flags.quiet)
         }
         AllCommand::Start(start) => {
             let flags = &start.flags;
+            let marks = marks(flags);
             let steps = known(&flags.tokens, &flags.network).and_then(|known| {
                 if known.is_empty() {
                     let first = "start it the first time with `heartwood relay start`";
@@ -319,10 +344,11 @@ pub fn run(command: AllCommand) -> ExitCode {
                     .map_err(|e| e.to_string())
             });
             let quiet = flags.quiet;
-            execute(steps, start.passphrases, start.sync_timeout, quiet)
+            execute(steps, marks, start.passphrases, start.sync_timeout, quiet)
         }
         AllCommand::Restart(restart) => {
             let flags = &restart.flags;
+            let marks = marks(flags);
             let steps = known(&flags.tokens, &flags.network).map(|known| {
                 match known.iter().any(|k| k.running) {
                     true => leave_unread_indexers(lifecycle::plan_restart(&known), "restarted"),
@@ -330,7 +356,7 @@ pub fn run(command: AllCommand) -> ExitCode {
                 }
             });
             let timeout = restart.sync_timeout;
-            execute(steps, restart.passphrases, timeout, flags.quiet)
+            execute(steps, marks, restart.passphrases, timeout, flags.quiet)
         }
     }
 }

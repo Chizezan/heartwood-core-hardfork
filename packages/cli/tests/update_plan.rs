@@ -75,6 +75,8 @@ struct Fake {
     gives_up: Option<&'static str>,
     /// The role whose supervisor still starts it again and again after a failed start.
     still_starting: Option<&'static str>,
+    /// The role whose stop a person asks for, once the run has made the call named.
+    asked: Option<(&'static str, &'static str)>,
 }
 
 impl Fake {
@@ -116,6 +118,12 @@ impl Lifecycle for Fake {
             true => Ok(Stopped::Already),
             false => Ok(Stopped::Now),
         }
+    }
+
+    fn stop_asked(&self, instance: &Instance) -> bool {
+        self.asked.is_some_and(|(role, call)| {
+            self.is(Some(role), instance) && self.calls.borrow().iter().any(|c| c == call)
+        })
     }
 
     fn start(&self, instance: &Instance) -> Result<StatusRow, ProcessError> {
@@ -760,6 +768,41 @@ fn a_forger_stopped_by_another_hand_after_the_plan_is_never_started() {
                 "not started: heartwood-devnet-forger was stopped before this run stopped it";
             assert!(lines.contains(&line.to_owned()), "{lines:?}");
         }
+    }
+}
+
+/// A forger whose stop a person asks for while the update waits for the relay, or while the undone
+/// update waits for it on the earlier binary, is not started, and no line says how to start it.
+#[test]
+fn a_forger_whose_stop_is_asked_for_during_the_update_or_its_undo_is_left_stopped() {
+    let steps = plan(&relay_and_forger(), &chosen(&relay_and_forger(), &all()));
+    let line =
+        "not started: a stop of heartwood-devnet-forger was asked for during this run".to_owned();
+    for (call, gives_up, synced) in [
+        ("synced? heartwood-devnet-relay", None, true),
+        ("synced? heartwood-devnet-relay", None, false),
+        ("swap back", Some("relay"), true),
+    ] {
+        let fake = Fake {
+            synced,
+            gives_up,
+            asked: Some(("forger", call)),
+            ..Fake::default()
+        };
+        let (done, lines) = run(&steps, &fake);
+        let error = done.as_ref().err().cloned().unwrap_or_default();
+        assert_eq!(done.is_ok(), synced && gives_up.is_none(), "{error}");
+        let acts = fake.acts();
+        assert!(
+            !acts.contains(&"start heartwood-devnet-forger".to_owned()),
+            "{acts:?}"
+        );
+        assert!(
+            lines.contains(&line) || error.contains(&line),
+            "{lines:?} {error}"
+        );
+        assert!(!error.contains("left stopped"), "{error}");
+        assert!(!error.contains("forger start"), "{error}");
     }
 }
 

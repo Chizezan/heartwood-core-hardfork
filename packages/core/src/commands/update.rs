@@ -36,6 +36,7 @@ use std::time::Duration;
 use clap::{Args, Subcommand};
 use heartwood_cli::instance::NETWORK_HELP;
 use heartwood_cli::lifecycle::{self, Known, Lifecycle, parse_duration};
+use heartwood_cli::process::StopMarks;
 use heartwood_cli::recovery::Confirm;
 use heartwood_cli::seams::{Instance, Role};
 use heartwood_cli::update_run::{self, Mark, Restart, UpdateOps};
@@ -237,6 +238,7 @@ fn now() -> u64 {
 struct Run {
     update: Update,
     known: Vec<Known>,
+    marks: StopMarks,
     network: String,
     profiles: Vec<Instance>,
     data_root: PathBuf,
@@ -249,6 +251,8 @@ impl Run {
         let instances = lifecycle::instances(&update.tokens, update.network.as_deref());
         let instances = instances.map_err(message)?;
         let network = instances.first().ok_or("no instance")?.network.clone();
+        // Read before the running state: a stop typed from here on is seen by the restart.
+        let marks = StopMarks::read(&instances);
         let known = lifecycle::known_of(&instances).map_err(message)?;
         // Relay, core and indexer share a chain store within a profile. Check the path once
         // even when the profile is stopped and has no supervisor history.
@@ -269,6 +273,7 @@ impl Run {
         Ok(Run {
             update,
             known,
+            marks,
             network,
             profiles: relays.collect(),
             data_root: target.with_added_extension("d"),
@@ -622,6 +627,7 @@ impl Run {
         let ops = Ops {
             passphrases: self.update.passphrases.clone(),
             quiet: self.update.quiet || self.update.json,
+            marks: self.marks.clone(),
         };
         for k in &chosen {
             let i = &k.instance;
@@ -1423,6 +1429,7 @@ mod tests {
                 let ops = Ops {
                     passphrases: update.passphrases,
                     quiet: true,
+                    ..Ops::default()
                 };
                 let argv = update_run::restart_argv(&instance, ops.file(&instance)).unwrap();
                 let expected = match role {

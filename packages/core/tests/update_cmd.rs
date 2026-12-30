@@ -2855,6 +2855,127 @@ fn a_forger_stopped_while_the_question_waits_is_not_started_again() {
     assert_eq!(home.status("forger"), "stopped");
 }
 
+/// A stand-in for the API of the relay of `home`, whose profile names its port: it reports the
+/// relay out of sync until the value it gives is set, so that a test acts while a run waits.
+fn relay_api_in_sync_when(home: &Home) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    relay_api(home, serde_json::json!({"host": "127.0.0.1", "port": port}));
+    let synced = std::sync::Arc::new(AtomicBool::new(false));
+    let now = std::sync::Arc::clone(&synced);
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
+            let (mut asked, mut part) = (Vec::new(), [0_u8; 4096]);
+            while let Ok(n @ 1..) = socket.read(&mut part) {
+                asked.extend_from_slice(&part[..n]);
+            }
+            let json = match text(&asked).starts_with("POST /api/network/list ") {
+                true => r#"{"network_identifiers":[{"blockchain":"iceroot","network":"testnet"}]}"#
+                    .to_owned(),
+                false => format!(
+                    r#"{{"sync_status":{{"current_index":1,"target_index":2,"synced":{}}}}}"#,
+                    now.load(Ordering::SeqCst)
+                ),
+            };
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            );
+        }
+    });
+    synced
+}
+
+/// Run `command`, and `act` once it has started the relay of the test network and waits for its
+/// sync, which then comes ([`relay_api_in_sync_when`]); its output.
+fn acting_during_the_wait(
+    mut command: Command,
+    synced: &std::sync::atomic::AtomicBool,
+    act: impl FnOnce(),
+) -> Output {
+    use std::io::{BufRead, BufReader, Read};
+    use std::sync::atomic::Ordering;
+    synced.store(false, Ordering::SeqCst);
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut stdout = String::new();
+    while !stdout.contains("started heartwood-testnet-relay") {
+        let read = out.read_line(&mut stdout).unwrap();
+        assert!(read > 0, "no relay was started\n{stdout}");
+    }
+    act();
+    synced.store(true, Ordering::SeqCst);
+    out.read_to_string(&mut stdout).unwrap();
+    let mut done = child.wait_with_output().unwrap();
+    done.stdout = stdout.into_bytes();
+    done
+}
+
+/// A home whose relay and forger run under the supervisor, its relay's API stand-in and the
+/// passphrase file.
+fn running_pair(test: &str) -> (Home, std::sync::Arc<std::sync::atomic::AtomicBool>, String) {
+    let home = Home::new(test);
+    home.channel(TAG, -86_400, 180);
+    home.publish(&wrapper(TAG), &home.key);
+    let pass = home.sealed_node_key();
+    home.sealed_forger_key(&pass);
+    let synced = relay_api_in_sync_when(&home);
+    home.start("relay", &pass);
+    home.start("forger", &pass);
+    (home, synced, pass)
+}
+
+/// A `forger stop` typed while a run waits for the relay's sync finds the forger stopped already.
+/// It holds all the same: `restart all`, `start all --forger` and `update --restart` do not start
+/// that forger after the sync, and say so. The stop binds no later run: the forger starts again by
+/// its own `start`, and the next `restart all` starts it again too.
+#[test]
+fn a_forger_stopped_while_a_run_waits_for_its_relay_stays_stopped_and_no_later_start_is_held() {
+    let (home, synced, pass) = running_pair("stopped-in-wait");
+    let net = ["--network", "testnet", "--sync-timeout", "60s"];
+    let file = ["--passphrase-file", &pass];
+    let all = |words: &[&str]| home.command(&[words, &net, &file].concat());
+    let said = "not started: a stop of heartwood-testnet-forger was asked for during this run";
+    let stop = || {
+        let stop = home.run(&["forger", "stop", "--network", "testnet"]);
+        assert!(ok(&stop).contains("already stopped: heartwood-testnet-forger"));
+    };
+    let update = ["--yes", "--restart", "--sync-timeout", "60s"];
+    for (what, command) in [
+        ("restart all", all(&["restart", "all"])),
+        ("start all", all(&["start", "all", "--forger"])),
+        ("update", home.updater(&[&update[..], &file].concat())),
+    ] {
+        if what == "start all" {
+            ok(&home.run(&["stop", "all", "-q", "--network", "testnet"]));
+        }
+        let stdout = ok(&acting_during_the_wait(command, &synced, stop));
+        assert_eq!(home.status("forger"), "stopped", "{what}: {stdout}");
+        assert!(stdout.contains(said), "{what}: {stdout}");
+        // The mark of that stop is still there: neither the forger's own start nor the next run
+        // is held back by it.
+        home.start("forger", &pass);
+        let before = home.pid("forger");
+        let again = all(&["restart", "all"]);
+        let stdout = ok(&acting_during_the_wait(again, &synced, || {}));
+        assert!(
+            stdout.contains("started heartwood-testnet-forger"),
+            "{what}: {stdout}"
+        );
+        assert_eq!(home.status("forger"), "online", "{what}");
+        assert_ne!(home.pid("forger"), before, "{what}");
+    }
+    assert_eq!(fs::read_to_string(home.bin()).unwrap(), wrapper(TAG));
+}
+
 #[test]
 fn a_rollback_to_a_binary_the_version_floor_refuses_is_refused_and_nothing_changes() {
     let home = Home::new("rollback-floor");

@@ -22,7 +22,8 @@
 //! - **Read again at the stop.** The plan is made from the running state read before the lock, the
 //!   download and the question; each stop reads it again. A role its stop finds already stopped
 //!   (stopped by another hand since, such as a forger moved to another machine) is not started by
-//!   the run, and no forger starts after a relay or core left so.
+//!   the run, and no forger starts after a relay or core left so. Nor is one whose stop a person
+//!   asks for later in the run, an undo included ([`Lifecycle::stop_asked`]).
 //! - **Rollback.** A failed start undoes the replacement when safe and restores only the roles
 //!   this run stopped. A forger starts only once its relay is
 //!   synced again. A rollback (`update --rollback`) keeps the binary it replaces, so that this
@@ -34,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::errors::ProcessError;
-use crate::lifecycle::{self, Known, Lifecycle, RunError, Step, serves_chain};
+use crate::lifecycle::{self, Begun, Known, Lifecycle, RunError, Step, serves_chain};
 use crate::process::{self, Stopped};
 use crate::process_table;
 use crate::seams::{Instance, Role, StatusRow};
@@ -314,11 +315,17 @@ pub fn execute(
         for step in tail {
             match step {
                 Step::Start(i) if !skipped.contains(&i) => {
-                    let row = roles.start(i);
-                    if reversible && !matches!(row, Err(ProcessError::AlreadyRunning { .. })) {
+                    let begun = lifecycle::begin(i, roles, say);
+                    if let Ok(Begun::Asked) = begun {
+                        skipped.push(i);
+                        continue;
+                    }
+                    if reversible && !matches!(begun, Err(ProcessError::AlreadyRunning { .. })) {
                         started.push(i);
                     }
-                    verify(i, row.map_err(|e| e.to_string())?, say)?;
+                    if let Begun::Started(row) = begun.map_err(|e| e.to_string())? {
+                        verify(i, row, say)?;
+                    }
                     if !reversible {
                         started.push(i);
                     }
@@ -329,7 +336,7 @@ pub fn execute(
                         _ => false,
                     });
                     let waited = if skipped.contains(&i) {
-                        Err(lifecycle::not_started_no_forger(&i.name(), forger))
+                        Err(lifecycle::not_started_no_forger(i, roles, forger))
                     } else {
                         lifecycle::wait_synced(i, roles, sync_timeout, forger)
                     };
@@ -411,11 +418,14 @@ pub fn execute(
                     }
                 }
             }
-            let row = roles.start(i).map_err(|e| e.to_string())?;
-            verify(i, row, say)
+            match lifecycle::begin(i, roles, say).map_err(|e| e.to_string())? {
+                Begun::Started(row) => verify(i, row, say).map(|()| true),
+                Begun::Asked => Ok(false),
+            }
         })();
         match restore {
-            Ok(()) => started.push(i),
+            Ok(true) => started.push(i),
+            Ok(false) => skipped.push(i),
             Err(why) => reason.push_str(&format!("; after the rollback: {why}")),
         }
     }

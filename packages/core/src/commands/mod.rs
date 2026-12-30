@@ -481,6 +481,18 @@ pub(crate) fn unit_start(
     heartwood_cli::systemctl::start_through_unit(instance, supervisor, node_flags, &mut out)
 }
 
+/// Mark that the person who typed this command asks for the stop of `instance`
+/// ([`process::mark_stop`]). A mark that cannot be made (a full disk) keeps no role from stopping:
+/// it is said, with what may follow.
+pub(crate) fn mark_stop(instance: &Instance) {
+    if let Err(e) = process::mark_stop(instance) {
+        let name = instance.name();
+        tell(format!(
+            "warning: {e}: a `restart all`, `start all` or `update` that runs now may start {name} again"
+        ));
+    }
+}
+
 /// Before a start through the unit of the forger or core `instance` (one is installed and
 /// `supervisor` is not asked): the unit is checked, then the forger's signing record is read, as
 /// `start all` reads it, since the unit's own command line runs and its node would refuse it.
@@ -633,6 +645,7 @@ pub(crate) fn manage(role: Role, command: Manage) -> ExitCode {
                 &flags.process.instance,
                 |i| -> Result<(), RoleError> {
                     refuse_held(role, i, "stop")?;
+                    mark_stop(i);
                     let stopped_how = match systemctl::unit_of(i)? {
                         Some(unit) => unit.stop(i, &mut |line| say(quiet, line))?,
                         None => process::stop_if_running(i)?,
