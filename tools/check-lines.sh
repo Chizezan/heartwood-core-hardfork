@@ -1187,7 +1187,9 @@ CHECKS=(
     # trimmed.
     # heartwood-core goes from 14,600 to 14,650 for the seat and the key of a posted block's producer in the block's own
     # round; it measures 14,609, nothing trimmed.
-    "heartwood-core:packages/core/src !packages/core/src/harness.rs !packages/core/src/selftest_seams.rs:14650"
+    # heartwood-core goes from 14,650 to 14,750 for the roles that are stopped or started by hand while a run restarts or
+    # updates a node, and the status of a role its service manager has given up; it measures 14,686, nothing trimmed.
+    "heartwood-core:packages/core/src !packages/core/src/harness.rs !packages/core/src/selftest_seams.rs:14750"
     "heartwood-core test support (difftest only):packages/core/src/harness.rs packages/core/src/selftest_seams.rs:"
     # The secret memory crate (new): 280 measured; the one unsafe file is listed apart.
     "heartwood-memlock:packages/memlock/src:300"
@@ -1349,7 +1351,10 @@ CHECKS=(
     # heartwood-cli goes from 19,300 to 19,550 for the fixes of 0.2.3 joined with 0.2.2 in one tree: the units and
     # signals, the systemd caller and unit checks, slots.status and peers.height beside the doctor's host.open-files and
     # the other fixes of 0.2.2; together it measures 19,515, nothing trimmed.
-    "heartwood-cli:packages/cli/src !packages/cli/src/bin:19550"
+    # heartwood-cli goes from 19,550 to 19,950 for the pause and the start limit of the units with the files kept beside
+    # them, the stop marks and the roles started meanwhile of a run, and the doctor's reading of many validators; it
+    # measures 19,912, nothing trimmed.
+    "heartwood-cli:packages/cli/src !packages/cli/src/bin:19950"
     "heartwood-cli supervisor, commands and network generate:packages/cli/src/argv.rs packages/cli/src/instance.rs packages/cli/src/supervisor packages/cli/src/process.rs packages/cli/src/process_table.rs packages/cli/src/network.rs packages/cli/src/lifecycle.rs:"
     "heartwood-cli devnet:packages/cli/src/devnet packages/cli/src/http.rs:"
     "heartwood-cli recovery commands:packages/cli/src/recovery.rs:"
