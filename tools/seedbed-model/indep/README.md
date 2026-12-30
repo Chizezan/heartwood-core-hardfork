@@ -12,7 +12,7 @@ ambiguous and what the model got wrong, by comparing every record of the candida
 | `impl_c.py` | the hosted metadata document, the verified-asset list, the fetch and the badge (`asset-metadata.md`, `verified-assets.md`, and the text rule of `assets.md` section 3) | `python3 -B check_c.py` compares every record of `ac-docs` |
 | `check_examples.py` | no implementation of its own: it parses every `example` block of `assets.md` and recomputes each pair it can with readings A and B | `python3 -B check_examples.py` prints, per block, how many pairs it reproduced and lists the rest with the reason |
 
-Both exit 1 when any record differs. Neither reads an expected output at run time, and neither holds an expected hash.
+All exit 1 when any record differs; readings A and B also when a record is skipped or nothing was compared. Neither reads an expected output at run time, and neither holds an expected hash.
 Every class now has an independent reading. Reading C was written after the text of the metadata and list readers was
 settled by two reviews; its one first-round difference and the clarification of the member-name rule are in `NOTES_DOCS.md`.
 

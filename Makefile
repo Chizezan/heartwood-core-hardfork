@@ -110,11 +110,13 @@ need-name = $(if $(NAME),,$(error set NAME, the corpus under CORPUS=$(CORPUS)))
 # forging run's live check, which reads IMAGE itself. A record of a live run's check (live-check,
 # api-compare, live-resources, p2p-compare, await-report, suites) also names the devnet tooling
 # each run was made with, from its run directory's tooling.sha256. The default tested paths hold the code, the workspace's
-# manifest and lockfile, this file and the check scripts the gate targets run.
+# manifest and lockfile, the vendored crates and cargo's settings, the vectors and the Python references the code is
+# judged against, this file and the check scripts the gate targets run.
 GATE_RECORDS  ?=
 LEDGER_DIR    ?=
 BASELINE_CRITERIA ?=
 GATE_TESTED   ?= packages tools/txgen tools/difftest fuzz Cargo.toml Cargo.lock Makefile \
+                 vendor .cargo vectors tools/idref tools/seedbed-model tools/finality-ref \
                  tools/check-layers.sh tools/check-lines.sh tools/test-integration.sh tools/gate-record.sh \
                  tools/fuzz-run.sh
 GATE_LEDGER   ?=
@@ -364,10 +366,14 @@ fuzz-manifest: ## every fuzz/fuzz_targets/*.rs has one [[bin]] entry and every e
 	tools/check-fuzz-manifest-test.sh
 
 # The gate tools' own tests (plain Python, no build): the devnet launcher and the endpoint stand-in, which
-# start no devnet, no node and no indexer, and the check of the removed names.
-gate-tool-test: ## the tests of the gate tools (tools/gate-devnet-test.sh, tools/id-clean-check.sh)
+# start no devnet, no node and no indexer, the check of the removed names, the paths of a gate record, and the
+# verdicts of the model suite and of the two readings of the asset rules.
+gate-tool-test: ## the tests of the gate tools (tools/gate-devnet-test.sh, tools/id-clean-check.sh, GATE_TESTED, the verdicts of the model checks)
 	tools/gate-devnet-test.sh
 	python3 -W error -B tools/id_clean_check_test.py
+	python3 -W error -B tools/gate_tested_test.py
+	python3 -W error -B tools/finality-model/run_suite_test.py
+	cd $(SEEDBED_MODEL_DIR) && $(PYTHON) -W error -B -m unittest tests.test_indep_checks
 
 # The devnet partition tool's own tests (plain Python, no build).
 partition-tool-test: ## the tests of tools/devnet_partition.py
