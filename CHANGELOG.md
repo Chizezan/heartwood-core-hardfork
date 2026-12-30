@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A relay follows a tip that a peer names on another branch only when it has checked that tip: it is one of the blocks it judged, or it is signed by a validator the relay knows as seated. A peer whose tip cannot be checked yet stays a peer.
 - A relay keeps the connection of a peer when its own transaction pool has no room for a moment. Before, it answered with an error, ended the connection and banned the peer for a short time, so that relays with full pools lost each other and slots stayed empty. A post is now answered with no accepted transaction and a request with none listed. A connection that has had nothing else from the pool for a minute is closed without a ban. The API and the forger still get an error.
 - The relay says in its log, at most once a minute, how many calls its pool had no room for, and the new doctor check `relay.pool-busy` adds them up.
 - A peer is no longer lost when its connection breaks while there is nothing to ask it. The node reconnected once by itself, stayed silent, and was cut off and banned by the other side. It now connects again when it next has a request, at most once in ten seconds for each address (#348).

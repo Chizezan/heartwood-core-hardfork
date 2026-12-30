@@ -509,7 +509,9 @@ there: its replay stops, the branch is not taken and the candidate is dropped.
 
 **Candidates.** A tip that a peer names, in its status answer (`wire.md`, `p2p.peer.getStatus`: the tip header) or by
 a block it posts that can follow a block the node holds, is a candidate when it is not on the node's chain and the
-comparison above, read with the header's own `MHP` and height, would prefer it. The node then finds the common block
+comparison above, read with the header's own `MHP` and height, would prefer it. A tip named in a status answer is one
+only when the node has checked it: it is among the blocks the peer verification judged, or it is signed by a validator
+the node knows as seated. The node then finds the common block
 with that peer (`getCommonBlocks`) and fetches the branch from it (`getBlocks`), never below the local finalized
 height, at most 12 pages of a request's limit a minute from one peer, one candidate branch at a time, the best claim
 first. A peer whose branch did not bring the tip it named, or brought one the node did not judge valid, is asked for
