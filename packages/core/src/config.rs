@@ -1091,6 +1091,39 @@ mod tests {
         assert!(unread[1].contains("--token"), "{}", unread[1]);
     }
 
+    /// A tree whose `app.json` lists a forger, so that a relay's and a forger's configuration load.
+    fn relay_and_forger_tree(name: &str) -> crate::app::testing::Tree {
+        let tree = crate::app::testing::Tree::new(name);
+        let path = tree.config().join("app.json");
+        let mut app: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let packages = ["heartwood-logger", "heartwood-transactions", FORGER_PACKAGE];
+        app["forger"]["plugins"] = packages.map(|name| json!({"package": name})).into();
+        fs::write(&path, app.to_string()).unwrap();
+        tree
+    }
+
+    /// A mistyped name in `.env` stops no role, and the start of each says that it is not read, as
+    /// the doctor's `config.load` does, which reads the same warnings.
+    #[test]
+    fn a_mistyped_name_in_the_env_file_is_a_warning_of_every_role() {
+        let tree = relay_and_forger_tree("env-mistyped");
+        let file = tree.config().join(".env");
+        fs::write(
+            &file,
+            "HEARTWOOD_P2P_HOTS=127.0.0.1\nHEARTWOOD_P2P_PORT=46111\n",
+        )
+        .unwrap();
+        let line = format!(
+            "HEARTWOOD_P2P_HOTS in {} is not read: no setting of the node has this name",
+            file.display()
+        );
+        let forger = forger_config(&tree).unwrap().base.warnings;
+        for warnings in [tree.load().warnings, forger] {
+            let named: Vec<_> = warnings.iter().filter(|w| w.contains(".env")).collect();
+            assert_eq!(named, [&line], "{warnings:?}");
+        }
+    }
+
     #[test]
     fn an_option_under_its_earlier_name_stops_the_start_with_the_name_to_use() {
         let tree = crate::app::testing::Tree::new("p2p-old-option");

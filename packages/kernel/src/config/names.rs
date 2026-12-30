@@ -92,6 +92,22 @@ const KEPT_VARIABLES: &[&str] = &[
     "SERVICE_MANAGER", "SERVICE_UNIT",
 ];
 
+/// The other variables that count as known in `.env`: those of the API, which the documentation
+/// accepts there although `app.json` holds these settings, and those that a unit file, a build or
+/// a tool of the repository sets for its own use.
+#[rustfmt::skip]
+const OTHER_VARIABLES: &[&str] = &[
+    "API_HOST", "API_PORT", "API_DISABLED", "API_TRUST_PROXY",
+    "API_RATE_LIMIT_DISABLED", "API_RATE_LIMIT_WHITELIST", "API_RATE_LIMIT_BLACKLIST",
+    "API_RATE_LIMIT_USER_LIMIT", "API_RATE_LIMIT_USER_EXPIRES",
+    "SERVICE_SCOPE",
+    "RELEASE", "GIT_COMMIT",
+    "DEVNET_PREFIX", "DIFFTEST_DIR", "PANIC_SEAM", "SELFTEST_VECTORS",
+];
+
+/// How the variables of the tests begin, after the prefix.
+const TEST_VARIABLES: &str = "TEST_";
+
 /// Where a directory's variable is set: the node chooses its directories before it reads `.env`.
 const PATH_HOW: &str = "set in the process's environment or the unit's Environment= lines (the node does not read it from .env)";
 
@@ -109,6 +125,19 @@ pub fn not_read_from_file(name: &str) -> Option<&'static str> {
         .iter()
         .find(|(key, _)| set.contains(key) && *key == suffix);
     found.map(|(_, how)| *how)
+}
+
+/// Why nothing reads a line of the `.env` file under `name`, when that has the node's prefix and is
+/// no known variable, a mistyped one say: why the earlier node's setting is gone, or that there is no
+/// such setting. `None` for a known variable and for a name without the prefix.
+pub fn unknown_in_file(name: &str) -> Option<&'static str> {
+    let suffix = name.strip_prefix(VARIABLE_PREFIX)?;
+    let known = [KEPT_VARIABLES, OTHER_VARIABLES];
+    if suffix.starts_with(TEST_VARIABLES) || known.iter().any(|list| list.contains(&suffix)) {
+        return None;
+    }
+    let removed = REMOVED_VARIABLES.iter().find(|(key, _)| *key == suffix);
+    Some(removed.map_or("no setting of the node has this name", |(_, how)| *how))
 }
 
 /// The variables of the earlier node that have no counterpart, with the reason. A setting that moved

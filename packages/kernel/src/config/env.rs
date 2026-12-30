@@ -15,7 +15,8 @@
 //!
 //! A key the node sets itself before it reads the file (`HEARTWOOD_PATH_*`, `HEARTWOOD_TOKEN`, ...:
 //! [`names::not_read_from_file`]) is not read from it, whatever the process holds; the load names
-//! each such line in [`Env::unread`], for the start's warnings.
+//! each such line in [`Env::unread`], for the start's warnings, and each line under a name with the
+//! node's prefix that is no variable of its own ([`names::unknown_in_file`]), a mistyped one say.
 
 use std::path::{Path, PathBuf};
 
@@ -70,8 +71,8 @@ impl Env {
     }
 
     /// The lines of the `.env` file under a name the node sets itself before it reads the file
-    /// ([`names::not_read_from_file`]), each saying where to set it instead: for the start's
-    /// warnings.
+    /// ([`names::not_read_from_file`]), each saying where to set it instead, and those under a name
+    /// it does not know ([`names::unknown_in_file`]): for the start's warnings.
     pub fn unread(&self) -> &[String] {
         &self.unread
     }
@@ -124,11 +125,11 @@ pub fn load(
         .map_err(|old| refused(&path, old))?;
     let mut unread = Vec::new();
     for (key, value) in pairs {
-        if let Some(how) = names::not_read_from_file(&key) {
+        let set_before = names::not_read_from_file(&key);
+        if let Some(how) = set_before.or_else(|| names::unknown_in_file(&key)) {
             unread.push(format!("{key} in {} is not read: {how}", path.display()));
-            continue;
         }
-        if skipped(&key) || vars.contains_key(&key) {
+        if set_before.is_some() || skipped(&key) || vars.contains_key(&key) {
             continue;
         }
         check_file_key(&key).map_err(fail)?;
@@ -339,6 +340,36 @@ mod tests {
         assert_eq!(error.path, dir.join(".env"));
         fs::write(dir.join(".env"), "").unwrap();
         assert_eq!(load(&dir, &dir, "heartwood", vars(&[])), Ok(Env::default()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A line under a mistyped name of a setting, or under one of the earlier node's that has no
+    /// counterpart, is named with its file and stops nothing; a name that is known, or that has
+    /// not the node's prefix, is not.
+    #[test]
+    fn a_name_the_node_does_not_know_is_named_as_not_read() {
+        let dir = scratch("unknown-name");
+        let path = dir.join(".env");
+        fs::write(
+            &path,
+            "HEARTWOOD_P2P_HOTS=127.0.0.1\nHEARTWOOD_DB_HOST=db\nHEARTWOOD_P2P_PORT=9\nMY_OWN=1\n",
+        )
+        .unwrap();
+        let env = load(&dir, &dir, "heartwood", vars(&[])).unwrap();
+        let at = path.display();
+        assert_eq!(
+            env.unread(),
+            [
+                format!(
+                    "HEARTWOOD_P2P_HOTS in {at} is not read: no setting of the node has this name"
+                ),
+                format!(
+                    "HEARTWOOD_DB_HOST in {at} is not read: the database is a local SQLite file, not a server"
+                ),
+            ]
+        );
+        assert_eq!(env.get("HEARTWOOD_P2P_PORT"), Some("9"));
+        assert_eq!(env.get("MY_OWN"), Some("1"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -190,6 +190,32 @@ fn set_refuses_a_variable_the_node_sets_before_it_reads_the_file_and_says_where_
     assert_eq!(fs::read_to_string(file(&instance)).unwrap(), "A=1\n");
 }
 
+/// A mistyped name of a setting is refused with the reason, and so is one of the earlier node's
+/// that has no counterpart; a known name, a name without the node's prefix, and a file that holds
+/// such a line already are not.
+#[test]
+fn set_refuses_a_name_that_the_node_does_not_know() {
+    let instance = with_env("unknown-name", Some("HEARTWOOD_P2P_HOTS=1\n"));
+    for (key, why) in [
+        ("HEARTWOOD_P2P_HOTS", "no setting of the node has this name"),
+        (
+            "HEARTWOOD_DB_HOST",
+            "the database is a local SQLite file, not a server",
+        ),
+    ] {
+        let refused = set(&instance, key, "46111").unwrap_err().to_string();
+        assert_eq!(refused, format!("{key} is not read from .env: {why}"));
+        assert_eq!(
+            fs::read_to_string(file(&instance)).unwrap(),
+            "HEARTWOOD_P2P_HOTS=1\n"
+        );
+    }
+    for key in ["HEARTWOOD_P2P_PORT", "HEARTWOOD_API_PORT", "MY_OWN"] {
+        set(&instance, key, "46111").unwrap();
+        assert_eq!(get(&instance, key).unwrap().as_deref(), Some("46111"));
+    }
+}
+
 #[test]
 fn a_link_in_the_files_place_is_refused_and_never_written_through() {
     let instance = with_env("link", None);
