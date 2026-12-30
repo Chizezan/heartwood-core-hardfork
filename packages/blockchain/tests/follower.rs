@@ -1422,7 +1422,7 @@ fn a_branch_that_breaks_a_rule_or_holds_a_bad_object_is_refused_with_no_revert_a
             );
             assert!(lines_with(&line) > usize::from(object), "{line}");
             if object {
-                assert_eq!(lines_with("(InvalidBlock, code bad_block_signature)"), 1);
+                assert_eq!(lines_with(&format!("{line}bad_block_signature)")), 1);
             }
             // The candidate was abandoned: its page is not asked again.
             assert_eq!(*peers.pages.lock().unwrap(), vec![(ip(1), 4, 400)]);
