@@ -493,21 +493,54 @@ pub fn api(
     Ok(Some(config))
 }
 
+/// The outputs of the log: the variable and the option of each one's level, and its default.
+const LOG_OUTPUTS: [(&str, &str, Level); 2] = [
+    ("HEARTWOOD_LOG_LEVEL", "levels.console", Level::Info),
+    ("HEARTWOOD_LOG_LEVEL_FILE", "levels.file", Level::Debug),
+];
+
+/// What `text`, a log output's level, asks for, in any case: a level by its name (`warn` is
+/// `warning`), or no output at all (`off` or `none`: the inner `None`). `None` for any other text.
+fn output_level(text: &str) -> Option<Option<Level>> {
+    match text.to_ascii_lowercase().as_str() {
+        "off" | "none" => Some(None),
+        "warn" => Some(Some(Level::Warning)),
+        name => Level::from_name(name).map(Some),
+    }
+}
+
+/// The warnings of the logger's options over `env`: a level whose text names none, for which
+/// [`logger`] takes the default.
+pub fn logger_warnings(entry: &Value, env: &Env) -> Vec<String> {
+    let entry = Reader::new(LOGGER, entry);
+    let unknown = |(variable, key, default): (&str, &str, Level)| {
+        let (name, text) = match entry.text(key).ok()? {
+            Some(text) => (format!("the {LOGGER} option {key}"), text),
+            None => (variable.to_owned(), env.get(variable)?.to_owned()),
+        };
+        let names = Level::ALL.map(Level::name).join(", ");
+        let default = default.name();
+        (!text.is_empty() && output_level(&text).is_none()).then(|| {
+            format!(
+                "{name}: {text:?} is not a log level ({names}; off for none): {default} is used"
+            )
+        })
+    };
+    LOG_OUTPUTS.into_iter().filter_map(unknown).collect()
+}
+
 /// The logger's options: its levels (`HEARTWOOD_LOG_LEVEL`, `HEARTWOOD_LOG_LEVEL_FILE`, `info` and `debug`
-/// by default, by the reference's level names; text that names no level turns that output off,
-/// as the reference makes an output only for a level it knows) and whether emoji codes become
+/// by default, by the reference's level names in any case; `off` and `none` turn that output off,
+/// and text that names no level leaves its default) and whether emoji codes become
 /// emoji. `fileRotator.maxLiveBytes` (default 25 MiB, 0 for none) is the size at which the live
 /// file rotates.
 pub fn logger(entry: &Value, env: &Env) -> Result<LoggerOptions, OptionsError> {
-    let variables = [
-        ("HEARTWOOD_LOG_LEVEL", "levels.console"),
-        ("HEARTWOOD_LOG_LEVEL_FILE", "levels.file"),
-    ];
+    let variables = LOG_OUTPUTS.map(|(variable, key, _)| (variable, key));
     let value = deep_merge(&from_env(env, &variables), entry);
     let read = Reader::new(LOGGER, &value);
-    let level = |key: &str, default: Level| match read.text(key)? {
-        Some(name) => Ok(Level::from_name(&name)),
-        None => Ok(Some(default)),
+    let level = |(_, key, default): (&str, &str, Level)| {
+        let named = read.text(key)?.and_then(|text| output_level(&text));
+        Ok(named.unwrap_or(Some(default)))
     };
     // The reference reads `emojify` as JavaScript's truthiness.
     let falsy = |value: &Value| {
@@ -517,8 +550,8 @@ pub fn logger(entry: &Value, env: &Env) -> Result<LoggerOptions, OptionsError> {
     let max_live = read.integer("fileRotator.maxLiveBytes", 0)?;
     Ok(LoggerOptions {
         max_live_bytes: max_live.unwrap_or(LoggerOptions::default().max_live_bytes),
-        console: level("levels.console", Level::Info)?,
-        file: level("levels.file", Level::Debug)?,
+        console: level(LOG_OUTPUTS[0])?,
+        file: level(LOG_OUTPUTS[1])?,
         emojify: read.get("emojify").is_none_or(|value| !falsy(value)),
         ..LoggerOptions::default()
     })
@@ -689,6 +722,40 @@ mod tests {
                 panic!("{bad} is accepted");
             };
             assert_eq!(error.key, key, "{bad}");
+        }
+    }
+
+    /// The outputs' levels under one text for both variables.
+    fn levels(text: &str) -> (Option<Level>, Option<Level>) {
+        let names = ["HEARTWOOD_LOG_LEVEL", "HEARTWOOD_LOG_LEVEL_FILE"];
+        let env = Env::from_vars(names.map(|name| (name.to_owned(), text.to_owned())));
+        let read = logger(&json!({}), &env).unwrap();
+        (read.console, read.file)
+    }
+
+    #[test]
+    fn a_log_level_is_taken_in_any_case_and_as_warn() {
+        for (text, level) in [
+            ("warn", Level::Warning),
+            ("Warn", Level::Warning),
+            ("INFO", Level::Info),
+            ("Emergency", Level::Emergency),
+            ("debug", Level::Debug),
+        ] {
+            assert_eq!(levels(text), (Some(level), Some(level)), "{text}");
+        }
+    }
+
+    /// Only the two words that say so turn an output off; any other text that names no level keeps
+    /// each output's default.
+    #[test]
+    fn a_text_that_names_no_log_level_keeps_the_default_and_off_turns_the_output_off() {
+        for text in ["off", "none", "OFF"] {
+            assert_eq!(levels(text), (None, None), "{text}");
+        }
+        for text in ["verbose", "warnings", "0", "no"] {
+            let default = (Some(Level::Info), Some(Level::Debug));
+            assert_eq!(levels(text), default, "{text}");
         }
     }
 

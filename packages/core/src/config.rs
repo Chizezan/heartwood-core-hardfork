@@ -31,6 +31,7 @@ use heartwood_p2p::P2pOptions;
 use crate::app::RelayError;
 use crate::commands::forger::ForgerRun;
 use crate::commands::relay::RelayRun;
+use crate::options;
 use crate::unlock::Unlocker;
 
 /// The feature switches of the asset release whose rules this build does not apply in full: a node
@@ -477,6 +478,9 @@ impl Base {
         let ignored = app.ignored.iter().map(|what| format!("{what} is not read"));
         let mut warnings: Vec<String> = ignored.collect();
         warnings.extend(env.unread().iter().cloned());
+        let logger = app.plugins.iter().find(|p| p.package == options::LOGGER);
+        let logger = logger.map_or(&Value::Null, |plugin| &plugin.options);
+        warnings.extend(options::logger_warnings(logger, &env));
         // A variable is set as the reference reads it; an environment's name only when `test`.
         let asked = |name: &&str| {
             env.is_set(name) && (!name.ends_with("_ENV") || env.get(name) == Some("test"))
@@ -884,6 +888,48 @@ mod tests {
         assert!(
             refused.contains("network.json") && refused.contains("differs"),
             "{refused}"
+        );
+    }
+
+    /// A log level that names none is said with the default that is used, by the relay and by the
+    /// forger, whether `.env` or `app.json` holds it; a level, `off` and `none` are not.
+    #[test]
+    fn a_text_that_names_no_log_level_is_a_warning_with_the_level_used() {
+        let tree = relay_and_forger_tree("log-level-names");
+        let names = "is not a log level (emergency, alert, critical, error, warning, notice, info, debug; off for none):";
+        let warned = |text: &str| {
+            fs::write(tree.config().join(".env"), text).unwrap();
+            let forger = forger_config(&tree).unwrap().base.warnings;
+            [tree.load().warnings, forger].map(|warnings| {
+                let named = |w: &String| w.contains("log level");
+                warnings.into_iter().filter(named).collect::<Vec<_>>()
+            })
+        };
+        let both = [
+            format!("HEARTWOOD_LOG_LEVEL: \"verbose\" {names} info is used"),
+            format!("HEARTWOOD_LOG_LEVEL_FILE: \"all\" {names} debug is used"),
+        ];
+        let text = "HEARTWOOD_LOG_LEVEL=verbose\nHEARTWOOD_LOG_LEVEL_FILE=all\n";
+        assert_eq!(warned(text), [both.to_vec(), both.to_vec()]);
+        let fine = "HEARTWOOD_LOG_LEVEL=WARN\nHEARTWOOD_LOG_LEVEL_FILE=off\n";
+        assert_eq!(warned(fine), [Vec::<String>::new(), Vec::new()]);
+
+        // The level of `app.json` wins over the variable, so its text is the one that is judged.
+        let path = tree.config().join("app.json");
+        let mut app: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for role in ["relay", "forger"] {
+            for plugin in app[role]["plugins"].as_array_mut().unwrap() {
+                if plugin["package"] == "heartwood-logger" {
+                    plugin["options"] = json!({"levels": {"console": "loud"}});
+                }
+            }
+        }
+        fs::write(&path, app.to_string()).unwrap();
+        let entry =
+            format!("the heartwood-logger option levels.console: \"loud\" {names} info is used");
+        assert_eq!(
+            warned("HEARTWOOD_LOG_LEVEL=verbose\n"),
+            [vec![entry.clone()], vec![entry]]
         );
     }
 
