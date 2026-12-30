@@ -8,7 +8,8 @@
 //!   `relay log`);
 //! - `<verb> all` is the hidden `all <verb>` group (`stop all`), and a bare `status` is
 //!   `all status`, since looking is always safe;
-//! - a first argument of the form `<group>:<command>` is split for every command Heartwood builds;
+//! - a first argument of the form `<group>:<command>` is split for every command Heartwood builds
+//!   (`relay:logs` as `relay:log`);
 //! - a lone `-V` or `--version` is `version`, so both print the same line.
 //!
 //! A bare `start`, `stop`, `restart`, `run` or `log` names nothing it may change, and a verb
@@ -174,7 +175,10 @@ pub fn asks_help(args: &[OsString]) -> bool {
 
 /// The words of `word` when it is the colon spelling of a command of the tree.
 fn split(word: &str) -> Option<Vec<String>> {
-    let spaced = word.contains(':').then(|| word.replace(':', " "))?;
+    let mut spaced = word.contains(':').then(|| word.replace(':', " "))?;
+    if ROLES.iter().any(|role| spaced == format!("{role} logs")) {
+        spaced.pop();
+    }
     let words = spaced.split(' ').map(str::to_owned).collect();
     COMMANDS.contains(&spaced.as_str()).then_some(words)
 }
