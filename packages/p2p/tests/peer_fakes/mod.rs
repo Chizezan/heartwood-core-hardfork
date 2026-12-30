@@ -331,6 +331,7 @@ impl Default for Verifier {
                 my_height: 10,
                 their_height: 10,
                 highest_common_height: 10,
+                tip_checked: true,
             }))),
             fast: Mutex::new(Ok(Some(FastVerification {
                 my_height: 10,

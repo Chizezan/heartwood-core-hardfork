@@ -540,6 +540,8 @@ pub struct Behaviour {
     /// It answers the common-block probes and then does not answer a segment request: the
     /// transport ends the request, with no blocks, at the time it was given.
     pub stall_fetch: bool,
+    /// It does the same with a segment request after this height or a higher one.
+    pub stall_fetch_after: Option<u32>,
 }
 
 /// A peer that serves a chain through the verifier's link and records what it was asked.
@@ -621,7 +623,8 @@ impl VerifierLink for ServedPeer {
         self.fetches.lock().unwrap().push((from, limit));
         let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
-        if self.behaviour.stall_fetch {
+        let stalls = (self.behaviour.stall_fetch_after).is_some_and(|height| from >= height);
+        if self.behaviour.stall_fetch || stalls {
             sleep(timeout).await;
             self.running.fetch_sub(1, Ordering::SeqCst);
             return Vec::new();

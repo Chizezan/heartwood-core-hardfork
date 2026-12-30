@@ -1912,6 +1912,7 @@ fn verified(common: u32) -> Option<Verification> {
         my_height: 120,
         their_height: 130,
         highest_common_height: common,
+        tip_checked: true,
     })
 }
 

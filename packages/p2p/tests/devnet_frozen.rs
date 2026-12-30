@@ -129,6 +129,7 @@ async fn watcher(
             my_height: 3,
             their_height: tip.height(),
             highest_common_height: 2,
+            tip_checked: true,
         });
     });
     repository.set(peer);

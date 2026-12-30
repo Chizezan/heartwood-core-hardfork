@@ -1003,7 +1003,7 @@ where
     }
 
     /// The tips the peers name: each peer that is a source of blocks, with the tip of its last
-    /// status answer when a full verification made against that same tip found its chain on
+    /// status answer when a full verification checked that same tip and found its chain on
     /// another branch than the node's (a peer whose chain held the node's tip then is the sync's),
     /// and the highest common height that verification found; and the tip each source peer named by a block it posted in
     /// the last [`POSTED_CLAIM_MS`] ([`NetworkMonitor::note_posted_claim`]). A claim is a reason to
@@ -1017,7 +1017,8 @@ where
                     let state = p.state.as_ref()?;
                     let verification = p.verification.filter(Verification::forked)?;
                     // The common height is that of the header the verification was made against:
-                    // a fast ping that named another tip since leaves no claim to pair it with.
+                    // a fast ping that named another tip since leaves no claim to pair it with, and
+                    // a tip the verification could not check is none.
                     if p.verified_tip != Some(state.id) {
                         return None;
                     }

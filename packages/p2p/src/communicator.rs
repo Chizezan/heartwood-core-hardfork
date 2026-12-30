@@ -604,7 +604,7 @@ where
             let result = result.map_err(PingError::Stopped)?;
             peer.with(|peer| {
                 peer.verification = result;
-                peer.verified_tip = result.map(|_| state.id);
+                peer.verified_tip = result.filter(|v| v.tip_checked).map(|_| state.id);
             });
         }
         // The full verification decides here even after a fast one (reproduced).
@@ -631,8 +631,8 @@ where
             if !unproven {
                 peer.state = Some(state.clone());
             }
-            // A fast ping that names another tip than the one the last full verification was made
-            // against, on a peer that verification found on another branch, leaves that
+            // A fast ping that names another tip than the one the last full verification checked, on
+            // a peer that verification found on another branch, leaves that
             // verification's common height without a claim (`NetworkMonitor::tip_claims`): the
             // peer is marked for a full verification, which the next cleanse makes against the
             // new tip. A peer that goes on extending a fork is judged on fresh data, and a conflict

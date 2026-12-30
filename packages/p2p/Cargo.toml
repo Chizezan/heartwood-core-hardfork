@@ -313,6 +313,12 @@ required-features = ["node", "difftest"]
 name = "finality_sanction"
 required-features = ["node", "difftest"]
 
+# The tips the peers name, as the follower is given them, over the real client and the production
+# server with real signatures.
+[[test]]
+name = "tip_claims"
+required-features = ["node", "difftest"]
+
 [[test]]
 name = "client_rules"
 required-features = ["node", "difftest"]

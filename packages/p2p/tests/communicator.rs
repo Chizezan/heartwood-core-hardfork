@@ -914,6 +914,7 @@ async fn a_fast_ping_still_needs_a_full_verification_on_record() {
         my_height: 10,
         their_height: 10,
         highest_common_height: 10,
+        tip_checked: true,
     };
     peer.with(|peer| peer.verification = Some(verified));
     fixture
@@ -985,6 +986,7 @@ async fn a_fast_ping_does_not_raise_the_tip_above_what_a_full_ping_verified() {
             my_height: 10,
             their_height: 15,
             highest_common_height: 10,
+            tip_checked: true,
         });
     });
     answer(14, 10, None);
