@@ -524,7 +524,7 @@ pub fn check_program(instance: &Instance, target: &Path) -> Result<(), ProcessEr
 /// then its drop-ins (those systemd lists, `listed`, and the `<file>.d/*.conf` beside the file, in
 /// the order of their names), each `ExecStart=` line in turn, an empty one clearing the lines
 /// before it. Refused when no line is left, or more than one (not one command), and for a program
-/// that is not read ([`program`]) in a unit of `scope`.
+/// that is not read (`program`) in a unit of `scope`.
 pub fn unit_exec_start(
     file: &Path,
     listed: &[PathBuf],
