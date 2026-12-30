@@ -289,6 +289,40 @@ fn status_uses_the_version_and_restart_count_of_the_process_in_the_row() {
     assert_eq!(row.restarts, state.restarts);
 }
 
+/// A node whose `/proc/<pid>/exe` can be read is judged by the file it runs, whatever its times say.
+#[cfg(target_os = "linux")]
+#[test]
+fn status_judges_a_node_by_the_file_it_has_open_where_it_can_be_read() {
+    use heartwood_cli::process::status;
+    use heartwood_cli::seams::OLDER;
+    use heartwood_cli::supervisor::VERSION;
+    use std::os::unix::process::CommandExt;
+
+    let relay = instance(&scratch("status-open-file"), Role::Relay);
+    run_dir(&relay).unwrap();
+    let _node_lock = take_lock(&relay.lock_path()).unwrap().unwrap();
+    let version = |pid: u32| {
+        fs::write(relay.pid_path(), pid.to_string()).unwrap();
+        let written = fs::File::options().write(true).open(relay.pid_path());
+        written
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        status(&relay).unwrap().version
+    };
+    assert_eq!(version(std::process::id()), VERSION);
+    // Started just now from this path, but another file than the one there.
+    let mut other = std::process::Command::new("/bin/sleep")
+        .arg0(std::env::current_exe().unwrap())
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let shown = version(other.id());
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert_eq!(shown, OLDER);
+}
+
 #[test]
 fn status_gives_no_uptime_for_a_start_time_it_cannot_subtract() {
     let root = scratch("uptime");

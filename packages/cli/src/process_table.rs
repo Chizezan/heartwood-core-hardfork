@@ -16,6 +16,10 @@ use crate::supervisor::{VERSION, at};
 /// architecture a node runs on.
 const USER_HZ: f64 = 100.0;
 
+/// The longest a node is taken to need from its start to its pid file, in ms: far more than it
+/// takes to read its configuration and lock its role. It asks for a passphrase only after that.
+const START: i64 = 5_000;
+
 /// A running process's resource use.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sample {
@@ -38,30 +42,58 @@ pub fn sample(pid: u32) -> Result<Sample, ProcessError> {
 }
 
 /// Check the absolute launch path against this CLI's executable. The node's command line stays
-/// readable when it is undumpable. Use ctime so replacing the executable with a file that
-/// preserves an old mtime still invalidates this check. Leave room for `/proc` clock rounding.
-pub(crate) fn running_version(pid: u32, age: Duration, sampled_ms: i64) -> Option<&'static str> {
+/// readable when it is undumpable. The file the process has open settles which build it runs; where
+/// it cannot be read (a node that holds keys), the time stamp of its `pid_file` does ([`by_start`]),
+/// which a node writes once, at its start. Use ctime so replacing the executable with a file that
+/// preserves an old mtime still invalidates this check.
+pub(crate) fn running_version(
+    pid: u32,
+    pid_file: &Path,
+    age: Duration,
+    sampled_ms: i64,
+) -> Option<&'static str> {
     let exe = std::env::current_exe().ok()?;
     let path = exe.as_os_str().as_encoded_bytes();
     let mut argv0 = vec![0; path.len() + 1];
     let mut cmdline = File::open(format!("/proc/{pid}/cmdline")).ok()?;
     cmdline.read_exact(&mut argv0).ok()?;
+    if argv0.strip_suffix(b"\0")? != path {
+        return None;
+    }
     let binary = fs::metadata("/proc/self/exe").ok()?;
+    if let Ok(open) = fs::metadata(format!("/proc/{pid}/exe")) {
+        let same = (open.dev(), open.ino()) == (binary.dev(), binary.ino());
+        return Some(if same { VERSION } else { OLDER });
+    }
     let changed_ms = binary
         .ctime()
         .checked_mul(1000)?
         .checked_add(binary.ctime_nsec() / 1_000_000)?;
     let started_ms = sampled_ms.checked_sub(age.as_millis().try_into().ok()?)?;
     let since = started_ms.checked_sub(changed_ms)?;
-    (argv0.strip_suffix(b"\0")? == path).then(|| by_start(since))?
+    let stamp = fs::metadata(pid_file).ok()?;
+    // A file system that keeps whole seconds stamps up to a second early.
+    let nanos = Some(stamp.mtime_nsec()).filter(|n| *n != 0);
+    let written_ms = stamp
+        .mtime()
+        .checked_mul(1000)?
+        .checked_add(nanos.unwrap_or(999_000_000) / 1_000_000)?;
+    by_start(written_ms.checked_sub(changed_ms)?, since, age)
 }
 
-/// The version of a process that started `since` ms after its executable's file changed: this
-/// build when after, an earlier one when before, and none within the clocks' rounding.
-pub(crate) fn by_start(since: i64) -> Option<&'static str> {
-    match since {
-        21.. => Some(VERSION),
-        ..=-21 => Some(OLDER),
+/// The version of a process whose pid file was written `written` ms after its executable's file
+/// changed, both stamps of the system clock at that moment, and which started `since` ms after
+/// that change by its `age`, which each step of the clock since its start moves. Written before the
+/// change: an earlier build. Written after it: this build when the age too puts the start after the
+/// change, leaving room for `/proc` clock rounding, and before the stamp; or when the stamp is
+/// [`START`] or more later and the age denies it by no more than a clock 500 ppm off can explain.
+/// Otherwise none: the file may have changed between the start and the stamp.
+pub(crate) fn by_start(written: i64, since: i64, age: Duration) -> Option<&'static str> {
+    let moved = i64::try_from(age.as_millis() / 2000).ok()?;
+    let agreed = (21..=written).contains(&since);
+    match written {
+        ..=-1 => Some(OLDER),
+        _ if agreed || written >= START && since.saturating_add(moved) >= 0 => Some(VERSION),
         _ => None,
     }
 }
@@ -214,12 +246,33 @@ mod tests {
 
     #[test]
     fn a_process_started_before_its_file_was_replaced_runs_an_older_build() {
-        assert_eq!(by_start(60_000), Some(VERSION));
-        assert_eq!(by_start(-60_000), Some(OLDER));
-        // Within the clocks' rounding it cannot be told.
-        for since in [-20, 0, 20] {
-            assert_eq!(by_start(since), None, "{since}");
+        let by_start = |written, since| by_start(written, since, Duration::ZERO);
+        assert_eq!(by_start(60_000, 60_000), Some(VERSION));
+        assert_eq!(by_start(-60_000, -60_000), Some(OLDER));
+        assert_eq!(by_start(-1, -20), Some(OLDER));
+        assert_eq!(by_start(80, 50), Some(VERSION));
+        // Between the start and the pid file the file may have changed: it cannot be told when the
+        // age puts the start before the change, within the clocks' rounding or after the stamp.
+        for since in [-60, -20, 0, 20, 81] {
+            assert_eq!(by_start(80, since), None, "{since}");
         }
+    }
+
+    /// The start worked out from the process's age moves with each step of the system clock since
+    /// then: an up-to-date node is never called older for that, and an older one is still found.
+    #[test]
+    fn a_clock_that_moved_makes_no_node_older_and_hides_no_older_one() {
+        let hours = |h: u64| Duration::from_secs(h * 3600);
+        for moved in [-3_600_000, -500, 500, 3_600_000] {
+            // Started 50 ms after the change, its pid file written 30 ms later.
+            assert_eq!(by_start(80, 50 + moved, hours(4)), None, "{moved}");
+            assert_eq!(by_start(-20, -50 + moved, hours(4)), Some(OLDER), "{moved}");
+        }
+        // A start 25 s after the change stays told for as long as the clock runs within 500 ppm.
+        let after = |moved: i64, age| by_start(25_030, 25_000 + moved, age);
+        assert_eq!(after(-96_000, hours(720)), Some(VERSION));
+        // A step back, or a start that took a minute while the file changed: which is not known.
+        assert_eq!(after(-96_000, hours(4)), None);
     }
 
     #[test]

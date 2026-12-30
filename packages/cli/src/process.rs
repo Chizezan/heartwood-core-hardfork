@@ -20,8 +20,9 @@
 //! - `status` gives the process table row: ID, Name, Version, Status, Uptime, Restarts, CPU, RAM.
 //!   The version and restarts come from the supervisor's state while it holds its lock, or from an `errored`
 //!   record when no node has taken over. A node running independently (`online (unsupervised)`
-//!   or `online (systemd)`) reports the installed binary's version when its launch path and start
-//!   time identify that binary, and `unknown` otherwise. `stop`, `restart` and `kill` refuse a
+//!   or `online (systemd)`) reports the installed binary's version when its launch path and the file
+//!   it has open, or else the time of its pid file, identify that binary, `older` when they show an
+//!   earlier one, and `unknown` otherwise. `stop`, `restart` and `kill` refuse a
 //!   service-managed node and name the manager's command.
 //! - `log` prints the last lines of the output capture (15 by default), of the error capture or
 //!   of the node's own log file, and follows it when asked; a file that does not exist is said to
@@ -769,7 +770,7 @@ pub fn status(instance: &Instance) -> Result<StatusRow, ProcessError> {
         .or_else(|| age.filter(|_| !supervised));
     let version = recorded
         .map(|s| s.version.as_str())
-        .or_else(|| process_table::running_version(running?, age?, now))
+        .or_else(|| process_table::running_version(running?, &instance.pid_path(), age?, now))
         .or_else(|| (status == SupervisedStatus::Stopped && state.is_none()).then_some(VERSION))
         .unwrap_or("unknown");
     Ok(StatusRow {

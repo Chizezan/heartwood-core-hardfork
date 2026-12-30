@@ -2318,6 +2318,82 @@ fn the_unit_stand_in_starts_its_node_with_no_signal_blocked_under_dash_and_bash(
     }
 }
 
+/// A real node under its unit, not dumpable, whose worked-out start and whose pid file stand on
+/// different sides of the binary's change, as after a step of the system clock: written after the
+/// change it is never `older`, and `--restart-relay` leaves it; written before the change it is
+/// `older` whatever its age says, and is restarted, once.
+#[test]
+fn a_unit_node_is_told_older_by_its_pid_file_and_not_by_a_clock_that_moved() {
+    let home = Home::new("unit-clock");
+    // A file of its own, not the built binary's: its change time is moved below.
+    let own = home.dir.join("bin/own");
+    fs::copy(BIN, &own).unwrap();
+    fs::rename(&own, home.bin()).unwrap();
+    let pass = home.sealed_node_key();
+    install_relay_unit(&home, &pass);
+    let units = unit_stand_in(&home);
+    let _roles = UnitRoles(&home, &units);
+    let run = |command: Command| ok(&under_units(command, &units).output().unwrap());
+    run(home.command(&["relay", "start", "--network", "testnet"]));
+    let version = || {
+        let row = run(home.command(&["relay", "status", "--json", "--network", "testnet"]));
+        let rows: serde_json::Value = serde_json::from_str(&row).unwrap();
+        assert_eq!(rows[0]["status"], "online (systemd)", "{rows}");
+        rows[0]["version"].as_str().unwrap().to_owned()
+    };
+    let pid_file = home.dir.join("data/heartwood/testnet/run/relay.pid");
+    let pid = || fs::read_to_string(&pid_file).unwrap();
+    let stamp = |at: Duration| {
+        let file = fs::File::options().write(true).open(&pid_file).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + at).unwrap();
+    };
+    // The pid file as written `ms` after the binary's change (and 1 us: never a whole second).
+    let written = |ms: i64| {
+        let binary = fs::metadata(home.bin()).unwrap();
+        let at = binary.ctime() * 1000 + binary.ctime_nsec() / 1_000_000 + ms;
+        stamp(Duration::from_micros((at * 1000 + 1).try_into().unwrap()));
+    };
+    home.channel(TAG, -86_400, 180);
+    let restart = || {
+        let mut update = home.updater(&["--yes", "--restart-relay", "--sync-timeout", "2s"]);
+        update.env("HEARTWOOD_TEST_INSTALLED_TAG", TAG);
+        run(update)
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    fs::set_permissions(home.bin(), fs::Permissions::from_mode(0o755)).unwrap();
+    let first = pid();
+
+    let mut seen = Vec::new();
+    // Its age says some 500 ms before the change.
+    written(80);
+    seen.push(version());
+    let left = restart();
+    assert_eq!(pid(), first, "{seen:?} {left}");
+    let unread = "not restarted: heartwood-testnet-relay: which release it runs cannot be read";
+    assert!(left.contains(unread), "{left}");
+    // A pid file written long after a start that the age puts before the change proves nothing.
+    written(60_000);
+    seen.push(version());
+    // Stamped in the second of the change on a file system that keeps whole seconds.
+    let whole = fs::metadata(home.bin()).unwrap().ctime();
+    stamp(Duration::from_secs(whole.try_into().unwrap()));
+    seen.push(version());
+    written(-80);
+    seen.push(version());
+    assert_eq!(seen, ["unknown", "unknown", "unknown", "older"]);
+    let again = restart();
+    assert!(again.contains("started heartwood-testnet-relay"), "{again}");
+    let second = pid();
+    assert_ne!(second, first);
+    // Started after the change: up to date by its age, and never older by its own stamp.
+    assert_ne!(version(), "older");
+    restart();
+    assert_eq!(pid(), second);
+    // The same age, and a pid file from before the change: the clock was moved forward since.
+    written(-80);
+    assert_eq!(version(), "older");
+}
+
 /// Stops the roles of a home under the unit stand-in, also when the test fails.
 struct UnitRoles<'a>(&'a Home, &'a Path);
 
