@@ -371,8 +371,8 @@ impl Run {
     /// accepted here (`channel-seen.json`), which a newer one replaces. A record that is there but
     /// cannot be read is a warning ([`NOT_COMPARED`]), and the note given beside the channel says so
     /// in the result's line; one that is damaged or missing is written anew. `--check` writes it only
-    /// where an update has made the private directories, and not at all while another run holds it.
-    /// Writing it never stops the run.
+    /// where an update has made the private directories, and not at all while another run holds it or
+    /// when run by another user than the binary's. Writing it never stops the run.
     fn channel(&self) -> Result<(Channel, String), String> {
         let mut source = self.source("channel")?;
         let channel = Channel::fetch(source.as_mut(), &self.keys, &self.network, now());
@@ -393,7 +393,8 @@ impl Run {
         };
         let private = || {
             let mine = |uid| [&self.data_root, &dir].iter().all(|p| private_dir(p, uid));
-            self.target.metadata().is_ok_and(|meta| mine(meta.uid()))
+            let owner = self.target.metadata().map(|meta| meta.uid());
+            owner.is_ok_and(|owner| may_note(user_id(), owner) && mine(owner))
         };
         let check = self.update.check;
         let wait = if check { Duration::ZERO } else { RECORD_WAIT };
@@ -1186,6 +1187,23 @@ fn plain_step(
     }
 }
 
+/// Whether a check run by `user` may write beside a binary of the user `owner`: only the same user
+/// may. The files of any other, root too, would be files that `owner` cannot read.
+fn may_note(user: Option<u32>, owner: u32) -> bool {
+    user == Some(owner)
+}
+
+/// The user this process runs as: the second number of `Uid:` in `/proc/self/status`.
+fn user_id() -> Option<u32> {
+    #[cfg(feature = "test-program")]
+    if let Ok(user) = std::env::var("HEARTWOOD_TEST_USER_ID") {
+        return user.parse().ok();
+    }
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let ids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+    ids.split_whitespace().nth(1)?.parse().ok()
+}
+
 /// Whether `path` is a directory of the user `uid` that no one else can write to.
 fn private_dir(path: &Path, uid: u32) -> bool {
     let meta = path.symlink_metadata();
@@ -1370,6 +1388,24 @@ mod tests {
             !newer && line.starts_with("the channel is behind this binary"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn a_check_writes_only_beside_a_binary_of_the_user_it_runs_as() {
+        assert!(may_note(Some(1000), 1000) && may_note(Some(0), 0));
+        for (user, owner) in [
+            (Some(0), 1000),
+            (Some(1000), 0),
+            (Some(1001), 1000),
+            (None, 0),
+        ] {
+            assert!(!may_note(user, owner), "{user:?} {owner}");
+        }
+        let probe = std::env::temp_dir().join(format!("hw-update-user-{}", std::process::id()));
+        std::fs::write(&probe, b"").unwrap();
+        let own = std::fs::metadata(&probe).unwrap().uid();
+        std::fs::remove_file(&probe).unwrap();
+        assert_eq!(user_id(), Some(own));
     }
 
     /// A plain update on a channel behind the installed release has nothing to do and says so as

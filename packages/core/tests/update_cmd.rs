@@ -953,6 +953,47 @@ fn the_lock_file_of_a_run_that_was_killed_holds_nobody_up_and_is_no_finding() {
 }
 
 #[test]
+fn a_check_by_another_user_than_the_binarys_leaves_no_file_behind() {
+    let home = Home::new("check-by-another");
+    home.good_release();
+    let mut made = fs::DirBuilder::new();
+    made.recursive(true)
+        .mode(0o700)
+        .create(home.update_dir())
+        .unwrap();
+    let files = || {
+        let files = fs::read_dir(home.update_dir()).unwrap();
+        files.map(|e| e.unwrap().file_name()).collect::<Vec<_>>()
+    };
+    let owner = fs::metadata(home.bin()).unwrap().uid();
+    let check = |user: u32| {
+        let mut check = home.updater(&["--check"]);
+        check.env("HEARTWOOD_TEST_USER_ID", user.to_string());
+        assert!(ok(&check.output().unwrap()).contains("update available"));
+    };
+    for user in [owner + 1, if owner == 0 { 65_534 } else { 0 }] {
+        check(user);
+        assert!(files().is_empty(), "{user}: {:?}", files());
+    }
+    check(owner);
+    assert!(files().contains(&"channel-seen.json".into()));
+}
+
+#[test]
+fn a_channel_record_its_user_cannot_read_is_replaced_by_the_next_check() {
+    let home = Home::new("record-not-readable");
+    home.good_release();
+    drop(hold_channel_record(&home));
+    let seen = home.update_dir().join("channel-seen.json");
+    fs::write(&seen, r#"{"issued": {}}"#).unwrap();
+    fs::set_permissions(&seen, fs::Permissions::from_mode(0)).unwrap();
+    ok(&home.update(&["--check"]));
+    assert_eq!(fs::metadata(&seen).unwrap().mode() & 0o777, 0o600);
+    assert!(fs::read_to_string(&seen).unwrap().contains("testnet"));
+    assert_eq!(text(&home.update(&["--check"]).stderr), "");
+}
+
+#[test]
 fn an_update_installs_the_release_and_keeps_the_old_binary_for_a_rollback() {
     let home = Home::new("install");
     home.good_release();
