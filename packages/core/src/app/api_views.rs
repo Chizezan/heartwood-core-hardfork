@@ -65,7 +65,6 @@ use heartwood_state::persist::{
 };
 use heartwood_state::round_state::RoundState;
 use heartwood_state::supply::SupplyCounters;
-use heartwood_state::tally_glue::ANCHOR;
 use heartwood_state::validators::{ValidatorRecord, ValidatorSet};
 use heartwood_transactions::pool_query::OnlineValidators;
 
@@ -926,8 +925,7 @@ impl FinalityStatusSource for ApiViews {
             tip: committed.tip,
             finalized_height: facts.finalized_height,
             expected_max_height_prevoted: facts.expected_max_height_prevoted,
-            // Every tally of the node is anchored on the genesis block.
-            anchor: ANCHOR,
+            anchor: facts.anchor,
             counters: self.node.shadow_reader().map(|reader| {
                 let seen = reader.counters();
                 ShadowCounters {

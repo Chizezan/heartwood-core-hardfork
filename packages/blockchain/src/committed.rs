@@ -73,6 +73,8 @@ pub struct TipFinality {
     pub finalized_height: u32,
     /// The expected prevoted height: the `maxHeightPrevoted` the next header carries.
     pub expected_max_height_prevoted: u32,
+    /// The height the tally is anchored at: the genesis block, or the anchor of the last recovery.
+    pub anchor: u32,
 }
 
 impl TipFinality {
@@ -81,6 +83,7 @@ impl TipFinality {
         state.tally().map(|tally| TipFinality {
             finalized_height: tally.finalized_height(),
             expected_max_height_prevoted: tally.expected_max_height_prevoted(),
+            anchor: tally.anchor(),
         })
     }
 }

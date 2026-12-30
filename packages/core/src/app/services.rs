@@ -2262,6 +2262,7 @@ mod tests {
         let facts = TipFinality {
             finalized_height: 1,
             expected_max_height_prevoted: 1,
+            anchor: 1,
         };
         committed.finality = Some(facts);
         (committed.set_sequence, committed.next_set_sequence) = (round, next);
