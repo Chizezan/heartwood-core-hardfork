@@ -67,6 +67,8 @@ jobs:
     name: pq-crypto (${{ matrix.part }})
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: '1.98.0'
@@ -111,6 +113,8 @@ jobs:
     name: verify (${{ matrix.part }})
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       # The hosted image ships toolchains these checks never use; the build needs their space.
       - name: Free the runner's disk
         run: |
