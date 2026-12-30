@@ -52,6 +52,10 @@ use heartwood_update::{ReleaseTag, TrustedKeys, UpdateError, facts, hex, sha256_
 
 use super::all::{Ops, PassphraseFlags};
 
+/// Said where the record of the newest channel file accepted could not be read.
+const NOT_COMPARED: &str =
+    "the date of the channel file could not be compared with the newest one accepted here";
+
 /// The flags of `heartwood update`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct Update {
@@ -317,7 +321,7 @@ impl Run {
         if self.update.rollback {
             return self.rollback(say);
         }
-        let channel = self.channel()?;
+        let (channel, note) = self.channel()?;
         let request = decide::Request {
             to: self.update.to.clone(),
             yes: self.yes(),
@@ -338,7 +342,7 @@ impl Run {
                     self.name_stopped(&[], &[], say);
                 }
                 self.print_json(&format!(r#"{{"installed":"{tag}","up_to_date":true}}"#));
-                say(behind.unwrap_or_else(|| format!("up to date: {tag}")));
+                say(behind.unwrap_or_else(|| format!("up to date: {tag}")) + &note);
                 return Ok(());
             }
             Step::Install { from, to, .. } => (from, to),
@@ -360,19 +364,20 @@ impl Run {
     }
 
     /// The network's channel file, checked, and refused when it was issued before the newest one
-    /// accepted here (`channel-seen.json`), which a newer one replaces. A record that is missing,
-    /// damaged or cannot be read is a warning and is written anew; `--check` writes it only where an
-    /// update has made the private directories. Writing it never stops the run.
-    fn channel(&self) -> Result<Channel, String> {
+    /// accepted here (`channel-seen.json`), which a newer one replaces. A record that is there but
+    /// cannot be read is a warning ([`NOT_COMPARED`]), and the note given beside the channel says so
+    /// in the result's line; one that is damaged or missing is written anew. `--check` writes it only
+    /// where an update has made the private directories. Writing it never stops the run.
+    fn channel(&self) -> Result<(Channel, String), String> {
         let mut source = self.source("channel")?;
         let channel = Channel::fetch(source.as_mut(), &self.keys, &self.network, now());
         let channel = channel.map_err(|e| format!("could not check for updates: {e}"))?;
         let dir = self.update_dir();
         let file = dir.join(SEEN_NAME).display().to_string();
-        let mut seen = SeenChannels::read(&dir).unwrap_or_else(|e| {
-            eprintln!("warning: {file} cannot be read ({e}): it is written anew");
-            SeenChannels::default()
-        });
+        let (mut seen, unread) = match SeenChannels::read(&dir) {
+            Ok(seen) => (seen, None),
+            Err(e) => (SeenChannels::default(), Some(e)),
+        };
         let changed = match seen.admit(&channel) {
             Err(e @ UpdateError::ChannelOlder { .. }) => {
                 return Err(format!(
@@ -385,18 +390,30 @@ impl Run {
             let mine = |uid| [&self.data_root, &dir].iter().all(|p| private_dir(p, uid));
             self.target.metadata().is_ok_and(|meta| mine(meta.uid()))
         };
-        if changed
+        let written = changed
             && (!self.update.check || private())
-            && let Err(e) = seen.write(&dir)
-        {
-            eprintln!("warning: {e}: the newest channel file accepted is not remembered");
-        }
-        Ok(channel)
+            && match seen.write(&dir) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("warning: {e}: the newest channel file accepted is not remembered");
+                    false
+                }
+            };
+        let Some(e) = unread else {
+            return Ok((channel, String::new()));
+        };
+        let anew = if written {
+            "; the record is written anew"
+        } else {
+            ""
+        };
+        eprintln!("warning: {file} cannot be read ({e}): {NOT_COMPARED}{anew}");
+        Ok((channel, format!(" ({NOT_COMPARED})")))
     }
 
     /// `--check`: the newest release against the installed one.
     fn check(&self, say: &mut dyn FnMut(String)) -> Result<(), String> {
-        let channel = self.channel()?;
+        let (channel, note) = self.channel()?;
         let channel = channel.current().map_err(message)?;
         let installed = crate::RELEASE.unwrap_or("none");
         let (newer, line) = check_line(installed, &channel.newest);
@@ -405,7 +422,7 @@ impl Run {
             r#"{{"network":"{}","installed":"{installed}","newest":"{newest}","lowest_supported":"{lowest}","update_available":{newer}}}"#,
             self.network
         ));
-        say(line);
+        say(line + &note);
         Ok(())
     }
 

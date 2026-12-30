@@ -728,6 +728,73 @@ fn a_missing_damaged_or_unreadable_channel_record_is_a_warning_and_written_anew(
     );
 }
 
+/// What a run says that could not read the record of the newest channel file accepted.
+const NOT_COMPARED: &str =
+    "the date of the channel file could not be compared with the newest one accepted here";
+
+#[test]
+fn a_run_that_cannot_read_the_channel_record_says_that_the_dates_were_not_compared() {
+    let home = Home::new("dates-not-compared");
+    home.good_release();
+    let private = |dir: &Path| {
+        let mut made = fs::DirBuilder::new();
+        made.recursive(true).mode(0o700).create(dir).unwrap();
+    };
+    private(&home.update_dir());
+    let seen = home.update_dir().join("channel-seen.json");
+    // No record yet: the first run, with nothing to compare.
+    let out = home.update(&["--check"]);
+    assert_eq!(ok(&out).trim(), format!("update available: none -> {TAG}"));
+    assert_eq!(text(&out.stderr), "");
+    // Damaged: said beside the result, with `--json` on standard error alone, and written anew.
+    fs::write(&seen, "not json").unwrap();
+    let out = home.update(&["--check"]);
+    let line = format!("update available: none -> {TAG} ({NOT_COMPARED})");
+    assert_eq!(ok(&out).trim(), line);
+    let said = text(&out.stderr);
+    assert!(
+        said.contains(NOT_COMPARED) && said.contains("written anew"),
+        "{said}"
+    );
+    fs::write(&seen, "not json").unwrap();
+    let out = home.update(&["--check", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&ok(&out)).unwrap();
+    assert_eq!(json.as_object().unwrap().len(), 5);
+    assert!(text(&out.stderr).contains(NOT_COMPARED));
+    // "up to date" never stands without it.
+    fs::write(&seen, "not json").unwrap();
+    let mut current = home.updater(&[]);
+    current.env("HEARTWOOD_TEST_INSTALLED_TAG", TAG);
+    let stdout = ok(&current.output().unwrap());
+    let line = format!("up to date: {TAG} ({NOT_COMPARED})");
+    assert!(stdout.lines().any(|said| said == line), "{stdout}");
+    let stdout = ok(&current.output().unwrap());
+    let line = format!("up to date: {TAG}");
+    assert!(stdout.lines().any(|said| said == line), "{stdout}");
+    // Where the check writes nothing, it does not say that it did.
+    let not_written = |out: &Output| {
+        assert!(ok(out).contains(NOT_COMPARED), "{}", text(&out.stdout));
+        let said = text(&out.stderr);
+        assert!(
+            said.contains(NOT_COMPARED) && !said.contains("written anew"),
+            "{said}"
+        );
+    };
+    fs::write(&seen, "not json").unwrap();
+    fs::set_permissions(home.update_dir(), fs::Permissions::from_mode(0o775)).unwrap();
+    not_written(&home.update(&["--check"]));
+    assert_eq!(fs::read_to_string(&seen).unwrap(), "not json");
+    // A directory that cannot be entered (root enters it all the same).
+    let root = home.bin().with_added_extension("d");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0)).unwrap();
+    let entered = fs::read_dir(home.update_dir()).is_ok();
+    let out = home.update(&["--check"]);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    if !entered {
+        not_written(&out);
+    }
+}
+
 #[test]
 fn an_update_installs_the_release_and_keeps_the_old_binary_for_a_rollback() {
     let home = Home::new("install");
