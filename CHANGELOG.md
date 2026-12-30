@@ -42,6 +42,8 @@
 - The check before an update stops a role covers the indexer's peer-to-peer options too. An indexer with an address range in `whitelist` or `blacklist` was stopped, and the new release then refused to start it (#424).
 - `/finality/status` named the genesis block as `anchor` also after a recovery had anchored finality at a later block. It now names the height of the recovery's anchor. Only this figure was wrong (#316).
 - `/account/balance` and `/account/details` read the record of each asset an account holds one by one, so an account with many assets made each request costly. The records are now read together, and a request that names currencies reads only those. The answers are the same (#233).
+- The transaction pool checks a bounded number of failed swap offers of one peer between two blocks. A further swap from that peer is answered `view_unavailable`, which means "send it again later", until the next block. The peer's other transactions, other peers and the node's own posts are not affected.
+- The transaction pool gives a refusal that cannot change before the next block again for the same bytes, without judging them anew. Such repeats no longer count against the sender.
 
 ## v0.2.3-testnet.1
 

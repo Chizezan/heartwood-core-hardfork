@@ -676,7 +676,9 @@ CHECKS=(
     # heartwood-pool goes from 2,800 to 2,950 for the limit of balance rows counted once for each credit and the bounds on
     # what is taken over it (the work of a transaction, the room of a block and of a sender's queue); it measures 2,926,
     # nothing trimmed.
-    "heartwood-pool:packages/pool/src:2950"
+    # heartwood-pool goes from 2,950 to 3,100 for the bound on the failed swap offers of one peer at a tip and the
+    # refusals kept for the exact bytes they were given for: it measures 3,068, nothing trimmed.
+    "heartwood-pool:packages/pool/src:3100"
     # heartwood-finality is new (the tally, its undo, the expected prevoted height, the contradiction predicate and the comparison of two branches, the threshold and
     # the seated-set lookup trait at the root); the plan's whole crate is 3,200 (later groups add the evidence, the set change, the stall rule and the proof);
     # the share built here is estimated at 1,210 and gets 1,250.
