@@ -40,6 +40,8 @@
 - `heartwood config publish` needs no `--force` in a folder that holds only keys and `crypto` files, and leaves them as they are. A start that misses its key in a folder without a configuration names `config publish` first (#43).
 - `make check` stops at once when `python3` is missing and says what needs it (#44).
 - The check before an update stops a role covers the indexer's peer-to-peer options too. An indexer with an address range in `whitelist` or `blacklist` was stopped, and the new release then refused to start it (#424).
+- `/finality/status` named the genesis block as `anchor` also after a recovery had anchored finality at a later block. It now names the height of the recovery's anchor. Only this figure was wrong (#316).
+- `/account/balance` and `/account/details` read the record of each asset an account holds one by one, so an account with many assets made each request costly. The records are now read together, and a request that names currencies reads only those. The answers are the same (#233).
 
 ## v0.2.3-testnet.1
 
