@@ -412,6 +412,20 @@ fn the_texts_of_the_commands() {
     assert!(rows[2].ends_with(&instance.paths.config.display().to_string()));
 }
 
+/// A key that no line of the file can hold is refused by `env get` with the words of `env set`, and
+/// not looked for: the answer that it does not exist would say that it could.
+#[test]
+fn get_refuses_a_key_that_the_file_cannot_hold() {
+    let instance = with_env("get-unwritable", Some("A=1\nHEARTWOOD_P2P_HOTS=2\n"));
+    for key in ["K=V", "K:V", "K#V", "K\nV", "K\rV", "K\u{2028}V"] {
+        let refused = get_text(&instance, key);
+        assert_eq!(refused, Err(EnvError::Unwritable("key")), "{key:?}");
+        assert_eq!(set_text(&instance, key, "x"), refused, "{key:?}");
+    }
+    // A line that is there stays readable under a name that `env set` would refuse.
+    assert_eq!(get_text(&instance, "HEARTWOOD_P2P_HOTS").unwrap(), "2\n");
+}
+
 #[test]
 fn set_refuses_what_the_node_would_read_differently() {
     let instance = with_env("unwritable", Some("A=1\n"));

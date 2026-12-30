@@ -244,6 +244,17 @@ pub fn list(instance: &Instance) -> Result<Vec<(String, String)>, EnvError> {
     Ok(load(instance)?.vars)
 }
 
+/// The characters that end a line of the file.
+const BREAKS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+
+/// Refuse a key that no line of the file can hold.
+fn check_key(key: &str) -> Result<(), EnvError> {
+    match key.contains(BREAKS) || key.contains(['=', ':', '#']) {
+        true => Err(EnvError::Unwritable("key")),
+        false => Ok(()),
+    }
+}
+
 /// Set `key` to `value` in `instance`'s environment file, rewriting it as `envfile` does.
 pub fn set(instance: &Instance, key: &str, value: &str) -> Result<(), EnvError> {
     for (name, text) in [("key", key), ("value", value)] {
@@ -261,11 +272,8 @@ pub fn set(instance: &Instance, key: &str, value: &str) -> Result<(), EnvError> 
     if let Some(how) = set_before.or_else(|| heartwood_kernel::config::unknown_in_file(key)) {
         return not_read(format!("{key} is not read from .env: {how}"));
     }
-    let breaks = ['\n', '\r', '\u{2028}', '\u{2029}'];
-    if key.contains(breaks) || key.contains(['=', ':', '#']) {
-        return Err(EnvError::Unwritable("key"));
-    }
-    if value.contains(breaks) {
+    check_key(key)?;
+    if value.contains(BREAKS) {
         return Err(EnvError::Unwritable("value"));
     }
     // Read again under the lock, as a command that held it may have written; the first look finds a
@@ -317,12 +325,13 @@ pub type Action = Box<dyn FnOnce(&Instance) -> Result<String, EnvError>>;
 
 /// What `env get --key key` prints: the variable's value and a line break, and a variable that
 /// is empty is none. The reference validates `--key` as text before it reads the file: a key
-/// that is empty, or that its argument parser reads as a number ([`flag_text`]), is refused.
+/// that is empty, or that its argument parser reads as a number ([`flag_text`]), is refused, and so
+/// is one that no line of the file can hold, as `env set` refuses it.
 pub fn get_text(instance: &Instance, key: &str) -> Result<String, EnvError> {
     match (key.is_empty(), flag_number(key)) {
         (true, _) => return Err(EnvError::Empty("key")),
         (_, Some(_)) => return Err(EnvError::NotText("key")),
-        _ => {}
+        _ => check_key(key)?,
     }
     match get(instance, key)?.filter(|value| !value.is_empty()) {
         Some(value) => Ok(value + "\n"),
