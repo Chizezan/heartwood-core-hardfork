@@ -3,7 +3,9 @@
 //! The IP is the key and the port comes from the peer, so a peer's later port does not open a
 //! second session. A new session to an IP less than 10 s after the previous one was created waits
 //! for the rest of the 10 s. A session that reports an error is terminated and forgotten; one
-//! that closed for good stays until the peer is disconnected, and its requests fail at once. The
+//! that ended stays until the next request, which opens a new one in its place. A session does not
+//! reconnect by itself, as the reference's does once: with nothing to ask on the new connection,
+//! the peer would end it for its silence and ban the node. The
 //! class of the last error of a request is recorded per IP.
 
 use std::net::{IpAddr, SocketAddr};
@@ -87,9 +89,12 @@ impl Connector {
     }
 
     fn bare(dial: Dial) -> Connector {
-        let (options, shared) = (ConnectOptions::default(), Arc::default());
+        let shared = Arc::default();
         Connector {
-            options,
+            options: ConnectOptions {
+                retries: 0,
+                ..ConnectOptions::default()
+            },
             callback: dial.clone(),
             dial,
             hello: None,
@@ -130,10 +135,14 @@ impl Connector {
 
     /// The IP's session, created and connected when there is none. A session being created is
     /// returned as it is, so a request made before it has connected fails at once, as the
-    /// reference's does.
+    /// reference's does; one that has ended is replaced by a new one.
     async fn connect(&self, address: SocketAddr, dial: &Dial) -> Result<Session, SessionError> {
         let ip = address.ip();
-        let cached = lock(&self.shared.sessions).get(&ip).cloned();
+        let mut cached = lock(&self.shared.sessions).get(&ip).cloned();
+        let over = cached.take_if(|(_, session)| session.current() && session.ended());
+        if let Some((serial, _)) = over {
+            self.shared.remove(ip, Some(serial), None);
+        }
         if let Some((serial, session)) = cached {
             if session.current() {
                 return Ok(session);
@@ -144,8 +153,9 @@ impl Connector {
             );
             self.shared.remove(ip, Some(serial), None);
         }
-        let since = lock(&self.shared.created).get(&ip).map(Instant::elapsed);
-        if let Some(wait) = since.and_then(|since| RECONNECT_PAUSE.checked_sub(since)) {
+        // Looked at again after each wait: another request that waited may have dialled meanwhile,
+        // and its session may be gone already.
+        while let Some(wait) = self.shared.pause(ip) {
             tokio::time::sleep(wait).await;
         }
         let (session, connected) = {
@@ -196,6 +206,16 @@ impl Connector {
 }
 
 impl Shared {
+    /// How long a new session to `ip` still has to wait; none when there is a session, or when the
+    /// last one was created 10 s ago or more.
+    fn pause(&self, ip: IpAddr) -> Option<Duration> {
+        if lock(&self.sessions).contains_key(&ip) {
+            return None;
+        }
+        let since = lock(&self.created).get(&ip).map(Instant::elapsed)?;
+        (RECONNECT_PAUSE.checked_sub(since)).filter(|wait| !wait.is_zero())
+    }
+
     /// Terminate and forget the session to `ip`, only if it is the one numbered `serial` when
     /// given, failing its pending requests with `error` when given; creation times older than the
     /// pause are forgotten for IPs without a session.

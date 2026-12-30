@@ -59,7 +59,7 @@ pub struct ConnectOptions {
 }
 
 impl Default for ConnectOptions {
-    /// The connector's options: 5 s, one reconnect and the default receive limit.
+    /// The options of the reference's connector: 5 s, one reconnect and the default receive limit.
     fn default() -> ConnectOptions {
         ConnectOptions {
             timeout: Duration::from_secs(5),
@@ -82,6 +82,9 @@ pub struct Session {
     commands: mpsc::UnboundedSender<Command>,
     /// Whether the WebSocket is open, as the session's task last set it.
     ready: Arc<AtomicBool>,
+    /// Whether the session has ended for good, as the session's task last set it.
+    #[cfg(feature = "node")]
+    ended: Arc<AtomicBool>,
     #[cfg(feature = "node")]
     hello: Option<Arc<HelloExchange>>,
 }
@@ -122,9 +125,11 @@ impl Session {
         let (commands, receiver) = mpsc::unbounded_channel();
         let (caller, answer) = oneshot::channel();
         let ready = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(false));
         let hello = hello.map(Arc::new);
         let mut actor = Actor {
             ready: Readiness(ready.clone()),
+            ended: ended.clone(),
             hello: hello.clone(),
             max_payload: options.max_payload,
             address,
@@ -153,6 +158,8 @@ impl Session {
                 commands,
                 ready,
                 #[cfg(feature = "node")]
+                ended,
+                #[cfg(feature = "node")]
                 hello,
             },
             connected,
@@ -163,6 +170,13 @@ impl Session {
     #[cfg(feature = "node")]
     pub(crate) fn current(&self) -> bool {
         self.hello.as_ref().is_none_or(|hello| (hello.current)())
+    }
+
+    /// Whether the session has ended for good: its connection failed or closed and it makes no
+    /// other. One that still connects, or waits to reconnect, has not ended.
+    #[cfg(feature = "node")]
+    pub(crate) fn ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
     }
 
     /// Whether the session's WebSocket is open: the reference's `_isReady`, whose socket's
@@ -290,6 +304,7 @@ impl Drop for Readiness {
 
 struct Actor {
     ready: Readiness,
+    ended: Arc<AtomicBool>,
     /// What the first frame carries and how the reply is judged, if the session has a hello.
     hello: Option<Arc<HelloExchange>>,
     /// The receive limit a received message restores.
@@ -356,6 +371,8 @@ impl Actor {
                 Event::Received(received) => self.received(received),
             }
             self.ready.set(matches!(self.link, Link::Open(..)));
+            let ended = matches!(self.link, Link::Idle);
+            self.ended.store(ended, Ordering::Release);
         }
     }
 

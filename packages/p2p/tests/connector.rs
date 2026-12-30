@@ -1,16 +1,29 @@
 //! The connector against mock peers: one session per IP, the pause between sessions to one IP,
 //! concurrent requests sharing a session, and the disconnects.
 //!
-//! The tests run on tokio's paused clock over the mock peers' in-memory connections.
+//! The tests run on tokio's paused clock over the mock peers' in-memory connections, and over
+//! those of the production server where its own rules meet the connector's.
+
+mod chain_support;
+mod peer_fakes;
+mod server_support;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use heartwood_p2p::connector::{Connector, RECONNECT_PAUSE};
+use heartwood_p2p::diversity::Sampler;
 use heartwood_p2p::errors::SessionError;
+use heartwood_p2p::monitor::CleanseOptions;
 use heartwood_p2p::seams::PeerTransport;
+use heartwood_p2p::testing::server::StubAnswer;
 use heartwood_p2p::testing::{MockPeer, Reply, Script};
+use heartwood_p2p::transport::{Dial, Stream};
+use heartwood_p2p::utils::rules::Rules;
+use heartwood_p2p::{MonitorParts, NetworkMonitor, PeerProcessor, ProcessorParts};
 use heartwood_p2p_wire::RouteId;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 
@@ -120,8 +133,7 @@ async fn disconnect_terminates_the_session_and_its_requests() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_session_closed_for_good_stays_until_the_peer_is_disconnected() {
-    // The first close is answered by a reconnect; the second is final.
+async fn a_session_that_closed_is_opened_anew_by_the_next_request() {
     let script = Script::new()
         .on(RouteId::GetStatus, Reply::Close)
         .on(RouteId::GetStatus, Reply::Payload(vec![2]))
@@ -134,38 +146,181 @@ async fn a_session_closed_for_good_stays_until_the_peer_is_disconnected() {
         Err(SessionError::Disconnect)
     );
     sleep(RECONNECT_PAUSE).await;
+    assert_eq!(a.connections(), 1, "it does not reconnect by itself");
     assert_eq!(answer(emit(&connector, a.address())).await, Ok(vec![2]));
     assert_eq!(
         answer(emit(&connector, a.address())).await,
         Err(SessionError::Disconnect)
     );
-    sleep(RECONNECT_PAUSE).await;
-    assert_eq!(
-        answer(emit(&connector, a.address())).await,
-        Err(SessionError::Disconnect)
-    );
-    assert_eq!(a.connections(), 2);
-    connector.disconnect(a.address().ip());
-    assert_eq!(answer(emit(&connector, a.address())).await, Ok(vec![3]));
+    // Asked again at once, it waits for the rest of the 10 s.
+    let start = Instant::now();
+    let (third, at) = emit(&connector, a.address()).await.unwrap();
+    assert_eq!((third, at - start), (Ok(vec![3]), RECONNECT_PAUSE));
     assert_eq!(a.connections(), 3);
 }
 
+/// `dial`, each of whose connections ends when `cut` is notified, as a router or a provider ends it.
+fn cuttable(dial: Dial, cut: &Arc<Notify>) -> Dial {
+    let cut = Arc::clone(cut);
+    Arc::new(move |address| {
+        let (opening, cut) = (dial(address), Arc::clone(&cut));
+        Box::pin(async move {
+            let mut served = opening.await?;
+            let (client, mut line) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut line, &mut served) => {}
+                    () = cut.notified() => {}
+                }
+            });
+            Ok(Box::new(client) as Box<dyn Stream>)
+        })
+    })
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_failed_first_connection_stays_while_it_reconnects() {
+async fn a_healthy_peer_is_kept_after_one_broken_connection_however_long_it_is_not_asked() {
+    // The server ends a session that asks nothing for 60 s after its hello and bans its address,
+    // so a connection that is made again and then left alone would lose the peer.
+    let mut lost = Vec::new();
+    for quiet in [1, 9, 40, 59, 65, 70, 130] {
+        let bench = server_support::Bench::new().await;
+        let status = peer_fakes::status_of(&peer_fakes::block(10));
+        let handlers = &bench.fakes.handlers;
+        handlers.answer(RouteId::GetStatus, StubAnswer::Payload(status));
+        let cut = Arc::new(Notify::new());
+        let dial = cuttable(bench.dial(server_support::peer(9)), &cut);
+        let fixture = peer_fakes::Fixture::over(
+            Connector::with_dial(dial),
+            Rules::new(100, 25),
+            peer_fakes::chain_at(10),
+            peer_fakes::options(),
+        );
+        let peer = peer_fakes::peer(1);
+        fixture.repository.set(peer.clone());
+        let client = Arc::new(fixture.communicator);
+        let clock = fixture.clock;
+        let acceptor = PeerProcessor::new(ProcessorParts {
+            client: Arc::clone(&client),
+            rules: Arc::clone(&fixture.rules),
+            repository: Arc::clone(&fixture.repository),
+            events: fixture.events.clone(),
+            options: Arc::clone(&fixture.options),
+            interfaces: Vec::new(),
+            clock: clock.clone(),
+        });
+        let monitor = NetworkMonitor::new(MonitorParts {
+            client,
+            acceptor: Arc::new(acceptor),
+            rules: fixture.rules,
+            repository: Arc::clone(&fixture.repository),
+            chain: fixture.chain,
+            events: fixture.events,
+            options: fixture.options,
+            clock,
+            sampler: Sampler::from_os().unwrap(),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        let forced = CleanseOptions {
+            force_ping: true,
+            ..CleanseOptions::default()
+        };
+        monitor.cleanse_peers(forced).await;
+        assert!(fixture.repository.has(peer.ip()), "the peer answers");
+        assert_eq!(handlers.requests().len(), 1);
+        cut.notify_waiters();
+        sleep(Duration::from_secs(quiet)).await;
+        monitor.cleanse_peers(forced).await;
+        if !fixture.repository.has(peer.ip()) || handlers.requests().len() != 2 {
+            lost.push(quiet);
+        }
+    }
+    assert_eq!(lost, [0; 0], "seconds after which the peer was lost");
+}
+
+/// `dial`, and the moment of each time it was used.
+fn timed(dial: Dial) -> (Dial, Arc<Mutex<Vec<Instant>>>) {
+    let dials: Arc<Mutex<Vec<Instant>>> = Arc::default();
+    let log = Arc::clone(&dials);
+    let dial: Dial = Arc::new(move |address| {
+        log.lock().unwrap().push(Instant::now());
+        dial(address)
+    });
+    (dial, dials)
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_ip_is_dialled_once_in_ten_seconds_however_often_it_is_asked_and_fails() {
+    let closing = (0..100).fold(Script::new(), |script, _| {
+        script.on(RouteId::GetStatus, Reply::Close)
+    });
+    let closing = MockPeer::scripted(ip(1), closing).await.unwrap();
+    // Nobody listens; and a peer that ends each connection at the first request.
+    for dial in [MockPeer::dial(&[]), MockPeer::dial(&[&closing])] {
+        let (dial, dials) = timed(dial);
+        let connector = Connector::with_dial(dial);
+        let address = SocketAddr::new(ip(1), 4002);
+        let asking: Vec<_> = (0..5)
+            .map(|n| {
+                let connector = connector.clone();
+                tokio::spawn(async move {
+                    sleep(ms(n)).await;
+                    for _ in 0..100_000 {
+                        let answer = connector.emit(address, RouteId::GetStatus, vec![1], LONG, 0);
+                        assert!(answer.await.is_err());
+                        sleep(ms(7)).await;
+                    }
+                })
+            })
+            .collect();
+        sleep(Duration::from_secs(65)).await;
+        asking.iter().for_each(JoinHandle::abort);
+        let dials = dials.lock().unwrap().clone();
+        let gaps: Vec<_> = dials.windows(2).map(|two| two[1] - two[0]).collect();
+        assert!(gaps.iter().all(|gap| *gap >= RECONNECT_PAUSE), "{gaps:?}");
+        assert!(
+            dials.len() >= 6,
+            "it is dialled anew: {} dials",
+            dials.len()
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_waited_waits_again_after_a_session_made_meanwhile() {
+    let a = peer(1, 3).await;
+    let (dial, dials) = timed(MockPeer::dial(&[&a]));
+    let connector = Connector::with_dial(dial);
+    let start = Instant::now();
+    assert_eq!(answer(emit(&connector, a.address())).await, Ok(vec![1]));
+    connector.disconnect(a.address().ip());
+    // Both requests wait for the rest of the 10 s. The first makes a session then, which is ended
+    // before it dials and before the second looks for one: the second waits for 10 s from it.
+    let first = emit(&connector, a.address());
+    let ending = connector.clone();
+    tokio::spawn(async move {
+        sleep(RECONNECT_PAUSE).await;
+        ending.disconnect(ip(1));
+    });
+    let second = emit(&connector, a.address());
+    assert!(answer(first).await.is_err());
+    assert!(answer(second).await.is_ok());
+    let dials: Vec<_> = (dials.lock().unwrap().iter())
+        .map(|at| *at - start)
+        .collect();
+    assert_eq!(dials, [Duration::ZERO, 2 * RECONNECT_PAUSE]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_first_connection_is_made_again_by_a_request_after_the_pause() {
     let connector = Connector::with_dial(MockPeer::dial(&[]));
     let nobody = SocketAddr::new(ip(7), 4002);
-    let terminated = SessionError::Ws("Connection terminated while waiting to connect".into());
-    assert_eq!(answer(emit(&connector, nobody)).await, Err(terminated));
-    // The session waits 1 s to reconnect; meanwhile a request fails at once.
-    let (answer_now, _) = emit(&connector, nobody).await.unwrap();
-    assert_eq!(answer_now, Err(SessionError::Disconnect));
-    // The reconnect fails and is reported, so the session is forgotten; the next one waits for
-    // the rest of the 10 s.
-    sleep(ms(1_001)).await;
+    let failed = Err(SessionError::Ws("Socket error".into()));
+    assert_eq!(answer(emit(&connector, nobody)).await, failed);
+    // The next one waits for the rest of the 10 s.
     let start = Instant::now();
     let (answer_later, at) = emit(&connector, nobody).await.unwrap();
-    assert!(matches!(answer_later, Err(SessionError::Ws(_))));
-    assert_eq!(at - start, ms(8_999));
+    assert_eq!((answer_later, at - start), (failed, RECONNECT_PAUSE));
 }
 
 #[tokio::test(start_paused = true)]
