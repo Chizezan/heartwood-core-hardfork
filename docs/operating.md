@@ -2277,7 +2277,8 @@ node's own log with ordinary tools, for example `tail -f`. The console level is 
 to `debug`. The node's own log rotates by date and by size (25 MiB for the live file; the limit is the logger's
 `fileRotator.maxLiveBytes` option in `app.json`, 0 for none, and has no environment variable), so with the rotated files it takes
 at most about 150 MiB. A rotation that fails, for lack of room for the compressed file for instance, is
-written to the log as a warning, tried again 30 seconds later, up to 5 times, then at the next midnight;
+written to the log as a warning, tried again 30 seconds later, up to 5 times, then at the next midnight, and once more right before a
+live file is emptied;
 while it keeps failing, a live file that has grown to twice its limit is emptied (a line says how many
 bytes of the oldest lines were discarded) instead of filling the disk. `heartwood devnet
 logs` (a development build) merges a devnet's logs in time order. Text that comes from outside the node
@@ -2843,7 +2844,8 @@ These are for recovery only, and act on the relay. None of them touches the forg
 - `heartwood state clear` makes the relay replay its state from its stored blocks, from the genesis
   block, at its next start. `heartwood pool clear` empties the transaction pool at the next start. Both
   ask first; `--yes` (`-y`) skips the question (`--force`, the earlier spelling, still does). Each
-  says what it wrote. Both leave a marker in the instance's temporary directory,
+  says what it wrote. Both refuse, with exit status 1, when neither the configuration nor the data
+  directory of the instance exists, as with a mistyped `--token` or `--network`. Both leave a marker in the instance's temporary directory,
   which the relay reads at its next start, under a unit too (section 14). A marker is honoured only when
   it and its directory belong to the user of the relay's data directory, and every directory above
   it, up to the root of the file system, belongs to that user or to root (a sticky directory of root's,

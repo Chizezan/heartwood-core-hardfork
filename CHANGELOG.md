@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `heartwood relay:logs` works as `relay:log` does, and so for the forger, the core and the indexer. Before, only this spelling was an unknown command (#177).
+- `heartwood state clear` and `heartwood pool clear` refuse, with exit status 1, when neither the configuration nor the data directory of the instance exists. Before, a mistyped `--token` or `--network` was reported as done, a temporary directory was made for the wrong name, and the relay that was meant started with its old state or pool (#337).
+- After the log could not be rotated for a few minutes, for instance because the disk was full, the node tries once more before it empties a log file that has reached twice its size limit. Before, it did not try again until midnight UTC and lost the lines in between, although there was room again (#355).
+- `heartwood checkpoint show` ends with exit status 1 when it fails, as other commands do. Before, it was 2, the status of a usage error. Scripts that look for 2 need this change. `checkpoint verify` still ends with 2 when it cannot check (#401).
+- Development builds: `heartwood devnet init --force`, `reset --regenerate` and a late first `start` make the new files beside the old ones and exchange them only when they are whole. Before, a command that was stopped halfway left no usable devnet and blocked the next `init --force`, a start that refused a recorded release left files that no command took, and a devnet that is part of a container image could not be made again (#254).
 - `restart all`, `start all` and `update` no longer start a role again whose `stop` was typed while they ran, for instance a forger stopped while its relay was still syncing. They say `not started: a stop of <name> was asked for during this run` (#366).
 - `restart all`, `start all` and `update` no longer fail, and an update is no longer undone, because you started a role yourself while they waited. They leave it running and say so (#382).
 - A role that runs under the supervisor is started there again by `restart all` and `update --restart`, also when `service install` has written a unit file for it. Before, both could stop the relay and the forger and then fail to start them, for example from a cron job (#383).
