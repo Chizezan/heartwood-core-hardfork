@@ -47,6 +47,13 @@
 - A node that catches up asks its other peers within seconds when the peer it asked has no further block. Before, it asked the same one again.
 - When a peer does not serve the branch it announced, the node asks the other peers that announced the same tip. Before, the tip was set aside for all of them.
 - Test harness: four verdicts of the live runs could pass without the thing they name. A node that does not answer now fails "nodes agree", the soak counts the transactions and operations in the blocks, the upgrade run compares two finalized heights, and the log check no longer claims to see refused blocks (#375).
+- A line of `.env` whose name begins with `HEARTWOOD_` and that the node does not know, such as a mistyped one, is named in a warning at the start and by `heartwood doctor`. So are the nine names `HEARTWOOD_API_*`, such as `HEARTWOOD_API_PORT`, with the option of the `heartwood-api` entry in `app.json` that holds the setting. Nothing stops because of such a line. `heartwood env set` refuses these names. Before, nothing said that the line was not read (#327).
+- The log levels are taken in any case, and `warn` means `warning`. `off` or `none` turns an output off. Any other text keeps the default level and is a warning at the start; before, it turned the log off without a word (#331).
+- `--token` and `--network` are checked before the node looks for a file under these names, and `heartwood top` refuses a name that cannot be one instead of listing nothing (#334).
+- With `--network` alone, the commands and the start of a role use the token that `config.json` in the `heartwood` directory names, as they do without the flag and as the guide says. Before, they acted on the token `heartwood`. If you rely on that with a token of your own in `config.json`, give `--token heartwood`. `heartwood state clear`, `pool clear` and `snapshot rollback` now print the instance they act on, and commands that messages print always name the token (#342).
+- Several `heartwood env set` at the same time no longer lose a change: each waits for the one before it, for at most five seconds, and is refused after that. `heartwood config publish --force` waits in the same way (#358).
+- `heartwood config publish --force` that is refused because of a link or a folder in the place of one of its files leaves every file as it was. Before, `.env` could be the template's already (#359).
+- `heartwood env get` refuses a key that no line of the file can hold, with the words of `env set`, instead of saying that it does not exist (#402).
 
 ## v0.2.3-testnet.1
 
