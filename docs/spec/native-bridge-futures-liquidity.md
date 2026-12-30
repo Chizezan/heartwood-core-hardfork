@@ -1,0 +1,7 @@
+Strategic Value: Becoming the First Post-Quantum Layer-1 with Native Liquidity & Futures
+
+Most post-quantum (PQC) Layer-1 blockchains currently function only as passive value-transfer networks with thin liquidity and limited DeFi utility. Adopting this specification positions IceRoot Network as a true first-mover:
+1. First-Mover Advantage (First PQC L1 with Futures & Deep Liquidity): Being the first quantum-resistant Layer-1 to support native liquidity pools and leveraged futures trading (ROOT/wUSDC) creates a distinct market narrative that attracts active traders, liquidity providers, and institutional hedging—not just passive holders.
+2. Solving the 0% VC Liquidity Gap: Because IceRoot launches with 0% private/VC allocation, organic liquidity pools and bridged stablecoins (wUSDC/wUSDT) are essential to establish reliable price discovery and deep orderbooks from day one without relying on centralized market makers.
+3. Supercharging the 90% Fee Burn Engine: Spot transfers alone generate limited transaction volume. High-frequency spot swaps, liquidity rebalancing, and periodic futures settlements dramatically increase on-chain transaction velocity, directly accelerating the 90% ROOT fee burn and strengthening long-term token scarcity.
+4. Quantum-Safe DeFi Custody: By anchoring collateral custody and batch settlements to ML-DSA-65 signatures, traders gain high-speed futures execution without exposing their underlying assets to future quantum key-recovery risks.
