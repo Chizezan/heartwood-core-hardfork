@@ -1351,10 +1351,10 @@ CHECKS=(
     # heartwood-cli goes from 19,300 to 19,550 for the fixes of 0.2.3 joined with 0.2.2 in one tree: the units and
     # signals, the systemd caller and unit checks, slots.status and peers.height beside the doctor's host.open-files and
     # the other fixes of 0.2.2; together it measures 19,515, nothing trimmed.
-    # heartwood-cli goes from 19,550 to 19,950 for the pause and the start limit of the units with the files kept beside
-    # them, the stop marks and the roles started meanwhile of a run, and the doctor's reading of many validators; it
-    # measures 19,912, nothing trimmed.
-    "heartwood-cli:packages/cli/src !packages/cli/src/bin:19950"
+    # heartwood-cli goes from 19,550 to 20,150 for the pause and the start limit of the units with the files kept beside
+    # them, the stop marks and the roles started meanwhile of a run, the doctor's reading of many validators, and the
+    # new devnet made beside the old one and exchanged when whole; it measures 20,050, nothing trimmed.
+    "heartwood-cli:packages/cli/src !packages/cli/src/bin:20150"
     "heartwood-cli supervisor, commands and network generate:packages/cli/src/argv.rs packages/cli/src/instance.rs packages/cli/src/supervisor packages/cli/src/process.rs packages/cli/src/process_table.rs packages/cli/src/network.rs packages/cli/src/lifecycle.rs:"
     "heartwood-cli devnet:packages/cli/src/devnet packages/cli/src/http.rs:"
     "heartwood-cli recovery commands:packages/cli/src/recovery.rs:"
