@@ -120,7 +120,7 @@ mv "$work/empty/source" "$work/moved"
 expect "a tree without a crate fails" 1 "$work/empty"
 
 make_tree "$work/mismatch"
-sed -i 's/license = "Apache-2.0"/license = "AGPL-3.0-only"/' "$work/mismatch/packages/lib/Cargo.toml"
+sed -i.bak 's/license = "Apache-2.0"/license = "AGPL-3.0-only"/' "$work/mismatch/packages/lib/Cargo.toml"
 expect "a crate that differs from REUSE.toml fails" 1 "$work/mismatch"
 
 make_tree "$work/nofile"
@@ -128,19 +128,19 @@ rm "$work/nofile/packages/lib/LICENSE"
 expect "an Apache crate without a LICENSE file fails" 1 "$work/nofile"
 
 make_tree "$work/other"
-sed -i 's/license = "Apache-2.0"/license = "MIT"/' "$work/other/packages/lib/Cargo.toml"
+sed -i.bak 's/license = "Apache-2.0"/license = "MIT"/' "$work/other/packages/lib/Cargo.toml"
 expect "a crate with another licence fails" 1 "$work/other"
 
 make_tree "$work/none"
-sed -i '/^license = /d' "$work/none/packages/lib/Cargo.toml"
+sed -i.bak '/^license = /d' "$work/none/packages/lib/Cargo.toml"
 expect "a crate with no licence fails" 1 "$work/none"
 
 make_tree "$work/apache-uses-apache"
 mkdir -p "$work/apache-uses-apache/packages/base"
 printf '[package]\nname = "base"\nlicense = "Apache-2.0"\n' >"$work/apache-uses-apache/packages/base/Cargo.toml"
 printf 'Apache License\nVersion 2.0, January 2004\n' >"$work/apache-uses-apache/packages/base/LICENSE"
-sed -i 's|"packages/lib/\*\*"|["packages/lib/**", "packages/base/**"]|' "$work/apache-uses-apache/REUSE.toml"
-sed -i 's|members = \[|members = ["packages/base", |' "$work/apache-uses-apache/Cargo.toml"
+sed -i.bak 's|"packages/lib/\*\*"|["packages/lib/**", "packages/base/**"]|' "$work/apache-uses-apache/REUSE.toml"
+sed -i.bak 's|members = \[|members = ["packages/base", |' "$work/apache-uses-apache/Cargo.toml"
 printf '[dependencies]\nbase = { path = "../base" }\n' >>"$work/apache-uses-apache/packages/lib/Cargo.toml"
 expect "an Apache crate may depend on an Apache crate" 0 "$work/apache-uses-apache"
 
