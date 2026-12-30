@@ -32,6 +32,7 @@
 - `make id-clean-check` and `make licences` fail when they could not read a folder, a lockfile or the dependency graph, read every lockfile, and follow a dependency that is renamed in the workspace's table (#353).
 - The checks of the independent readings and the finality model suite fail when a record was skipped or a program did not run, and a gate record goes out of date when the vectors, the Python references or the vendored crates change (#374).
 - The test of the licence check runs with the sed of macOS (#404).
+- `heartwood status` no longer calls a node under a service manager, or one run by hand, `older` because the system clock was moved after its start, and `heartwood update --restart-relay` (and the other role flags) no longer stops such an up-to-date node. The version was judged by a start time worked out from the process's age. It is now judged by the file the process has open or, where that cannot be read, by the time its pid file was written. Where neither settles it, the version is `unknown` and the node is left running, with a line that says so. A change of the binary's mode, user or links after the start still reads as `older` (#249, in part).
 
 ## v0.2.3-testnet.1
 
