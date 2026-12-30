@@ -133,7 +133,7 @@ pub fn parse(text: &str) -> Result<PeersFile, PeersError> {
         Some((list?, sources?))
     });
     let (list, sources) =
-        file.ok_or_else(|| schema("it needs a list of an ip and a port each, and a node id as 64 lowercase hexadecimal digits when given".into()))?;
+        file.ok_or_else(|| schema("it needs an object with a \"list\" of peers, each an object with an \"ip\", a \"port\" and, when given, a \"nodeId\" of 64 lowercase hexadecimal digits, and, when given, \"sources\", a list of URIs".into()))?;
     Ok(PeersFile { list, sources })
 }
 
@@ -272,6 +272,21 @@ mod tests {
                 matches!(peers(text), Err(PeersError::Schema { .. })),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn a_refused_file_is_told_its_whole_shape() {
+        // The outer shape and an entry are refused by one message, so it names both.
+        for text in [
+            r#"[{"ip":"192.0.2.1","port":4002}]"#,
+            r#"{"peers":[]}"#,
+            r#"{"list":[{"ip":"192.0.2.1"}]}"#,
+        ] {
+            let error = peers(text).unwrap_err().to_string();
+            for part in ["an object", "\"list\"", "\"nodeId\"", "\"sources\""] {
+                assert!(error.contains(part), "{part} of {text}: {error}");
+            }
         }
     }
 
