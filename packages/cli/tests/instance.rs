@@ -6,7 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use heartwood_cli::InstanceError;
-use heartwood_cli::instance::{CRYPTO_FILES, InstanceFlags, config_paths, resolve};
+use heartwood_cli::instance::{CRYPTO_FILES, InstanceFlags, config_paths, resolve, token_option};
+use heartwood_cli::process::RunningForger;
 use heartwood_cli::seams::Role;
 
 /// A fresh directory for one test, under the target's temporary directory.
@@ -160,6 +161,66 @@ fn config_json_is_found_where_the_reference_looks_for_it() {
     for env in [&none as &dyn Fn(&str) -> Option<String>, &empty] {
         let instance = resolve(Role::Relay, &flags(None, None), env, &home, &cwd).unwrap();
         assert_eq!(instance.name(), "heartwood-testnet-relay");
+    }
+}
+
+/// The token named for the user stays the default when only `--network` is given: `config.json` of
+/// the network wins over it when it names a token itself, and a flag over both.
+#[test]
+fn the_default_token_of_config_json_holds_with_the_network_flag_too() {
+    let home = scratch("token-with-network");
+    let own = home.join(".config/heartwood");
+    write_config(&own, r#"{"token": "second", "network": "testnet"}"#);
+    let elsewhere = home.join("elsewhere");
+    write_config(&elsewhere, r#"{"token": "moved"}"#);
+    let set = env(&[("HEARTWOOD_PATH_CONFIG", elsewhere.to_str().unwrap())]);
+    let none = env(&[]);
+    let named = |env: &dyn Fn(&str) -> Option<String>, token, network| {
+        let found = resolve(Role::Relay, &flags(token, network), env, &home, &home);
+        found.map(|instance| instance.name())
+    };
+    let name = |text: &str| Ok::<_, InstanceError>(format!("{text}-relay"));
+    assert_eq!(named(&none, None, None), name("second-testnet"));
+    assert_eq!(named(&none, None, Some("devnet")), name("second-devnet"));
+    // The network's own file, without a token and then with one.
+    write_config(&own.join("devnet"), r#"{"network": "other"}"#);
+    assert_eq!(named(&none, None, Some("devnet")), name("second-devnet"));
+    write_config(&own.join("devnet"), r#"{"token": "named"}"#);
+    assert_eq!(named(&none, None, Some("devnet")), name("named-devnet"));
+    // The flags win, and a token given leads to no file but its own.
+    let both = named(&none, Some("heartwood"), Some("devnet"));
+    assert_eq!(both, name("heartwood-devnet"));
+    let refused = named(&none, Some("heartwood"), None);
+    assert_eq!(refused, name("heartwood-testnet"));
+    write_config(&home.join(".config/mine"), r#"{"network": "devnet"}"#);
+    assert_eq!(named(&none, Some("mine"), None), name("mine-devnet"));
+    // The directory of HEARTWOOD_PATH_CONFIG comes first, with the flag as without it.
+    assert_eq!(named(&set, None, Some("devnet")), name("moved-devnet"));
+    // A broken file is refused, and not passed over for another instance.
+    write_config(&own, "{ not json");
+    let refused = named(&none, None, Some("testnet"));
+    assert!(
+        matches!(&refused, Err(InstanceError::Config { path, .. }) if *path == own.join("config.json")),
+        "{refused:?}"
+    );
+}
+
+/// A command that a message prints for an instance reaches that instance, also the one of the token
+/// `heartwood` where `config.json` names another.
+#[test]
+fn a_printed_command_names_the_token_whatever_config_json_says() {
+    let home = scratch("printed-command");
+    let env = env(&[]);
+    write_config(&home.join(".config/heartwood"), r#"{"token": "second"}"#);
+    for token in ["heartwood", "second"] {
+        let given = flags(Some(token), Some("devnet"));
+        let forger = resolve(Role::Forger, &given, &env, &home, &home).unwrap();
+        let option = format!(" --token {token}");
+        assert_eq!(token_option(token), option);
+        assert_eq!(
+            RunningForger::stop_command(&forger),
+            format!("heartwood forger stop --network devnet{option}")
+        );
     }
 }
 

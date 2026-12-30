@@ -423,6 +423,88 @@ fn one_relay_through_every_spelling_of_its_commands() {
     );
 }
 
+/// With `--network` alone a command takes the token that `config.json` names for the user, and
+/// `--token` another: a restart or a stop says which node it reached, and the nodes of the
+/// other tokens run on as they were.
+#[test]
+fn a_stop_or_restart_reaches_the_node_it_names_and_no_other() {
+    let home = Home::new("named-node", "second");
+    let tokens = ["heartwood", "second", "other"];
+    let of = |token: &str, args: &[&str]| {
+        let mut command = home.base();
+        command
+            .args(args)
+            .args(["--token", token, "--network", "devnet"]);
+        command.output().unwrap()
+    };
+    let look = || {
+        tokens.map(|token| {
+            let out = of(token, &["relay", "status", "--json"]);
+            let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+            (rows[0]["status"] == "online", rows[0]["pid"].as_u64())
+        })
+    };
+    let own = home.dir.join("config/heartwood");
+    let mut steps = Vec::new();
+    for token in tokens {
+        if token != home.token {
+            steps.push(of(token, &["config", "node-key"]));
+        }
+        steps.push(of(token, &["relay", "start"]));
+    }
+    fs::write(own.join("config.json"), r#"{"token": "second"}"#).unwrap();
+    for _ in 0..200 {
+        if look().iter().all(|(online, _)| *online) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut seen = vec![look()];
+    for (verb, token) in [
+        ("restart", None),
+        ("stop", None),
+        ("stop", Some("heartwood")),
+    ] {
+        let mut command = home.base();
+        command.args([verb, "relay", "--network", "devnet"]);
+        command.args(token.map(|token| format!("--token={token}")));
+        steps.push(command.output().unwrap());
+        seen.push(look());
+    }
+    // Nothing is judged while a node may still run.
+    for token in tokens {
+        of(token, &["stop", "all"]);
+    }
+    let shown = format!("{steps:?}\n{seen:?}");
+    let last: Vec<String> = steps
+        .iter()
+        .rev()
+        .take(3)
+        .rev()
+        .map(|out| text(&out.stdout))
+        .collect();
+    assert!(seen[0].iter().all(|(online, _)| *online), "{shown}");
+    assert!(
+        last[0].starts_with("restarted second-devnet-relay"),
+        "{shown}"
+    );
+    assert_eq!(
+        (seen[1][0], seen[1][2]),
+        (seen[0][0], seen[0][2]),
+        "{shown}"
+    );
+    assert_ne!(seen[1][1], seen[0][1], "{shown}");
+    assert_eq!(last[1], "stopped second-devnet-relay\n", "{shown}");
+    assert_eq!(
+        (seen[2][0], seen[2][2]),
+        (seen[0][0], seen[0][2]),
+        "{shown}"
+    );
+    assert!(!seen[2][1].0, "{shown}");
+    assert_eq!(last[2], "stopped heartwood-devnet-relay\n", "{shown}");
+    assert!(!seen[3][0].0 && seen[3][2] == seen[0][2], "{shown}");
+}
+
 /// A node that runs is shown and stopped although its `config.json` is broken, when `--token` and
 /// `--network` say which it is; a command that needs the file still names it, and `config publish
 /// --force` writes it anew.

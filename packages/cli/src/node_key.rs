@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 
 use crate::config::{ConfigError, io, write_key_file};
 use crate::config_forger::{Wiped, consensus_entry, random32};
-use crate::instance::{DEFAULT_TOKEN, token_option};
+use crate::instance::token_option;
 use crate::key::KeyError;
 
 /// The name of the node key file in a relay's configuration directory.
@@ -101,7 +101,7 @@ pub fn open_sealed(
     named: &KeyId,
     passphrase: &Passphrase,
 ) -> Result<Zeroizing<[u8; 32]>, KeyError> {
-    let store = read_sealed(config_dir, name, named, "<net>", DEFAULT_TOKEN)?;
+    let store = read_sealed(config_dir, name, named, "<net>", "<token>")?;
     let opened = store
         .open(passphrase)
         .map_err(|error| KeyError::Input(format!("the key file {name}: {error}")))?;

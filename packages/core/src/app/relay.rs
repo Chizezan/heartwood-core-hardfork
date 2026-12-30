@@ -2253,7 +2253,7 @@ mod tests {
             assert!(error.contains("heartwood key new"), "{error}");
             assert!(
                 error.contains(&format!(
-                    "heartwood config node-key --network {network} --keystore node.key`"
+                    "heartwood config node-key --network {network} --keystore node.key --token heartwood`"
                 )),
                 "{error}"
             );

@@ -398,8 +398,8 @@ impl RelayConfig {
 }
 
 /// What both roles read first: the token and the network (the flags, each missing one from
-/// `config.json` in `HEARTWOOD_PATH_CONFIG`, else in the network's configuration directory; the token
-/// `heartwood` by default), the directories, the environment, the role's profile of `app.json`, the
+/// `config.json` in `HEARTWOOD_PATH_CONFIG`, else in the network's configuration directory, as the
+/// commands read it; the token `heartwood` by default), the directories, the environment, the role's profile of `app.json`, the
 /// warnings of what neither role reads or honours.
 #[derive(Debug, Clone)]
 pub struct Base {
@@ -428,28 +428,16 @@ impl Base {
     ) -> Result<Base, String> {
         check_flags((token, network)).map_err(|error| error.to_string())?;
         let lookup = |name: &str| process.iter().find(|(key, _)| key == name).map(|(_, v)| v);
-        let (mut token, mut network) = (token.map(str::to_owned), network.map(str::to_owned));
-        if token.is_none() || network.is_none() {
-            let candidates = heartwood_cli::instance::config_paths(
-                token
-                    .as_deref()
-                    .unwrap_or(heartwood_cli::instance::DEFAULT_TOKEN),
-                network.as_deref(),
-                &|name| lookup(name).cloned(),
-                home,
-                cwd,
-            );
-            // A broken file is refused with its path and reason, as the command line refuses it.
-            let read = heartwood_cli::instance::read_config(&candidates);
-            let (named_token, named_network) = read.map_err(|error| error.to_string())?;
-            token = token.or(named_token);
-            let config = heartwood_cli::instance::config_read(&candidates);
-            let missing = heartwood_cli::errors::InstanceError::MissingNetwork { config };
-            network = Some(network.or(named_network).ok_or(missing.to_string())?);
-        }
+        // A broken file is refused with its path and reason, as the command line refuses it.
+        let vars = |name: &str| lookup(name).cloned();
+        let read = heartwood_cli::instance::config_names((token, network), &vars, home, cwd);
+        let ((named_token, named_network), config) = read.map_err(|error| error.to_string())?;
+        let token = token.map(str::to_owned).or(named_token);
         let token = token.unwrap_or_else(|| "heartwood".into());
-        // Given by its flag, or found above.
-        let network = network.unwrap_or_default();
+        let network = network.map(str::to_owned).or(named_network);
+        let network = network.ok_or_else(|| {
+            heartwood_cli::errors::InstanceError::MissingNetwork { config }.to_string()
+        })?;
         let named = check_name("token", &token).and_then(|()| check_name("network", &network));
         named.map_err(|error| error.to_string())?;
         let paths = resolve_paths(&token, &network, &|name| lookup(name).cloned(), home, cwd);
@@ -1126,6 +1114,39 @@ mod tests {
             let wanted = format!("the {what} {value:?} may hold letters, digits, '-' and '_' only");
             assert_eq!(refused, wanted);
         }
+    }
+
+    /// The start of a role takes the token as the commands do: with `--network` alone it is the one
+    /// that `config.json` names for the user, unless the network's own names another.
+    #[test]
+    fn the_default_token_of_config_json_holds_for_a_start_with_the_network_flag() {
+        let tree = crate::app::testing::Tree::new("token-with-network");
+        let home = tree.root.path().join("home");
+        let own = home.join(".config/heartwood");
+        for token in ["heartwood", "second", "named"] {
+            let dir = home.join(".config").join(token).join("devnet");
+            fs::create_dir_all(&dir).unwrap();
+            for file in ["app.json", ".env"] {
+                fs::copy(tree.config().join(file), dir.join(file)).unwrap();
+            }
+        }
+        let load = |token, network| {
+            let flags = (token, network);
+            let base = Base::load(Role::Relay, flags, None, (&[], &home, &home))?;
+            assert!(
+                base.paths
+                    .data
+                    .ends_with(format!("{}/{}", base.token, base.network))
+            );
+            Ok::<_, String>((base.token, base.network))
+        };
+        let pair = |token: &str| Ok::<_, String>((token.to_owned(), "devnet".to_owned()));
+        assert_eq!(load(None, Some("devnet")), pair("heartwood"));
+        fs::write(own.join("config.json"), r#"{"token": "second"}"#).unwrap();
+        assert_eq!(load(None, Some("devnet")), pair("second"));
+        assert_eq!(load(Some("heartwood"), Some("devnet")), pair("heartwood"));
+        fs::write(own.join("devnet/config.json"), r#"{"token": "named"}"#).unwrap();
+        assert_eq!(load(None, Some("devnet")), pair("named"));
     }
 
     /// A directory's variable in `.env` is read nowhere: the start says so and where to set it.

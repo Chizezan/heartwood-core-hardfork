@@ -8,7 +8,9 @@
 //!   `genesisBlock.json` and `exceptions.json`).
 //! - `config.json` is read, as the reference reads it, from `HEARTWOOD_PATH_CONFIG` when that variable
 //!   is set, else from the config directory of `<token>` and the `--network` given (the
-//!   directory itself when none is given). A file that exists but is not a JSON object with text
+//!   directory itself when none is given). When only `--network` is given and that file names no
+//!   token, the token is the one of the file read without the flag, the user's own in
+//!   `heartwood/config.json`. A file that exists but is not a JSON object with text
 //!   values is refused, where the reference would ignore it. With both flags given it is not read:
 //!   a broken one is not in the way of the stop of a running node.
 //! - The five directories come from the kernel's `paths` for `<token>/<network>`, each
@@ -80,14 +82,14 @@ pub struct InstanceFlags {
     pub network: Option<String>,
 }
 
-/// A command-line suffix selecting a nondefault token.
+/// The suffix of a printed command that selects `token`. The default token is named too:
+/// `config.json` may name another one for the command without it.
 pub fn token_option(token: &str) -> String {
-    if token == DEFAULT_TOKEN {
-        String::new()
-    } else {
-        format!(" --token {token}")
-    }
+    format!(" --token {token}")
 }
+
+/// The token and the network that a `config.json` names, each when it does.
+pub type Named = (Option<String>, Option<String>);
 
 /// The places `config.json` is read from, in order, for `token` and `network` as the flags give
 /// them, with `env` giving the environment, `home` the home directory and `cwd` the working one.
@@ -127,20 +129,13 @@ pub fn resolve(
     refuse_old_path_variables(env)?;
     let given = (flags.token.as_deref(), flags.network.as_deref());
     check_flags(given)?;
-    let first = flags.token.as_deref().unwrap_or(DEFAULT_TOKEN);
-    let candidates = config_paths(first, flags.network.as_deref(), env, home, cwd);
-    let (token, network) = match flags.token.is_some() && flags.network.is_some() {
-        true => (None, None),
-        false => read_config(&candidates)?,
-    };
+    let ((token, network), config) = config_names(given, env, home, cwd)?;
     let token = flags.token.clone().or(token);
     let token = token.unwrap_or_else(|| DEFAULT_TOKEN.to_owned());
     let network = flags.network.clone().or(network);
     let network = network
         .or_else(|| discover_network(&token, env, home, cwd))
-        .ok_or_else(|| InstanceError::MissingNetwork {
-            config: config_read(&candidates),
-        })?;
+        .ok_or(InstanceError::MissingNetwork { config })?;
     check_name("token", &token)?;
     check_name("network", &network)?;
     let paths = resolve_paths(&token, &network, env, home, cwd);
@@ -178,6 +173,27 @@ pub fn check_name(what: &'static str, value: &str) -> Result<(), InstanceError> 
         return Err(InstanceError::InvalidName { what, value });
     }
     Ok(())
+}
+
+/// The token and the network that `config.json` names where the flags `(token, network)` leave one
+/// out, and the file read ([`config_read`]). With the network alone given, a file that names no
+/// token leaves it to the one read without that flag.
+pub fn config_names(
+    (token, network): (Option<&str>, Option<&str>),
+    env: &dyn Fn(&str) -> Option<String>,
+    home: &Path,
+    cwd: &Path,
+) -> Result<(Named, PathBuf), InstanceError> {
+    let first = token.unwrap_or(DEFAULT_TOKEN);
+    let candidates = config_paths(first, network, env, home, cwd);
+    if token.is_some() && network.is_some() {
+        return Ok(((None, None), config_read(&candidates)));
+    }
+    let (mut named, named_network) = read_config(&candidates)?;
+    if token.is_none() && network.is_some() && named.is_none() {
+        named = read_config(&config_paths(first, None, env, home, cwd))?.0;
+    }
+    Ok(((named, named_network), config_read(&candidates)))
 }
 
 /// The `config.json` of `candidates` that [`read_config`] reads: the first that exists, else the

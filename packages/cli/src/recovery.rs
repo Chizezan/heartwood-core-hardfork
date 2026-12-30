@@ -419,7 +419,7 @@ fn existing(instance: Instance) -> Result<Instance, RecoveryError> {
 
 /// `pool clear` (`marker` [`Marker::ClearPool`]) or `state clear` ([`Marker::ClearSavedStates`]):
 /// the relay's instance of `flags`, resolved with the process's environment, home and working
-/// directory, refused when neither its configuration nor its data directory exists;
+/// directory, refused when neither its configuration nor its data directory exists, and named;
 /// the question on a terminal unless `force` (`--yes`); [`request`]; the marker
 /// written and its effect on success, the error's message and exit status 1 otherwise.
 pub fn clear(flags: &InstanceFlags, marker: Marker, force: bool) -> ExitCode {
@@ -429,6 +429,7 @@ pub fn clear(flags: &InstanceFlags, marker: Marker, force: bool) -> ExitCode {
     let done = resolve(Role::Relay, flags, &env, &home, &cwd)
         .map_err(RecoveryError::from)
         .and_then(existing)
+        .inspect(|i| println!("instance: {}-{}", i.token, i.network))
         .and_then(|instance| request(&instance, marker, force, &mut io::stdin()))
         .inspect(|path| println!("wrote {}: {}", path.display(), marker.effect()))
         .inspect_err(|error| eprintln!("{error}"));
