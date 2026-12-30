@@ -23,7 +23,7 @@
 //!   height, then by their recent replies, an adaptive deadline after which each chunk's next
 //!   peer is asked while the first runs on to its timeout, and a chunk above a failed one
 //!   stopping after its failed attempt; the same requests, timeouts, sizes, parallelism and
-//!   per-peer rate.
+//!   per-peer rate. While it catches up, a peer that had no block for it is asked after the others.
 //! - Broadcast: a block to every peer (after the rest of 500 ms from a peer's recent block ping),
 //!   transactions in batches through each peer's queue.
 
@@ -104,6 +104,9 @@ pub const ADAPT_AFTER: usize = 3;
 pub const TIMED_PEERS: usize = 1_024;
 /// How long a peer whose last attempt gave no blocks is asked after the others.
 pub const FAILED_PEER_COOL_DOWN: Duration = Duration::from_secs(60);
+/// A peer that had no block after a height is asked for it again after this many times the time
+/// its answer took, so that no peer takes more than a small share of a download's time.
+pub const TURN_TIMES: u32 = 10;
 /// How long a peer set aside ([`NetworkMonitor::set_aside`]) is no source of blocks, in
 /// milliseconds.
 pub const ASIDE_MS: i64 = 60_000;
@@ -250,7 +253,9 @@ pub enum PeerOrder {
     /// claimed height above the network's buys no place); within each, the peers whose last
     /// attempt gave no blocks, for [`FAILED_PEER_COOL_DOWN`], last, and each by the median of its
     /// last attempts (its last request's time before one is known). A chunk above one that failed
-    /// stops after its failed attempt, since its blocks could only be cached.
+    /// stops after its failed attempt, since its blocks could only be cached. In a download with no
+    /// timeout of the caller's (a node that catches up), the peers that gave no block after the
+    /// height asked come after all the others, each in its turn ([`TURN_TIMES`]).
     ByHeightThenLatency,
 }
 
@@ -261,6 +266,9 @@ pub enum PeerOrder {
 struct Attempts {
     times: VecDeque<u32>,
     failed_at: Option<i64>,
+    /// The height after which the peer last gave no block, when it answered, and the time it took;
+    /// none once it gives one.
+    nothing: Option<(u32, Instant, Duration)>,
 }
 
 /// The peers' last getBlocks attempts: at most [`ATTEMPTS_KEPT`] per peer and [`TIMED_PEERS`]
@@ -269,11 +277,15 @@ struct Attempts {
 struct PeerAttempts(IndexMap<IpAddr, Attempts>);
 
 impl PeerAttempts {
-    fn remember(&mut self, ip: IpAddr, time: Duration, failed_at: Option<i64>) {
+    fn of(&mut self, ip: IpAddr) -> &mut Attempts {
         if !self.0.contains_key(&ip) && self.0.len() >= TIMED_PEERS {
             self.0.shift_remove_index(0);
         }
-        let attempts = self.0.entry(ip).or_default();
+        self.0.entry(ip).or_default()
+    }
+
+    fn remember(&mut self, ip: IpAddr, time: Duration, failed_at: Option<i64>) {
+        let attempts = self.of(ip);
         if attempts.times.len() >= ATTEMPTS_KEPT {
             attempts.times.pop_front();
         }
@@ -286,6 +298,15 @@ impl PeerAttempts {
         let times = self.0.get(&ip).map(|attempts| attempts.times.iter());
         let times = times.into_iter().flatten();
         times.map(|&ms| Duration::from_millis(ms.into())).collect()
+    }
+
+    /// When it is the turn of the peer at `ip` to be asked again for the blocks after `from`, if it
+    /// gave none after that height, or after a lower one within [`FAILED_PEER_COOL_DOWN`].
+    fn turn(&self, ip: IpAddr, from: u32) -> Option<Instant> {
+        let (height, at, took) = self.0.get(&ip)?.nothing?;
+        let lately = height < from && at.elapsed() < FAILED_PEER_COOL_DOWN;
+        let turn = at.checked_add(took.saturating_mul(TURN_TIMES));
+        turn.filter(|_| height == from || lately)
     }
 
     /// Whether the last attempt of the peer at `ip` gave no blocks less than `cool_down` before
@@ -1137,8 +1158,9 @@ where
         if check_throttle {
             peers.retain(|peer| !self.throttled(peer, RouteId::GetBlocks));
         }
+        let catching_up = timeout.is_none().then_some(from);
         let (network, size, from) = (self.network_height(), self.chunk_size(), u64::from(from));
-        let peers = self.in_policy_order(peers, network);
+        let peers = self.in_policy_order(peers, network, catching_up);
         let behind = u64::from(network).saturating_sub(from);
         let missing = usize::try_from(behind.div_ceil(size.max(1).into())).unwrap_or(usize::MAX);
         let parallel = max_parallel.min(self.policy.parallel.max(1));
@@ -1239,13 +1261,19 @@ where
     /// `peers` in the order of the policy: as they are for the reference's; else those whose
     /// claimed height reaches `network` first, then the others; within each, those whose last
     /// attempt failed within the cool-down last, and each by the median of its last attempts, or
-    /// its last request's time before one is known, unknown last (a stable sort).
-    fn in_policy_order(&self, peers: Vec<SharedPeer>, network: u32) -> Vec<SharedPeer> {
+    /// its last request's time before one is known, unknown last (a stable sort). For the download
+    /// after `catching_up`, those with a turn there ([`PeerAttempts::turn`]) last, by their turns.
+    fn in_policy_order(
+        &self,
+        peers: Vec<SharedPeer>,
+        network: u32,
+        catching_up: Option<u32>,
+    ) -> Vec<SharedPeer> {
         if self.policy.order == PeerOrder::Reference {
             return peers;
         }
         let now = self.p.clock.monotonic_ms();
-        let mut keyed: Vec<((bool, bool, u32), SharedPeer)> = peers
+        let mut keyed: Vec<(_, SharedPeer)> = peers
             .into_iter()
             .map(|peer| {
                 // The height a peer named in the reply to a posted block counts for the order, not
@@ -1253,8 +1281,9 @@ where
                 let heights = |p: &crate::peer::Peer| p.height().max(p.height_hint);
                 let (ip, (height, latency)) = (peer.ip(), peer.with(|p| (heights(p), p.latency)));
                 let cool_down = FAILED_PEER_COOL_DOWN;
-                let (times, failed) = self.state(|s| {
+                let (turn, times, failed) = self.state(|s| {
                     (
+                        catching_up.and_then(|from| s.attempts.turn(ip, from)),
                         s.attempts.times(ip),
                         s.attempts.failed_within(ip, now, cool_down),
                     )
@@ -1262,7 +1291,8 @@ where
                 let median = median(&times);
                 let ms = median.map(|m| u32::try_from(m.as_millis()).unwrap_or(u32::MAX));
                 let behind = height.is_none_or(|height| height < network);
-                ((behind, failed, ms.or(latency).unwrap_or(u32::MAX)), peer)
+                let ms = ms.or(latency).unwrap_or(u32::MAX);
+                ((turn, behind, failed, ms), peer)
             })
             .collect();
         keyed.sort_by_key(|(key, _)| *key);
@@ -1471,6 +1501,9 @@ where
         had: Duration,
     ) -> Result<Vec<DownloadedBlock>, (String, bool)> {
         let first = chunk.request.from_height.saturating_add(1);
+        let gave = (reply.iter().flatten()).any(|block| block.height() == first);
+        let nothing = (chunk.request.from_height, Instant::now(), asked.elapsed());
+        self.state(|s| s.attempts.of(peer.ip()).nothing = (!gave).then_some(nothing));
         let why = match reply {
             // Blocks that do not start after the height asked are no answer (the reference
             // takes them, and its sync then asks the same peer again).

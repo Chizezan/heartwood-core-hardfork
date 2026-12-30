@@ -3491,6 +3491,100 @@ async fn a_last_chunk_s_slow_first_peer_costs_four_times_the_download_s_quickest
     assert_eq!(started.elapsed(), s(20));
 }
 
+/// `stopped` quick peers that serve up to height 400, `silent` ones that never answer, then two
+/// slower ones that serve up to 2,000; every known height is 400, as before the blocks above it.
+fn node_beside(stopped: u8, silent: u8) -> Net {
+    let net = node_serving(stopped + silent + 2, 400);
+    for last in 1..=stopped + silent + 2 {
+        let (top, delay) = match last {
+            last if last <= stopped => (400, 5),
+            last if last <= stopped + silent => (400, 60_000),
+            _ => (2_000, 50),
+        };
+        net.answers().tops.insert(ip(last), top);
+        let delay = Duration::from_millis(delay);
+        net.answers().delays.insert(ip(last), delay);
+    }
+    net
+}
+
+/// Downloads after `from` as a node that catches up makes them, a second apart, until one gives
+/// blocks: the whole seconds it took, if one of the first 60 does.
+async fn seconds_until_blocks(net: &Net, from: u32) -> Option<u64> {
+    let started = Instant::now();
+    for _ in 0..60 {
+        if !download(net, from).await.is_empty() {
+            return Some(started.elapsed().as_secs());
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+    None
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_catches_up_asks_the_other_peers_after_one_that_has_no_block_for_it() {
+    // The stopped peers, the silent ones, and within how many seconds the blocks are there: one
+    // for each stopped peer, and one timeout of 30 s for each silent one.
+    let cases = [(1, 0, 2), (3, 0, 4), (8, 0, 9), (1, 1, 33), (3, 2, 66)];
+    let mut took = Vec::new();
+    for (stopped, silent, _) in cases {
+        took.push(seconds_until_blocks(&node_beside(stopped, silent), 400).await);
+    }
+    let within =
+        (took.iter().zip(cases)).all(|(took, (_, _, most))| took.is_some_and(|s| s <= most));
+    assert!(within, "seconds until the blocks: {took:?}, for {cases:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_had_no_block_is_asked_after_the_others_for_a_minute_and_is_not_scored() {
+    let net = node_beside(1, 0);
+    let mut from = 400;
+    for _ in 0..6 {
+        let blocks = download(&net, from).await;
+        from = blocks.last().map_or(from, DownloadedBlock::height);
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(from, 2_000);
+    // Asked once: the next downloads go on with the peers that have the blocks.
+    let to_first = |net: &Net| {
+        let calls = net.client.blocks_calls();
+        calls.iter().filter(|(peer, ..)| *peer == ip(1)).count()
+    };
+    assert_eq!(to_first(&net), 1);
+    // The polls of a node that does not catch up ask by the replies alone, as ever: the quickest.
+    for n in 1..=3 {
+        net.answers().tops.insert(ip(n), 4_000);
+    }
+    let since = net.client.calls().len();
+    let two = Some(Duration::from_secs(2));
+    let polled = net
+        .monitor
+        .download_blocks_from_height(2_000, 1, true, two, true);
+    assert_eq!(polled.await.len(), 400);
+    assert_eq!(chunks_since(&net, since), [ip(1)]);
+    // It gave blocks: it has its place again.
+    let since = net.client.calls().len();
+    assert_eq!(download(&net, 2_400).await.len(), 400);
+    assert_eq!(chunks_since(&net, since), [ip(1)]);
+    // And without giving any, after a minute.
+    let net = node_beside(1, 0);
+    let height = seconds_until_blocks(&net, 400).await.map(|_| 440);
+    net.answers().tops.insert(ip(1), 4_000);
+    let since = net.client.calls().len();
+    assert!(!download(&net, height.expect("blocks")).await.is_empty());
+    assert_ne!(chunks_since(&net, since), [ip(1)]);
+    sleep(Duration::from_secs(61)).await;
+    let since = net.client.calls().len();
+    assert!(!download(&net, 840).await.is_empty());
+    assert_eq!(chunks_since(&net, since), [ip(1)]);
+    // No fault, no error and no removal.
+    let peer = net.repository.get(ip(1)).expect("still a peer");
+    let now = EPOCH_MS + 3_600_000;
+    assert!(!peer.with(|p| p.has_violation(now)));
+    assert_eq!(peer.with(|p| p.sequential_errors), 0);
+    assert_eq!(net.client.count(|call| matches!(call, Call::Removed(_))), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_stalled_first_peer_costs_its_deadline_and_its_chunk_goes_on_to_the_next_peer() {
     let (s, ms) = (Duration::from_secs, Duration::from_millis);

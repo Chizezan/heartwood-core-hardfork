@@ -315,6 +315,34 @@ async fn ten_peers_and_a_slow_one_are_each_asked_for_blocks_at_most_once_in_2_s(
     assert_eq!(asked.len(), 4 * 10 + 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn peers_that_all_stand_still_share_the_requests_of_a_node_that_catches_up() {
+    // A node at the height of all its peers asks for the next block, a second after each answer.
+    let mut counts = Vec::new();
+    for n in [1_u8, 4, 20] {
+        let transport = Arc::new(Paced::default());
+        let addresses: Vec<SocketAddr> = (1..=n).map(|n| SocketAddr::new(ip(n), 4002)).collect();
+        let (monitor, repository) = monitor_over(Arc::clone(&transport), &addresses, TOP);
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(60) {
+            let blocks = monitor.download_blocks_from_height(TOP, 10, true, None, false);
+            assert!(blocks.await.is_empty());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let asked = transport.asked.lock().unwrap().clone();
+        let of = |peer: u8| asked.iter().filter(|(to, ..)| *to == ip(peer)).count();
+        let most = (1..=n).map(of).max().unwrap_or(0);
+        let least = (1..=n).map(of).min().unwrap_or(0);
+        counts.push((n, asked.len(), most, least));
+        assert!((1..=n).all(|n| errors(&repository, ip(n)) == Some(0)));
+    }
+    println!("peers, requests in a minute, most and least of one peer: {counts:?}");
+    for (n, all, most, least) in &counts {
+        assert!(*all <= 60, "{counts:?}");
+        assert!(most - least <= 1, "{n} peers do not take turns: {counts:?}");
+    }
+}
+
 /// The sequential errors of the peer at `ip`, while it is known.
 fn errors(repository: &PeerRepository, ip: IpAddr) -> Option<u32> {
     let peer = repository.get(ip)?;
