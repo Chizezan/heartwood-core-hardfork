@@ -206,6 +206,23 @@ fn host_version() -> Option<u32> {
     names.filter_map(version).max()
 }
 
+/// How a manager whose systemd has `version` starts a node again: the starts it may make within
+/// `StartLimitIntervalSec=`, and the lines of the pause before each. From 254 on the pause grows as
+/// the supervisor's does (1 s, 2 s, 4 s, up to 60 s). An older one ignores the two lines for that,
+/// with a warning, and its pause would stay at 1 s: it gets a pause of 5 s, as does a systemd that
+/// is not known. Either way a node that ends within a second or two of each start is given up after
+/// a quarter of an hour or more, as by the supervisor, and one that runs for longer each time is
+/// not: the interval has room for the longest pauses and runs of 2 s to 3 s.
+fn restarts(version: Option<u32>) -> (u32, &'static str) {
+    match version.is_some_and(|v| v >= 254) {
+        true => (
+            20,
+            "RestartSec=1s\nRestartSteps=6\nRestartMaxDelaySec=60s\n",
+        ),
+        false => (180, "RestartSec=5s\n"),
+    }
+}
+
 /// A word of an `ExecStart=` line: quoted where systemd would otherwise split it, and with the
 /// characters it expands (`%`, `$`) and the quotes escaped.
 fn word(text: &str) -> String {
@@ -362,10 +379,11 @@ fn render_with(
             exec.push_str(&word(&addresses.join(",")));
         }
     }
+    let (starts, pause) = restarts(version);
     let mut unit = format!(
         "[Unit]\nDescription=Heartwood {role} of {token} on {network}\n\
-         StartLimitIntervalSec=10\nStartLimitBurst=5\n{}\n[Service]\nType=exec\n\
-         ExecStart={}\nRestart=always\nKillSignal=SIGINT\nTimeoutStopSec=30\nUMask=0077\n\
+         StartLimitIntervalSec=1260\nStartLimitBurst={starts}\n{}\n[Service]\nType=exec\n\
+         ExecStart={}\nRestart=always\n{pause}KillSignal=SIGINT\nTimeoutStopSec=30\nUMask=0077\n\
          NoNewPrivileges=yes\nLimitNOFILE={}\nEnvironment=HEARTWOOD_SERVICE_MANAGER=systemd\n\
          Environment={UNIT_VARIABLE}=%n\nEnvironment={SCOPE_VARIABLE}={}\n",
         if user {

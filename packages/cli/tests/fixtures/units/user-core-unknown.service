@@ -1,12 +1,13 @@
 [Unit]
 Description=Heartwood core of node1 on devnet
-StartLimitIntervalSec=10
-StartLimitBurst=5
+StartLimitIntervalSec=1260
+StartLimitBurst=180
 
 [Service]
 Type=exec
 ExecStart=/usr/local/bin/heartwood core run --token=node1 --network=devnet
 Restart=always
+RestartSec=5s
 KillSignal=SIGINT
 TimeoutStopSec=30
 UMask=0077

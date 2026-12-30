@@ -269,8 +269,8 @@ fn a_unit_has_the_settings_the_plan_names_and_only_the_sandboxing_a_host_support
             "UMask=0077",
             "NoNewPrivileges=yes",
             "LimitNOFILE=65536",
-            "StartLimitIntervalSec=10",
-            "StartLimitBurst=5",
+            "StartLimitIntervalSec=1260",
+            "StartLimitBurst=20",
             "Environment=HEARTWOOD_SERVICE_MANAGER=systemd",
         ] {
             assert!(
@@ -306,6 +306,92 @@ fn a_unit_has_the_settings_the_plan_names_and_only_the_sandboxing_a_host_support
         system.contains("WantedBy=multi-user.target")
             && system.contains("After=network-online.target")
     );
+}
+
+/// When the manager gives up on a node whose every run lasts `run` seconds, in seconds from its
+/// first start, as systemd reads the restart settings of `unit`: the pause grows in `RestartSteps=`
+/// steps from `RestartSec=` to `RestartMaxDelaySec=`, and the start over `StartLimitBurst=` within
+/// `StartLimitIntervalSec=` of the first of them is refused. `None` when it never does.
+fn gives_up(unit: &str, run: f64) -> Option<f64> {
+    let value = |key: &str| {
+        let line = unit.lines().find_map(|l| l.strip_prefix(key));
+        line.map(|v| v.trim_end_matches('s').parse::<f64>().unwrap())
+    };
+    let (interval, burst) = (
+        value("StartLimitIntervalSec=").unwrap(),
+        value("StartLimitBurst=").unwrap(),
+    );
+    let pause = value("RestartSec=").unwrap_or(0.1);
+    let steps = value("RestartSteps=").unwrap_or(0.0);
+    let longest = value("RestartMaxDelaySec=").unwrap_or(pause);
+    let (mut now, mut window, mut starts, mut restarts) = (0.0, 0.0, 1.0, 0.0);
+    while now < 86_400.0 {
+        now += run
+            + match restarts < steps {
+                true => pause * (longest / pause).powf(restarts / steps),
+                false => longest,
+            };
+        restarts += 1.0;
+        if now - window > interval {
+            (window, starts) = (now, 0.0);
+        }
+        starts += 1.0;
+        if starts > burst {
+            return Some(now);
+        }
+    }
+    None
+}
+
+#[test]
+fn a_unit_pauses_before_a_restart_and_gives_up_only_after_a_quarter_of_an_hour() {
+    let root = scratch("restart");
+    for manager in [Manager::SystemdUser, Manager::SystemdSystem] {
+        let unit = |version| {
+            let relay = instance(&root, Role::Relay);
+            render_for(&relay, Role::Relay, manager, Path::new(BINARY), version).unwrap()
+        };
+        let lines = |text: &str, key: &str| -> Vec<String> {
+            let lines = text.lines().filter(|l| l.starts_with(key));
+            lines.map(str::to_owned).collect()
+        };
+        // From systemd 254 on the pause grows as the supervisor's does.
+        for version in [Some(254), Some(255), Some(259)] {
+            let text = unit(version);
+            assert_eq!(
+                lines(&text, "Restart"),
+                [
+                    "Restart=always",
+                    "RestartSec=1s",
+                    "RestartSteps=6",
+                    "RestartMaxDelaySec=60s"
+                ],
+                "{version:?}"
+            );
+        }
+        // An older systemd, and one that is not known, gets no line it would ignore.
+        for version in [None, Some(229), Some(253)] {
+            let text = unit(version);
+            assert_eq!(
+                lines(&text, "Restart"),
+                ["Restart=always", "RestartSec=5s"],
+                "{version:?}"
+            );
+        }
+        for version in [None, Some(253), Some(254)] {
+            let text = unit(version);
+            // A node that ends at once is started again for a quarter of an hour, not for ever.
+            for run in [0.0, 0.5, 1.0] {
+                let after = gives_up(&text, run).expect("the manager gives up");
+                assert!(
+                    (840.0..1300.0).contains(&after),
+                    "{version:?} {run}: {after}"
+                );
+            }
+            // One that runs for a while each time is never given up.
+            assert_eq!(gives_up(&text, 30.0), None, "{version:?}");
+        }
+    }
 }
 
 #[test]

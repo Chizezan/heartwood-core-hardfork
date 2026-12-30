@@ -1490,6 +1490,18 @@ need no mount namespace). The binary's path in `ExecStart` is the real file of t
 and after an upgrade that puts the binary somewhere else, install the unit again. A link you repoint
 later does not change a unit that is already written.
 
+**Restarts under a unit.** The manager starts a node that ended again after a pause. With systemd 254 or
+later the pause is 1 s at first and grows with each restart since you last started the unit, up to 60 s;
+with an older systemd it is always 5 s. The manager gives up, and the unit is `failed`, when more than 20
+starts (180 with an older systemd) fall within 21 minutes: a node that ends at once is given up after
+about 15 minutes. Starts by hand count too. When the cause is gone, run
+`systemctl --user reset-failed <unit>`, then `heartwood start <role>`; a start during a pause waits for
+the pause to end, so stop the node first to start it at once. The three restarts after which
+`heartwood update` undoes an update (section 17) take about 7 s of pauses, or 15 s with an older systemd.
+A unit written by an earlier version has no pause and is given up after five quick failures, in about a
+second. An update does not change it: run `service install` again with the options you used before, put
+the new file in place and run `systemctl --user daemon-reload`.
+
 **The unit's directories.** The unit names the instance's five directories as `HEARTWOOD_PATH_*`
 `Environment=` lines, as `service install` resolved them in your shell, with your `HEARTWOOD_PATH_*` and
 `XDG_*_HOME` values (section 4). The node under the unit therefore uses the same database, signing

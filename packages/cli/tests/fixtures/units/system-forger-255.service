@@ -1,7 +1,7 @@
 [Unit]
 Description=Heartwood forger of node1 on devnet
-StartLimitIntervalSec=10
-StartLimitBurst=5
+StartLimitIntervalSec=1260
+StartLimitBurst=20
 After=network-online.target
 Wants=network-online.target
 
@@ -9,6 +9,9 @@ Wants=network-online.target
 Type=exec
 ExecStart=/usr/local/bin/heartwood forger run --token=node1 --network=devnet
 Restart=always
+RestartSec=1s
+RestartSteps=6
+RestartMaxDelaySec=60s
 KillSignal=SIGINT
 TimeoutStopSec=30
 UMask=0077
