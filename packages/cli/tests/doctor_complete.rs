@@ -50,6 +50,28 @@ fn the_checks_not_in_this_release_are_built_to_report_skipped() {
     }
 }
 
+/// The two checks that judge the store's window, on a node that has no reader of it for the
+/// doctor: they come with a later release, whatever else could be read.
+#[test]
+fn the_checks_of_the_store_are_skipped_on_a_node_that_does_not_read_it() {
+    let (mut view, options) = (FakeView::new(), DoctorOptions::default());
+    view.reads_store = false;
+    for id in ["slots.missed", "clock.vs-chain"] {
+        let entry = ENTRIES.iter().find(|entry| entry.id == id).unwrap();
+        let input = CheckInput {
+            entry,
+            view: &view,
+            options: &options,
+        };
+        let findings = (entry.run)(&input);
+        assert_eq!(findings.len(), 1, "{id}");
+        assert_eq!(findings[0].status, Status::Skipped, "{id}");
+        assert_eq!(findings[0].advice.key, keys::SKIPPED_RELEASE, "{id}");
+        assert_eq!(Some(&findings[0].subject), entry.subjects.first(), "{id}");
+    }
+    assert!(view.store_calls.borrow().is_empty());
+}
+
 #[test]
 fn the_registry_walk_finds_a_case_for_every_declared_status() {
     let cases = doctor_cases::all();

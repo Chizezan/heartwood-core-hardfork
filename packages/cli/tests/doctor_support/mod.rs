@@ -87,6 +87,8 @@ pub struct FakeView {
     pub relay_config: Result<RelayFacts, Unknown>,
     pub forger_config: Result<ForgerFacts, Unknown>,
     pub floors: BTreeMap<(String, u32), Result<FloorFacts, Unknown>>,
+    /// Whether the node reads the store for the doctor.
+    pub reads_store: bool,
     /// The store window, whatever the usernames and start; each call's arguments are recorded.
     pub store_window: Result<StoreWindow, Unknown>,
     pub store_calls: RefCell<Vec<(Vec<String>, WindowStart)>>,
@@ -142,6 +144,7 @@ impl FakeView {
             relay_config: unset(Source::Config),
             forger_config: unset(Source::Config),
             floors: BTreeMap::new(),
+            reads_store: true,
             store_window: unset(Source::Store),
             store_calls: RefCell::default(),
             signing_record: unset(Source::SigningRecord),
@@ -253,6 +256,9 @@ impl View for FakeView {
     }
     fn floor(&self, version: &str, height: u32) -> Result<FloorFacts, Unknown> {
         keyed(&self.floors, &(version.to_owned(), height), Source::Config).cloned()
+    }
+    fn reads_store(&self) -> bool {
+        self.reads_store
     }
     fn store_window(&self, names: &[String], start: WindowStart) -> Result<StoreWindow, Unknown> {
         self.store_calls.borrow_mut().push((names.to_vec(), start));

@@ -189,6 +189,9 @@ impl NodeView for Recording<'_> {
     fn reads_api(&self) -> bool {
         self.inner.reads_api()
     }
+    fn reads_store(&self) -> bool {
+        self.inner.reads_store()
+    }
     fn relay(&self, relay: &Instance) -> Result<RelayFacts, NodeViewError> {
         self.calls.borrow_mut().push("relay");
         self.inner.relay(relay)

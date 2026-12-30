@@ -245,14 +245,15 @@ first and main source of peers, and treat a source as a hint list only.
   tunnel addresses only. The forger opens no port, so its host needs no inbound rule except SSH from your
   own addresses.
 - **Clocks.** NTP or chrony on every host; the forger refuses to sign a slot more than one slot from its
-  clock. `heartwood doctor` checks `clock.sync`; `clock.vs-chain` reads the node's store window, which a
-  running relay does not give the doctor, so on a relay it does not judge.
+  clock. `heartwood doctor` checks `clock.sync`; `clock.vs-chain` is not built yet (operating
+  guide, section 22), so the doctor always skips it.
 - **One operator, one validator's hosts.** The relay, the forger and the failover relays all work for one
   validator (operating guide, section 1).
 - **Watch.** `heartwood doctor` (also with `--json` for your own tooling) reports the process, peers,
   sync, slots, quorum, network, clock, disk, configuration, version and host checks; the disk checks matter
-  because a node's own log is bounded (rotated by date and at 25 MiB, with at most 10 rotated files and 100 MiB), and the database only grows. Missed slots
-  show in `slots.missed`.
+  because a node's own log is bounded (rotated by date and at 25 MiB, with at most 10 rotated files and 100 MiB), and the database only grows. The
+  doctor's `slots.missed` is not built yet and always skipped: see a validator's missed slots with the indexer's
+  `/search/missed-slots` and its `validator_identifier` ([indexer.md](spec/indexer.md), section 2.5).
 - **Upgrade before activation heights**, relays one at a time, the forger last (operating guide, section
   19). A node whose version is below a milestone's floor is cut off at that height.
 - **Reports.** Report a security problem privately, not in public (operating guide, section 21).

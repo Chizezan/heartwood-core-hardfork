@@ -3261,6 +3261,7 @@ reporting form, or by email to legal@mono-labs.org.
 | Item | State |
 | --- | --- |
 | Install script and packages | Not built: the first install is by hand, with the checks of section 3; later releases install with `heartwood update` (section 19) |
+| The doctor's checks `slots.missed` and `clock.vs-chain` | Not built: the node does not give the doctor the relay's store, so both are always skipped. The indexer's `/search/missed-slots` with `validator_identifier` lists a validator's missed slots; `clock.sync` checks the host's clock |
 | Automatic updates | None, by design: `heartwood update` runs only when you run it |
 | A command that registers or updates a validator's keys on the chain | Not built in the node: the wallet or SDK sends the transactions |
 | `network generate` without `--chain-only` | Not built ("not yet built"); `config publish` and `config node-key` make the instance files |

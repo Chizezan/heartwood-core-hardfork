@@ -46,7 +46,7 @@
         "warn": "The median is 100 to 499 ms early, or 2 s or more late.",
         "fail": "The median is 500 ms or more early.",
         "unknown": "Fewer than 10 blocks with a receipt line and a known slot, or a source could not be read.",
-        "skipped": "The relay does not run on this host."
+        "skipped": "The relay does not run on this host. In this release the check is always skipped: the node does not give the doctor the relay's store, and the check comes with a later release. Until then see clock.sync."
       },
       "advice": {
         "in-step": "Blocks reach this relay a median {median_ms} ms after their slot begins (over {blocks} blocks).",

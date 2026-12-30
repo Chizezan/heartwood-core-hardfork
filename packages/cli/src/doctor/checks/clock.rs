@@ -2,8 +2,8 @@
 //! the symptoms of a wrong clock in the logs.
 
 use crate::doctor::registry::CheckInput;
-use crate::doctor::report::{Basis, Fact, Finding, Status};
-use crate::doctor::seams::WindowStart;
+use crate::doctor::report::{Basis, Fact, Finding, Status, keys};
+use crate::doctor::seams::{Subject, WindowStart};
 
 use crate::doctor::sources::logs::{LineKind, LogEvent, source_of};
 use crate::doctor::sources::patterns::written;
@@ -60,8 +60,16 @@ fn median(mut values: Vec<i64>) -> Option<i64> {
 }
 
 /// The median of the time each block reached the relay minus its slot's start. The median, not the
-/// least: a peer can add a few false receipts, but not move the median of a window's blocks.
+/// least: a peer can add a few false receipts, but not move the median of a window's blocks. Comes
+/// with a later release on a node that reads no store for the doctor.
 pub fn vs_chain(input: &CheckInput<'_>) -> Vec<Finding> {
+    if !input.view.reads_store() {
+        return vec![Finding::skipped(
+            input.id(),
+            Subject::Relay,
+            keys::SKIPPED_RELEASE,
+        )];
+    }
     run(input, (Some(Role::Relay), Basis::Log), || {
         let log = input.view.log(Role::Relay)?;
         log.shows(Level::Info)?;

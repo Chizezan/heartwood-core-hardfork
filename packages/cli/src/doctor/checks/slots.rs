@@ -306,8 +306,15 @@ pub fn status(input: &CheckInput<'_>) -> Vec<Finding> {
     })
 }
 
-/// `slots.missed`.
+/// `slots.missed`: comes with a later release on a node that reads no store for the doctor.
 pub fn missed(input: &CheckInput<'_>) -> Vec<Finding> {
+    if !input.view.reads_store() {
+        return vec![Finding::skipped(
+            input.id(),
+            Subject::Forger,
+            keys::SKIPPED_RELEASE,
+        )];
+    }
     about(input, |out| {
         let view = input.view;
         let ours = ours(view, input.options);

@@ -542,6 +542,10 @@ pub trait View {
         version: &str,
         height: u32,
     ) -> Result<crate::doctor::seams::FloorFacts, Unknown>;
+    /// Whether the node reads the relay's store for the doctor (`NodeView::reads_store`).
+    fn reads_store(&self) -> bool {
+        true
+    }
     /// The relay's store from `start` on, with its tip and the missed rows of `usernames`.
     fn store_window(&self, names: &[String], start: WindowStart) -> Result<StoreWindow, Unknown>;
     /// The forger's signing record; `None` when there is none.
@@ -1125,6 +1129,10 @@ impl View for Gathered<'_> {
         });
         self.cells.floors.borrow_mut().insert(key, floor.clone());
         floor
+    }
+
+    fn reads_store(&self) -> bool {
+        self.world.node().reads_store()
     }
 
     fn store_window(&self, names: &[String], start: WindowStart) -> Result<StoreWindow, Unknown> {

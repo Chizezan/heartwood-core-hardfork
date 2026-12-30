@@ -417,3 +417,62 @@ fn doctor_warns_of_a_list_entry_that_matches_no_peer() {
     }
     assert_eq!(load("203.0.113.0/24").0, "refused");
 }
+
+/// The node gives the doctor no reader of the relay's store, so the two checks that judge its
+/// window say that they come with a later release, as the other checks that are not built do, and
+/// not that a source of the operator's node could not be read. Both roles run here.
+#[test]
+fn doctor_says_that_the_checks_of_the_store_come_with_a_later_release() {
+    use heartwood_cli::doctor::registry::CheckId;
+    use heartwood_cli::doctor::report::Status;
+    use heartwood_cli::doctor::{DoctorOptions, DoctorScope, HostWorld, render, run};
+    use serde_json::json;
+    use std::fs;
+
+    let node = Node::new("store-checks", "");
+    let network = json!({
+        "name": "devnet", "chainId": 1, "hrp": "tice",
+        "ports": {"api": 6003, "p2p": 6002, "indexer": 6004},
+        "epoch": "2026-01-01T00:00:00Z", "genesisHash": "06".repeat(32),
+    });
+    node.write("crypto/network.json", &network.to_string());
+    node.write(
+        "crypto/milestones.json",
+        r#"{"milestones":[{"height":1,"activeValidators":6,"blockTime":8}]}"#,
+    );
+    node.write("crypto/genesisBlock.json", "{}");
+    node.write("crypto/exceptions.json", "{}");
+    let instance = |role| {
+        let mut instance = node.instance(role);
+        instance.network = "devnet".into();
+        instance
+    };
+    let mut held = Vec::new();
+    for role in [Role::Relay, Role::Forger] {
+        let path = instance(role).lock_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, std::process::id().to_string()).unwrap();
+        let lock = fs::File::open(&path).unwrap();
+        lock.lock().unwrap();
+        held.push(lock);
+    }
+    let view = node.view();
+    let scope = DoctorScope::of(&instance(Role::Relay), None, None);
+    let world = HostWorld::new(&scope, &view);
+    let ids = ["slots.missed", "clock.vs-chain"];
+    let options = DoctorOptions {
+        checks: ids.map(|id| CheckId::parse(id).unwrap()).to_vec(),
+        validators: vec!["exampleval".into()],
+        ..DoctorOptions::default()
+    };
+    let report = run(&world, &scope, &options);
+    let shown = render::render_text(&report, false);
+    for id in ids {
+        let mut of = report.findings.iter().filter(|f| f.id.as_str() == id);
+        let finding = of.next().unwrap();
+        assert_eq!(finding.status, Status::Skipped, "{shown}");
+        assert_eq!(finding.advice.key, "skipped-release", "{shown}");
+        assert!(of.next().is_none(), "{shown}");
+    }
+    assert!(!shown.contains("could not read"), "{shown}");
+}

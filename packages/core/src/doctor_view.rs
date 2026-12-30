@@ -302,6 +302,10 @@ impl NodeView for CoreNodeView {
         })
     }
 
+    fn reads_store(&self) -> bool {
+        false
+    }
+
     fn store_window(
         &self,
         relay: &Instance,

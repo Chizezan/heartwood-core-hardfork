@@ -79,7 +79,7 @@
         "warn": "One or two slots missed in the last 5 rounds; 1% or more missed over the window (with 100 or more of our slots); or one block the forger logged as forged that the chain holds with another generator or not at all.",
         "fail": "Our last 2 slots both missed; 3 or more missed in the last 5 rounds; or two or more blocks the forger logged as forged that the chain does not hold as ours.",
         "unknown": "The relay's store (read only while the relay runs) or the chain definition cannot be read, the store's row cap cut the window, or no validator of ours is known. The store is read from its own tip, so the relay's API may be off; it is read for at most the latest 4,900 blocks, so a longer window is judged on those.",
-        "skipped": "No forger runs on this host."
+        "skipped": "No forger runs on this host. In this release the check is always skipped: the node does not give the doctor the relay's store, and the check comes with a later release. Until then the indexer lists the missed slots of a validator: its route /search/missed-slots with validator_identifier."
       },
       "advice": {
         "none": "No slot missed in the window ({slots} of our slots checked).{percentage}",
