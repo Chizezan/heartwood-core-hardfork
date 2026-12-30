@@ -1527,6 +1527,9 @@ runs twice:
 | `heartwood restart relay` | `systemctl --user restart <unit>`; a node that does not run is refused, as without a unit | the same rule as `start` |
 | `heartwood log relay` | `journalctl --user -u <unit> -n N`, followed unless `--no-follow` | `journalctl -u <unit>` when this account may read the system journal (root, or a member of `systemd-journal`, `adm` or `wheel`); otherwise the command is given |
 
+`restart all` and `update` start a role that runs under the supervisor there again, whatever unit file is
+installed.
+
 Each command it runs is printed first, as `ran: systemctl --user stop heartwood-testnet-relay.service`,
 then its result (`started heartwood-testnet-relay (pid N, systemd)`). `systemctl` and `journalctl` are
 found on `PATH`. Heartwood never calls `sudo`.
@@ -2019,7 +2022,7 @@ supervisor's state file in `<data>/run`, a service manager's record or an instal
 | `heartwood status` or `heartwood status all` | One row per known role, or one stopped relay row when no role is known; `--json` prints the rows as JSON |
 | `heartwood stop all` | Stops the forgers first, then the indexers, then the relays and cores, each confirmed by its locks being released. Roles already stopped are named and left; with nothing known it says `nothing to stop: no role is known here` |
 | `heartwood start all` | Starts the known stopped relay or core of each token, waits until it is in sync (`--sync-timeout`, default `10m`), then starts its indexers (or an indexer in place of its token's relay or core, when it ran last). **It starts a forger, or a core (which forges), only when `--forger` is given**; without it it says `forger not started: <name>: pass --forger to start it`, after the `started` line of the relay and before the wait for its sync. `--no-wait` skips the sync wait and is refused together with `--forger`. With nothing known it says ``nothing to start: no role is known here; start it the first time with `heartwood relay start` ``. `--sync-timeout` is at most `168h` |
-| `heartwood restart all` | Restarts only the roles that run now, in the order of an upgrade: forgers stopped first, then indexers, then relays and cores; relays and cores started again, their sync waited for, then indexers and forgers. A role it finds already stopped when it comes to stop it (stopped by another hand meanwhile) is not started |
+| `heartwood restart all` | Restarts only the roles that run now, in the order of an upgrade: forgers stopped first, then indexers, then relays and cores; relays and cores started again, their sync waited for, then indexers and forgers. A role it finds already stopped when it comes to stop it (stopped by another hand meanwhile) is not started, nor is one whose `stop` is typed later in the run (`not started: a stop of <name> was asked for during this run`). A role that you start yourself meanwhile is left running (`left running: <name> was started by another hand during this run`) |
 | `heartwood log all` | Refused: name one role |
 
 **Why the forger rule.** A leftover state file is enough to make a forger known, and the usual
@@ -2034,7 +2037,7 @@ validator use `--restart-<role>`, which selects running roles only. A relay that
 within `--sync-timeout` leaves its forgers stopped and the command exits with status 1
 (`<name> not synced after 10m (...): no forger was started`); a wait that no forger follows says the
 same without the last words. A relay under the supervisor that its supervisor gives up on during the
-wait (the role is `errored`) ends the wait at its next look, with the reason of a failed start
+wait (the role is `errored`, or its node was started again three times) ends the wait at its next look, with the reason of a failed start
 (`<name>: it exited at its start (exit status: N): <the last line of its error log>`). A relay that serves no API (a relay profile without `heartwood-api`) can
 never be read for its sync, nor can one whose API is bound to an address that is not loopback (a
 `host` set to a private address: these commands read the API on loopback only): the wait fails at
@@ -2072,7 +2075,8 @@ start the forger.
   service manager's record, for instance after you moved it from a unit to the supervisor) is started
   with the plain command `heartwood forger start` would run, `<this program> forger run --token T
   --network N`, and the `--passphrase-file` you give; a forger with a unit file installed is started
-  through the unit.
+  through the unit, unless it runs under the supervisor when the command begins: then it is started
+  there again.
 - **A forger unit that wants a stopped relay.** The forger's unit has `Wants=` on the relay's unit,
   so `systemctl start` of the forger also starts a stopped relay, and does not wait for its sync. A
   run that would start such a forger while that relay does not run, and does not start the relay
@@ -2234,8 +2238,9 @@ with 1 when no instance runs.
 - A hangup signal is ignored, so closing your terminal does not stop a started node.
 
 The node and its supervisor keep small files in `<data>/run`: `<role>.lock`, `<role>.pid`,
-`<role>.supervisor.lock`, `<role>.state.json`, and `<role>.manager.json` for a node started under a
-systemd unit (section 14). The directory has mode 700; the tools refuse it if it is a symbolic link, or
+`<role>.supervisor.lock`, `<role>.state.json`, `<role>.stop.json` (left by a typed `stop`, so that a
+`restart all`, `start all` or `update` running at that moment does not start the role again; it holds
+back no later start), and `<role>.manager.json` for a node started under a systemd unit (section 14). The directory has mode 700; the tools refuse it if it is a symbolic link, or
 if its owner is neither the user the command runs as nor root, and the same for each file in it.
 This holds for `stop`, `kill` and `restart` too, so a command run as root never signals a process or
 runs a command line that another account's run directory names; run the command as the node's user.
@@ -2702,10 +2707,12 @@ recorded) is the file replaced. Where `/proc` is mounted with `hidepid=2`, a nod
 shows none of its `/proc` files to its user: it is judged by its supervisor, or, under its systemd
 unit, by the unit's manager (`systemctl show --property=MainPID,ExecMainStartTimestampMonotonic`:
 the unit's main process is the started node, and it started after the replacement). A stop that fails ends the update before the binary is replaced. A role
-that another hand stopped meanwhile is not started. A relay that is not in sync within
+that another hand stopped meanwhile is not started, nor is one whose `stop` you type later in the
+update, its undo included. A role that you start yourself meanwhile is left running and does not undo
+the update; when it may run the earlier file, the update says so. A relay that is not in sync within
 `--sync-timeout` leaves its forger stopped, and the exit status is 1. A relay that the update
-started and that its supervisor gives up on during that wait (or whose unit fails, or keeps
-starting its node again) is a failed start: the update is
+started and that its supervisor gives up on or keeps starting again during that wait (or whose unit
+does) is a failed start: the update is
 undone (the earlier binary is put back and the roles are started on it), as for a relay that does
 not come up on the new binary. Under `left stopped:` the updater prints the command to start each
 affected forger once its relay is synced. From the first stop to the last start the updater of this
