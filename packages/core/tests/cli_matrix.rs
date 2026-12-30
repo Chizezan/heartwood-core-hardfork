@@ -277,6 +277,9 @@ impl Home {
         let mut on_path = bin.into_os_string();
         on_path.push(":");
         on_path.push(path);
+        // In a login session, also when the tests themselves run in a service (a build server's).
+        let session = fake.join("session.cgroup");
+        fs::write(&session, "0::/user.slice/user-1000.slice/session-1.scope\n").unwrap();
         self.env = vec![
             ("PATH", on_path),
             ("FAKE_SYSTEMD", fake.clone().into()),
@@ -285,6 +288,7 @@ impl Home {
                 "DBUS_SESSION_BUS_ADDRESS",
                 "unix:path=/nonexistent/bus".into(),
             ),
+            ("HEARTWOOD_TEST_CGROUP", session.into()),
         ];
         fake
     }
