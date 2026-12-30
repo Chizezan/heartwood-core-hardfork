@@ -230,6 +230,11 @@ pub trait Lifecycle {
     /// Start `instance` as a daemon with the command line it last ran; its row once started.
     fn start(&self, instance: &Instance) -> Result<StatusRow, ProcessError>;
 
+    /// The undo of an update begins: each later start is of a role that this run stopped, and a
+    /// unit's start that its start limit refuses is made once more after a reset
+    /// ([`crate::systemctl::UnitNode::start_again`]). Nothing by default.
+    fn undoing(&self) {}
+
     /// Whether the relay or core `instance` is synced; `Err` when it cannot be read (yet).
     fn synced(&self, instance: &Instance) -> Result<bool, String>;
 

@@ -2060,7 +2060,10 @@ fn an_update_restarts_a_node_hidden_where_proc_is_mounted_hidepid() {
 /// reported a second after boot (before any replacement), a `crashing` file makes every look at
 /// the unit's state count one more restart, as for a node the manager starts again and again, and a
 /// `reload` file makes the manager say that the unit's files changed since it read them
-/// (`NeedDaemonReload=yes`). A `given-up` file makes the unit `failed`.
+/// (`NeedDaemonReload=yes`). A `given-up` file makes the unit `failed`. A start beyond the unit's own
+/// `StartLimitBurst=` within its `StartLimitIntervalSec=` is refused and makes it `failed`, until
+/// `reset-failed`, which a `no-reset` file keeps from giving the starts back; a unit with no
+/// `RestartSec=` whose node ends at once is started again until then.
 const UNIT_STAND_IN: &str = r#"#!/bin/sh
 dir="$FAKE_SYSTEMD"
 echo "systemctl $*" >> "$dir/calls.log"
@@ -2080,8 +2083,21 @@ stop() {
   rm -f "$dir/$unit.pid"
   pid=
 }
+limit() { sed -n "s/^StartLimit$1=//p" "$XDG_CONFIG_HOME/systemd/user/$unit"; }
+room() {
+  now=$(python3 -c 'import time; print(time.monotonic_ns() // 1000)')
+  since=$((now - $(limit IntervalSec) * 1000000))
+  used=$(awk -v since="$since" '$1 > since' "$dir/$unit.starts" 2>/dev/null | wc -l)
+  [ "$used" -lt "$(limit Burst)" ] && echo "$now" >> "$dir/$unit.starts"
+}
 run() {
   file="$XDG_CONFIG_HOME/systemd/user/$unit"
+  if ! room; then
+    touch "$dir/$unit.failed"
+    echo "Job for $unit failed: start of the service was attempted too often" >&2
+    return 1
+  fi
+  rm -f "$dir/$unit.failed"
   python3 -c 'import time; print(time.monotonic_ns() // 1000)' > "$dir/$unit.at"
   sed -n 's/^Environment=//p' "$file" | sed 's/^"\(.*\)"$/\1/' | sed "s/%n/$unit/" > "$dir/$unit.env"
   (
@@ -2096,10 +2112,20 @@ run() {
   pid=$!
 }
 case "$verb" in
-  start) alive || run ;;
-  restart) stop; run ;;
+  start)
+    alive || run || exit 1
+    # A unit with no pause between its starts uses them up in about a second when its node ends at once.
+    if ! grep -q '^RestartSec=' "$XDG_CONFIG_HOME/systemd/user/$unit"; then
+      sleep 0.2
+      while ! alive; do run 2>/dev/null || break; sleep 0.1; done
+    fi ;;
+  restart) stop; run || exit 1 ;;
+  reset-failed) rm -f "$dir/$unit.failed"; [ -f "$dir/no-reset" ] || rm -f "$dir/$unit.starts" ;;
   stop) stop ;;
-  is-active) if alive; then echo active; else echo inactive; exit 3; fi ;;
+  is-active)
+    if alive; then echo active; exit 0; fi
+    if [ -f "$dir/$unit.failed" ]; then echo failed; else echo inactive; fi
+    exit 3 ;;
   show)
     case "$*" in
       *--property=MainPID,ExecMainStartTimestampMonotonic*)
@@ -2355,6 +2381,121 @@ fn a_relay_its_unit_keeps_starting_again_during_the_sync_wait_of_an_update_is_un
     // Far from the timeout, also where hashing the test build's binaries takes most of a minute.
     assert!(took < 300_000, "{took} ms");
     assert_eq!(home.inode(&home.bin()), old);
+}
+
+/// The new binary ends at once, so the update is undone, and the unit's start limit refuses the
+/// relay's start on the earlier binary: for a unit of an earlier version the failed starts have used
+/// up the limit, for one of this version starts made before the update have. The undo runs
+/// `systemctl reset-failed` once and starts the unit once more, and the forger follows. A manager
+/// that refuses that start too is not asked again, and both roles are named as left stopped. A
+/// start that is no undo resets nothing.
+#[test]
+fn an_undone_update_starts_a_unit_again_that_its_start_limit_refuses_and_asks_only_once() {
+    use std::sync::atomic::Ordering;
+    let relay = "heartwood-testnet-relay.service";
+    let earlier = "StartLimitIntervalSec=10\nStartLimitBurst=5\n";
+    for version in ["earlier", "this"] {
+        let home = Home::new(&format!("start-limit-{version}"));
+        home.good_release();
+        let pass = home.sealed_node_key();
+        home.sealed_forger_key(&pass);
+        let synced = relay_api_in_sync_when(&home);
+        synced.store(true, Ordering::SeqCst);
+        install_relay_unit(&home, &pass);
+        let install = ["service", "install", "--role", "forger"];
+        let file = ["--network", "testnet", "--passphrase-file", &pass];
+        ok(&home.run(&[&install[..], &file].concat()));
+        let config = home.dir.join("config/systemd/user");
+        let text_of = |unit: &str| fs::read_to_string(config.join(unit)).unwrap();
+        if version == "earlier" {
+            for unit in [relay, "heartwood-testnet-forger.service"] {
+                let lines = text_of(unit);
+                let lines = lines
+                    .lines()
+                    .filter(|l| !l.starts_with("Restart") || *l == "Restart=always");
+                let lines = lines.map(|l| match l.split_once('=') {
+                    Some(("StartLimitIntervalSec", _)) => "StartLimitIntervalSec=10",
+                    Some(("StartLimitBurst", _)) => "StartLimitBurst=5",
+                    _ => l,
+                });
+                let old = lines.collect::<Vec<_>>().join("\n") + "\n";
+                assert!(
+                    old.contains(earlier) && !old.contains("RestartSec"),
+                    "{old}"
+                );
+                fs::write(config.join(unit), old).unwrap();
+            }
+        }
+        let units = unit_stand_in(&home);
+        let _roles = UnitRoles(&home, &units);
+        let net = ["--network", "testnet"];
+        for role in ["relay", "forger"] {
+            let start = home.command(&[&[role, "start", "-q"][..], &net].concat());
+            ok(&under_units(start, &units).output().unwrap());
+        }
+        // The starts the unit has made in its interval, all but one of those it may make.
+        let use_up = || {
+            let burst = text_of(relay);
+            let burst = burst
+                .lines()
+                .find_map(|l| l.strip_prefix("StartLimitBurst="));
+            let at = fs::read_to_string(units.join(format!("{relay}.at"))).unwrap();
+            let used = at.repeat(burst.unwrap().parse::<usize>().unwrap() - 1);
+            fs::write(units.join(format!("{relay}.starts")), used).unwrap();
+        };
+        if version == "this" {
+            use_up();
+        }
+        let log = units.join("calls.log");
+        let old = home.inode(&home.bin());
+        let updated = || {
+            fs::write(&log, "").unwrap();
+            let update = home.updater(&["--yes", "--restart", "--sync-timeout", "60s"]);
+            let out = under_units(update, &units).output().unwrap();
+            let calls = fs::read_to_string(&log).unwrap();
+            refused(&out, 1, "rolled back to the previous binary");
+            assert_eq!(home.inode(&home.bin()), old, "{version}");
+            let count = |verb: &str| {
+                calls
+                    .matches(&format!("systemctl --user {verb} {relay}\n"))
+                    .count()
+            };
+            // Of the update, of the undo, and of the undo again after the reset.
+            assert_eq!(
+                (count("reset-failed"), count("start")),
+                (1, 3),
+                "{version}: {calls}"
+            );
+            assert_eq!(
+                calls.matches("reset-failed").count(),
+                1,
+                "{version}: {calls}"
+            );
+            format!("{}\n{}", text(&out.stdout), text(&out.stderr))
+        };
+        let said = updated();
+        assert!(!said.contains("left stopped"), "{version}: {said}");
+        for role in ["relay", "forger"] {
+            assert_eq!(home.status(role), "online (systemd)", "{version}: {said}");
+        }
+        if version == "earlier" {
+            continue;
+        }
+        use_up();
+        fs::write(units.join("no-reset"), "").unwrap();
+        let said = updated();
+        let both = "left stopped: heartwood-testnet-forger, heartwood-testnet-relay";
+        assert!(said.contains(both), "{said}");
+        // The unit is given up: neither its own start nor `start all` resets it.
+        fs::write(&log, "").unwrap();
+        for words in [["relay", "start"], ["start", "all"]] {
+            let start = home.command(&[&words[..], &net].concat());
+            let out = under_units(start, &units).output().unwrap();
+            refused(&out, 1, "failed: exit status: 1");
+        }
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(!calls.contains("reset-failed"), "{calls}");
+    }
 }
 
 /// A role that runs under the supervisor starts again there, also when `service install` has

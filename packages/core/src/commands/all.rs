@@ -3,7 +3,7 @@
 //! rule are [`heartwood_cli::lifecycle`]'s; this module holds the flags and the process
 //! operations of this binary (each start checked as the role's own start checks it).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -131,6 +131,8 @@ pub(crate) struct Ops {
     pub(crate) marks: StopMarks,
     /// The names of the roles that ran under the supervisor when their start was checked.
     pub(crate) supervised: RefCell<BTreeSet<String>>,
+    /// Whether the run undoes an update ([`Lifecycle::undoing`]).
+    pub(crate) undoing: Cell<bool>,
 }
 
 impl Ops {
@@ -238,13 +240,21 @@ impl Lifecycle for Ops {
         };
         super::core::refuse_running(instance, others)?;
         if let Some(unit) = self.unit(instance)? {
-            let pid = unit.start(instance, &mut |line| say(self.quiet, line))?;
+            let mut out = |line: String| say(self.quiet, line);
+            let pid = match self.undoing.get() {
+                true => unit.start_again(instance, &mut out)?,
+                false => unit.start(instance, &mut out)?,
+            };
             let mut row = process::status(instance)?;
             row.pid = pid.or(row.pid);
             return Ok(row);
         }
         process::start(instance, &self.argv(instance)?, &Vec::new(), true)?;
         process::confirm_start(instance)
+    }
+
+    fn undoing(&self) {
+        self.undoing.set(true);
     }
 
     fn synced(&self, instance: &Instance) -> Result<bool, String> {

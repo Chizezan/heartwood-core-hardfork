@@ -28,7 +28,8 @@
 //!   stopped by an undo, and a file it runs that is not the new one, or cannot be told, is said.
 //! - **Rollback.** A failed start undoes the replacement when safe and restores only the roles
 //!   this run stopped. A forger starts only once its relay is
-//!   synced again. A rollback (`update --rollback`) keeps the binary it replaces, so that this
+//!   synced again. A unit whose start limit refuses its start is reset and started once more
+//!   ([`Lifecycle::undoing`]). A rollback (`update --rollback`) keeps the binary it replaces, so that this
 //!   undoing puts it back, and the roles that ran before run again on it.
 
 use std::ffi::OsString;
@@ -417,6 +418,7 @@ pub fn execute(
         say("put the previous binary back".to_owned());
         reason.push_str(": rolled back to the previous binary");
     }
+    roles.undoing();
     // A stopped service requested only for the new release must stay down. Continue
     // restoring other profiles even when one relay cannot come up or sync.
     for step in tail {
