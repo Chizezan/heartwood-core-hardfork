@@ -10,7 +10,9 @@ use heartwood_cli::config::ConfigError;
 use heartwood_cli::config_forger;
 use heartwood_cli::instance::{Instance, InstanceFlags};
 use heartwood_cli::process::RunningForger;
-use heartwood_cli::service::{Manager, RunOptions, install_text_with, shell_word, uninstall_text};
+use heartwood_cli::service::{
+    Manager, RunOptions, ServiceError, install_text_with, shell_word, uninstall_text,
+};
 use heartwood_forger::first_start::NEVER_SIGNED_RISK;
 use heartwood_forger::forger_service::uses_records_by_validator;
 use heartwood_forger::signing_record_by_validator::record_path;
@@ -54,7 +56,8 @@ pub struct ServiceInstall {
     /// is not read here.
     #[arg(long = "passphrase-file")]
     pub passphrase_file: Option<PathBuf>,
-    /// For a forger unit, assert that the named validators have never signed on this chain.
+    /// For the unit of a forger, or of a core whose app.json lists one, assert that the named
+    /// validators have never signed on this chain.
     /// With no addresses, this covers every validator the forger holds.
     #[arg(long, value_name = "ADDRESS", num_args = 0.., value_delimiter = ',')]
     pub never_signed: Option<Vec<String>>,
@@ -69,14 +72,17 @@ pub fn run(command: ServiceCommand) -> ExitCode {
         ServiceCommand::Install(install) => {
             let f = &install.service;
             super::on_instance(f.role, &f.instance, |instance| {
-                if f.role == Role::Forger {
-                    if let Ok(Some(RunningForger::Manual)) = RunningForger::find(instance) {
-                        let stop = RunningForger::stop_command(instance);
-                        eprintln!(
-                            "{} was started by hand. Run `{stop}` before enabling or starting the service.",
-                            instance.name()
-                        );
-                    }
+                if f.role == Role::Forger
+                    && let Ok(Some(RunningForger::Manual)) = RunningForger::find(instance)
+                {
+                    let stop = RunningForger::stop_command(instance);
+                    eprintln!(
+                        "{} was started by hand. Run `{stop}` before enabling or starting the service.",
+                        instance.name()
+                    );
+                }
+                // The core role decides as `core run` does: by the profile of its app.json.
+                if f.role == Role::Forger || f.role == Role::Core && super::core_forges(instance) {
                     if let Some(named) = &install.never_signed {
                         if let Some(warning) = check_never_signed(instance, named)? {
                             eprintln!(
@@ -93,6 +99,8 @@ pub fn run(command: ServiceCommand) -> ExitCode {
                             ),
                         }
                     }
+                } else if install.never_signed.is_some() {
+                    return Err(ServiceError::NeverSigned.to_string());
                 }
                 let text = install_text_with(
                     instance,
@@ -210,8 +218,8 @@ fn first_start_warning(
     }
     let addresses = missing.join(",");
     let mut command = format!(
-        "heartwood service install --role forger --token {} --network {}",
-        instance.token, instance.network,
+        "heartwood service install --role {} --token {} --network {}",
+        install.service.role, instance.token, instance.network,
     );
     if install.service.system {
         command.push_str(" --system");

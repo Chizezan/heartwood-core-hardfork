@@ -478,6 +478,123 @@ fn install_persists_the_assertion_and_warns_only_about_missing_records() {
     assert!(!out.join("unit-devnet-relay.service").exists());
 }
 
+/// A core whose profile lists the forger signs as a forger does: a validator with no signing record
+/// is named when its unit is written, with the command that says it never signed, and the unit
+/// takes `--never-signed` under the forger's checks. A core whose profile lists none, a relay and an
+/// indexer get no warning and no such flag.
+#[test]
+fn a_core_that_runs_a_forger_is_warned_of_missing_records_and_takes_the_assertion() {
+    use heartwood_forger::first_start::NEVER_SIGNED_RISK;
+    use heartwood_forger::signing_record_by_validator::record_path;
+    use heartwood_primitives::{Address, Hrp};
+    use serde_json::json;
+
+    let node = Node::new("core-never-signed");
+    let (config, data) = (node.root.join("config"), node.root.join("data"));
+    let out = node.root.join("unit files");
+    let instance = ["--token", "unit", "--network", "devnet"];
+    let published = node.run(&[&["config", "publish"][..], &instance].concat());
+    assert!(published.status.success(), "{}", text(&published.stderr));
+    let app = config.join("app.json");
+    let with_forger = fs::read_to_string(&app).unwrap();
+    let crypto = config.join("crypto");
+    fs::create_dir(&crypto).unwrap();
+    for (name, body) in [
+        (
+            "network.json",
+            r#"{"name":"devnet","chainId":1,"hrp":"tice","epoch":"2026-01-01T00:00:00Z"}"#,
+        ),
+        (
+            "milestones.json",
+            r#"{"milestones":[{"height":1,"activeValidators":6,"blockTime":8,"finality.roundsBySlot":true}]}"#,
+        ),
+        ("genesisBlock.json", "{}"),
+        ("exceptions.json", "{}"),
+    ] {
+        fs::write(crypto.join(name), body).unwrap();
+    }
+    let (a, b) = (Address::from_bytes([4; 32]), Address::from_bytes([5; 32]));
+    let (first, second) = (a.to_text(Hrp::Tice), b.to_text(Hrp::Tice));
+    let held = |address: &str, id: &str| json!({"address": address, "consensus": {"keystore": "unused.key", "keyId": id.repeat(32)}});
+    let keys = config.join("validators.json");
+    let validators = [held(&first, "04"), held(&second, "05")];
+    let document = json!({"format": "heartwood-validator-keys/1", "validators": validators});
+    fs::write(&keys, document.to_string()).unwrap();
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o600)).unwrap();
+    let record = record_path(&data, &b);
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    fs::write(&record, []).unwrap();
+
+    let install = |role: &str, more: &[&str]| {
+        let head = ["service", "install", "--role", role];
+        let dir = ["--out", out.to_str().unwrap()];
+        node.run(&[&head[..], &instance, &dir, more].concat())
+    };
+    let unit = |role: &str| out.join(format!("unit-devnet-{role}.service"));
+    let missing = format!("missing signing records for {first}.");
+    let command = format!(
+        "heartwood service install --role core --token unit --network devnet --out '{}' --never-signed {first}",
+        out.display()
+    );
+    let warned = |said: &Output| {
+        let stderr = text(&said.stderr);
+        assert!(said.status.success(), "{stderr}");
+        assert!(stderr.contains(&missing), "{stderr:?}");
+        assert!(stderr.contains(&command), "{stderr:?}");
+    };
+    let plain = install("core", &[]);
+    warned(&plain);
+    let written = fs::read_to_string(unit("core")).unwrap();
+    assert!(!written.contains("--never-signed"), "{written}");
+    warned(&install("core", &["--dry-run"]));
+
+    // The assertion the warning gives: taken, with the risk said, and in the unit's command.
+    let asserted = install("core", &["--never-signed", &first]);
+    let stderr = text(&asserted.stderr);
+    assert!(asserted.status.success(), "{stderr}");
+    assert_eq!(stderr.trim(), format!("Warning: {NEVER_SIGNED_RISK}"));
+    let written = fs::read_to_string(unit("core")).unwrap();
+    let ends = format!(" core run --token=unit --network=devnet --never-signed {first}");
+    let line = written.lines().find(|line| line.starts_with("ExecStart="));
+    assert!(line.unwrap().ends_with(&ends), "{written}");
+
+    // An address this core does not hold is refused, and the unit stays as it was.
+    let stranger = Address::from_bytes([6; 32]).to_text(Hrp::Tice);
+    let refused = install("core", &["--never-signed", &stranger]);
+    assert!(!refused.status.success());
+    assert!(text(&refused.stderr).contains(&stranger));
+    assert_eq!(fs::read_to_string(unit("core")).unwrap(), written);
+
+    // A profile that does not read counts as one that lists the forger.
+    fs::write(&app, "{").unwrap();
+    warned(&install("core", &[]));
+
+    // No forger in the core's profile: nothing to warn of, and nothing to assert.
+    let mut without: serde_json::Value = serde_json::from_str(&with_forger).unwrap();
+    let plugins = without["core"]["plugins"].as_array_mut().unwrap();
+    plugins.retain(|plugin| plugin["package"] != "heartwood-forger");
+    fs::write(&app, without.to_string()).unwrap();
+    for role in ["core", "relay", "indexer"] {
+        let plain = install(role, &[]);
+        assert!(plain.status.success(), "{role}: {}", text(&plain.stderr));
+        assert_eq!(text(&plain.stderr), "", "{role}");
+        let written = fs::read_to_string(unit(role)).unwrap();
+        for more in [&["--never-signed"][..], &["--never-signed", &first]] {
+            let refused = install(role, more);
+            let stderr = text(&refused.stderr);
+            assert!(!refused.status.success(), "{role}");
+            assert!(stderr.contains("--role core"), "{role}: {stderr}");
+            assert_eq!(fs::read_to_string(unit(role)).unwrap(), written, "{role}");
+        }
+    }
+    // With a record of each validator there is nothing to warn of.
+    fs::write(&app, &with_forger).unwrap();
+    fs::write(record_path(&data, &a), []).unwrap();
+    let plain = install("core", &[]);
+    assert!(plain.status.success());
+    assert_eq!(text(&plain.stderr), "");
+}
+
 #[cfg(feature = "devnet")]
 #[test]
 #[ignore = "integration"]

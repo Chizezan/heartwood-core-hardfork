@@ -114,8 +114,12 @@ pub enum ServiceError {
         /// Why it is refused.
         why: String,
     },
-    /// The first-signature assertion is only available for a forger.
-    #[error("--never-signed requires --role forger and valid validator addresses")]
+    /// The first-signature assertion is only available for a role that runs a forger. Whether a core
+    /// does is in its `app.json`, which the caller reads.
+    #[error(
+        "--never-signed requires --role forger, or --role core with a forger in its app.json, and \
+         valid validator addresses"
+    )]
     NeverSigned,
     /// `service uninstall` of a unit that is enabled or whose node runs: the file is kept.
     #[error(
@@ -390,7 +394,7 @@ fn render_with(
     }
     if let Some(addresses) = options.never_signed {
         use heartwood_primitives::address::{Address, Hrp};
-        if role != Role::Forger
+        if !matches!(role, Role::Forger | Role::Core)
             || addresses.iter().any(|text| {
                 [Hrp::Ice, Hrp::Tice]
                     .into_iter()
