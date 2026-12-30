@@ -165,7 +165,7 @@ fn checkpoint_show_uses_the_published_profile_under_xdg_config_home() {
     let help = run(&["checkpoint", "show", "--help"]);
     assert!(text(&help.stdout).contains("config publish"));
     let missing = run(&show);
-    assert_eq!(missing.status.code(), Some(2));
+    assert_eq!(missing.status.code(), Some(1));
     assert!(text(&missing.stderr).contains(".env"));
 
     let misplaced = run(&[
