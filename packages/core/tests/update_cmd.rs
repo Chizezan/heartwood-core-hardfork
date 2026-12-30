@@ -796,6 +796,163 @@ fn a_run_that_cannot_read_the_channel_record_says_that_the_dates_were_not_compar
 }
 
 #[test]
+fn a_run_keeps_the_later_date_that_another_run_noted_meanwhile() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let home = Home::new("later-date");
+    home.good_release();
+    let mut made = fs::DirBuilder::new();
+    made.recursive(true)
+        .mode(0o700)
+        .create(home.update_dir())
+        .unwrap();
+    let seen = home.update_dir().join("channel-seen.json");
+    let later = format!(r#"{{"issued": {{"testnet": "{}"}}}}"#, utc(now() - 3600));
+    for args in [&["--check"][..], &[][..]] {
+        // The run reads an empty record from a pipe; the later date is in place before it ends.
+        let _ = fs::remove_file(&seen);
+        assert!(
+            Command::new("mkfifo")
+                .arg(&seen)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut run = home.updater(args);
+        let run = run.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut run = run.spawn().unwrap();
+        const NONBLOCK: i32 = 0o4000;
+        let mut open = fs::OpenOptions::new();
+        let open = open.write(true).custom_flags(NONBLOCK);
+        let mut pipe = None;
+        for _ in 0..1200 {
+            pipe = open.open(&seen).ok();
+            if pipe.is_some() || run.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut pipe = pipe.expect("the run reads the record");
+        let next = home.dir.join("next.json");
+        fs::write(&next, &later).unwrap();
+        fs::rename(&next, &seen).unwrap();
+        pipe.write_all(br#"{"issued": {}}"#).unwrap();
+        drop(pipe);
+        let out = run.wait_with_output().unwrap();
+        match args.is_empty() {
+            true => refused(&out, 1, "no release stamp"),
+            false => assert!(ok(&out).contains("update available")),
+        }
+        assert_eq!(fs::read_to_string(&seen).unwrap(), later, "{args:?}");
+    }
+}
+
+/// The lock of the channel record in the update directory of `home`, held until it is dropped.
+fn hold_channel_record(home: &Home) -> fs::File {
+    let mut made = fs::DirBuilder::new();
+    made.recursive(true)
+        .mode(0o700)
+        .create(home.update_dir())
+        .unwrap();
+    let mut open = fs::OpenOptions::new();
+    let lock = open.create(true).append(true);
+    let lock = lock
+        .open(home.update_dir().join("channel-seen.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    lock
+}
+
+#[test]
+fn a_check_writes_no_record_while_another_run_holds_it_and_ends_as_ever() {
+    let home = Home::new("record-held-check");
+    home.good_release();
+    let held = hold_channel_record(&home);
+    let seen = home.update_dir().join("channel-seen.json");
+    let out = home.update(&["--check"]);
+    assert_eq!(ok(&out).trim(), format!("update available: none -> {TAG}"));
+    assert_eq!(text(&out.stderr), "");
+    assert!(!seen.exists());
+    // The file of the lock stays there and holds nobody up.
+    drop(held);
+    assert_eq!(text(&home.update(&["--check"]).stderr), "");
+    assert!(seen.exists());
+}
+
+#[test]
+fn an_update_and_a_rollback_go_on_while_the_channel_record_is_never_free() {
+    let home = Home::new("record-held-install");
+    home.good_release();
+    let held = hold_channel_record(&home);
+    let seen = home.update_dir().join("channel-seen.json");
+    let before = format!(
+        r#"{{"issued": {{"testnet": "{}"}}}}"#,
+        utc(now() - 9 * 86_400)
+    );
+    fs::write(&seen, &before).unwrap();
+    let ends = |mut command: Command| {
+        let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut run = command.spawn().unwrap();
+        for _ in 0..1200 {
+            if run.try_wait().unwrap().is_some() {
+                return run.wait_with_output().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = run.kill();
+        panic!("the run waits for the channel record");
+    };
+    let out = ends(home.updater(&["--yes"]));
+    ok(&out);
+    let said = text(&out.stderr);
+    assert!(
+        said.contains("the newest channel file accepted is not remembered"),
+        "{said}"
+    );
+    assert_eq!(fs::read_to_string(home.bin()).unwrap(), script(TAG, "none"));
+    let out = ends(rollback_command(&home, &[]));
+    ok(&out);
+    assert!(!text(&out.stderr).contains("channel"), "{out:?}");
+    assert_eq!(fs::read_to_string(&seen).unwrap(), before);
+    drop(held);
+}
+
+#[test]
+fn the_lock_file_of_a_run_that_was_killed_holds_nobody_up_and_is_no_finding() {
+    use std::io::BufRead;
+    let home = Home::new("record-lock-left");
+    home.good_release();
+    drop(hold_channel_record(&home));
+    let lock = home.update_dir().join("channel-seen.lock");
+    let mut holder = Command::new("sh")
+        .args([
+            "-c",
+            r#"exec 9>>"$0" && flock 9 && echo held && exec sleep 600"#,
+        ])
+        .arg(&lock)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut said = std::io::BufReader::new(holder.stdout.take().unwrap());
+    said.read_line(&mut line).unwrap();
+    assert_eq!(line, "held\n");
+    let seen = home.update_dir().join("channel-seen.json");
+    ok(&home.update(&["--check"]));
+    let held = !seen.exists();
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert!(held, "the holder held the lock");
+    ok(&home.update(&["--check"]));
+    assert!(seen.exists() && lock.exists());
+    let doctor = home.run(&["doctor", "--network", "testnet", "--json"]);
+    let said = [text(&doctor.stdout), text(&doctor.stderr)].concat();
+    assert!(serde_json::from_str::<serde_json::Value>(&text(&doctor.stdout)).is_ok());
+    assert!(!said.contains("channel-seen"), "{said}");
+    ok(&home.update(&["--yes"]));
+}
+
+#[test]
 fn an_update_installs_the_release_and_keeps_the_old_binary_for_a_rollback() {
     let home = Home::new("install");
     home.good_release();

@@ -56,6 +56,10 @@ use super::all::{Ops, PassphraseFlags};
 const NOT_COMPARED: &str =
     "the date of the channel file could not be compared with the newest one accepted here";
 
+/// How long an install waits for another run that holds that record, before it goes on without
+/// writing it.
+const RECORD_WAIT: Duration = Duration::from_secs(1);
+
 /// The flags of `heartwood update`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct Update {
@@ -367,7 +371,8 @@ impl Run {
     /// accepted here (`channel-seen.json`), which a newer one replaces. A record that is there but
     /// cannot be read is a warning ([`NOT_COMPARED`]), and the note given beside the channel says so
     /// in the result's line; one that is damaged or missing is written anew. `--check` writes it only
-    /// where an update has made the private directories. Writing it never stops the run.
+    /// where an update has made the private directories, and not at all while another run holds it.
+    /// Writing it never stops the run.
     fn channel(&self) -> Result<(Channel, String), String> {
         let mut source = self.source("channel")?;
         let channel = Channel::fetch(source.as_mut(), &self.keys, &self.network, now());
@@ -390,12 +395,16 @@ impl Run {
             let mine = |uid| [&self.data_root, &dir].iter().all(|p| private_dir(p, uid));
             self.target.metadata().is_ok_and(|meta| mine(meta.uid()))
         };
+        let check = self.update.check;
+        let wait = if check { Duration::ZERO } else { RECORD_WAIT };
         let written = changed
-            && (!self.update.check || private())
-            && match seen.write(&dir) {
-                Ok(()) => true,
-                Err(e) => {
-                    eprintln!("warning: {e}: the newest channel file accepted is not remembered");
+            && (!check || private())
+            && match SeenChannels::note(&dir, &channel, wait) {
+                Ok(written) if written || check => written,
+                held => {
+                    let why =
+                        held.map_or_else(message, |_| format!("{file}: another run holds it"));
+                    eprintln!("warning: {why}: the newest channel file accepted is not remembered");
                     false
                 }
             };

@@ -3,6 +3,7 @@
 mod support;
 
 use std::fs;
+use std::time::Duration;
 
 use heartwood_update::UpdateError;
 use heartwood_update::channel::Channel;
@@ -98,4 +99,38 @@ fn a_channel_file_issued_before_one_accepted_is_refused_for_its_network() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn a_channel_file_is_noted_under_a_lock_of_its_own_and_never_over_a_later_date() {
+    let root = TempDir::new("note");
+    let (older, newer) = ("2026-12-01T00:00:00Z", "2026-12-10T00:00:00Z");
+    let once = Duration::ZERO;
+    let noted = |channel: &Channel, wait| SeenChannels::note(root.path(), channel, wait);
+    let seen = || SeenChannels::read(root.path()).unwrap().issued["testnet"].clone();
+    assert_eq!(noted(&issued("testnet", newer), once), Ok(true));
+    assert_eq!(noted(&issued("testnet", older), once), Ok(true));
+    assert_eq!(seen(), newer);
+    // The update lock is another one.
+    let update = acquire(root.path()).unwrap();
+    assert_eq!(noted(&issued("mainnet", older), once), Ok(true));
+    drop(update);
+    // Held: nothing is written, at once or after the wait; free within it: written.
+    fs::remove_file(root.join("channel-seen.json")).unwrap();
+    let lock = fs::File::open(root.join("channel-seen.lock")).unwrap();
+    lock.lock().unwrap();
+    for wait in [once, Duration::from_millis(100)] {
+        assert_eq!(noted(&issued("testnet", newer), wait), Ok(false));
+        assert!(!root.join("channel-seen.json").exists());
+    }
+    std::thread::scope(|scope| {
+        let waits = scope.spawn(|| noted(&issued("testnet", newer), Duration::from_secs(60)));
+        std::thread::sleep(Duration::from_millis(100));
+        lock.unlock().unwrap();
+        assert_eq!(waits.join().unwrap(), Ok(true));
+    });
+    // A damaged file is replaced.
+    fs::write(root.join("channel-seen.json"), "not json").unwrap();
+    assert_eq!(noted(&issued("testnet", older), once), Ok(true));
+    assert_eq!(seen(), older);
 }
