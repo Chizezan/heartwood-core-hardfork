@@ -611,10 +611,10 @@ impl PeerVerifier {
         let first = fork
             .first()
             .map(|first| slot_of(first.block.header.timestamp, block_time));
-        // A first block before the common block's round, or in none, is the processor's to refuse.
-        let Some(first_round) = first.and_then(round_of).filter(|r| *r >= common_round) else {
-            return Ok(());
-        };
+        // A first block before the common block's round, or in none, cannot follow the common block:
+        // it is judged in that block's round, whose slots it is not in, and refused.
+        let named_round = first.and_then(round_of).filter(|r| *r >= common_round);
+        let first_round = named_round.unwrap_or(common_round);
         let latest_slot = self.latest_slot(block_time);
         let links = fork.first().is_some_and(|first| {
             first.height() == common.saturating_add(1)
@@ -674,7 +674,7 @@ impl PeerVerifier {
         let end_slot = scheme
             .first_slot_of_round(round.saturating_add(1), seats)
             .map(u64::from)
-            .filter(|_| links || !opens);
+            .filter(|_| named_round.is_some() && (links || !opens));
         let round_of_blocks = SegmentRound {
             validators,
             keys: later.as_ref().map(|after| after.keys.as_slice()),

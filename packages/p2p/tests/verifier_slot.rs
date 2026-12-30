@@ -218,6 +218,34 @@ async fn a_first_block_signed_by_another_seated_validators_key_is_refused_and_sc
 }
 
 #[tokio::test]
+async fn a_first_block_in_a_round_before_the_common_blocks_is_refused_and_scored() {
+    start();
+    // Slots 5 to 11 stayed empty on our chain: the common block, height 4, is in slot 12, round 3.
+    // The block the peer serves after it is in slot 5, round 2, by a validator that holds no seat.
+    let ours = fork_over_gap(&chain(3, 0), (3, 6, 8), |slot| {
+        let validator = u8::try_from(slot % SEATS).unwrap();
+        (validator, seed(validator, 0))
+    });
+    let mut theirs = ours[..4].to_vec();
+    let previous = *theirs[3].id.as_bytes();
+    theirs.push(Arc::new(signed_block(
+        &identity(),
+        5,
+        previous,
+        9,
+        seed(9, 0),
+        0,
+    )));
+    let served = ServedPeer::new(theirs.clone(), Behaviour::default());
+    let (peer, verifier) = (peer(), verifier(TestChain::new(ours)));
+    assert_eq!(
+        verify(&verifier, &served, &peer, &theirs).await,
+        Outcome::Refused(Refusal::Segment)
+    );
+    assert_eq!(peer.snapshot().violations.len(), 1);
+}
+
+#[tokio::test]
 async fn a_later_block_of_the_opened_round_is_judged_with_the_same_list() {
     start();
     // The first block is right; the block of slot 7 is by validator 3, who holds slot 8 of round 2.
