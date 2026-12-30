@@ -1191,7 +1191,9 @@ CHECKS=(
     # round; it measures 14,609, nothing trimmed.
     # heartwood-core goes from 14,650 to 14,750 for the roles that are stopped or started by hand while a run restarts or
     # updates a node, and the status of a role its service manager has given up; it measures 14,686, nothing trimmed.
-    "heartwood-core:packages/core/src !packages/core/src/harness.rs !packages/core/src/selftest_seams.rs:14750"
+    # heartwood-core goes from 14,750 to 14,850 for the answers of a pool with no room and the warning of a seed with the
+    # node's own id; it measures 14,782, nothing trimmed.
+    "heartwood-core:packages/core/src !packages/core/src/harness.rs !packages/core/src/selftest_seams.rs:14850"
     "heartwood-core test support (difftest only):packages/core/src/harness.rs packages/core/src/selftest_seams.rs:"
     # The secret memory crate (new): 280 measured; the one unsafe file is listed apart.
     "heartwood-memlock:packages/memlock/src:300"
@@ -1356,7 +1358,9 @@ CHECKS=(
     # heartwood-cli goes from 19,550 to 20,150 for the pause and the start limit of the units with the files kept beside
     # them, the stop marks and the roles started meanwhile of a run, the doctor's reading of many validators, and the
     # new devnet made beside the old one and exchanged when whole; it measures 20,050, nothing trimmed.
-    "heartwood-cli:packages/cli/src !packages/cli/src/bin:20150"
+    # heartwood-cli goes from 20,150 to 20,350 for the check relay.pool-busy (it measures 20,145 with it) and the reading of a
+    # unit's command, of the role's instance and of a running node's version that follow.
+    "heartwood-cli:packages/cli/src !packages/cli/src/bin:20350"
     "heartwood-cli supervisor, commands and network generate:packages/cli/src/argv.rs packages/cli/src/instance.rs packages/cli/src/supervisor packages/cli/src/process.rs packages/cli/src/process_table.rs packages/cli/src/network.rs packages/cli/src/lifecycle.rs:"
     "heartwood-cli devnet:packages/cli/src/devnet packages/cli/src/http.rs:"
     "heartwood-cli recovery commands:packages/cli/src/recovery.rs:"
