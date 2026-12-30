@@ -1039,6 +1039,34 @@ fn guide_network_generation_and_doctor_role_selection() {
     assert_eq!(absent["findings"][1]["status"], "fail");
 }
 
+/// The doctor names a broken `config.json` also when both flags say which node it looks at, and
+/// the commands that only need those flags do not read it.
+#[test]
+fn the_doctor_names_a_broken_config_json_whatever_flags_it_gets() {
+    let node = Node::new("doctor-broken-config-json");
+    let both = ["--token", "t", "--network", "devnet"];
+    let published = node.run(&[&["config", "publish"][..], &both].concat());
+    assert!(published.status.success(), "{}", text(&published.stderr));
+    let file = node.root.join("config/config.json");
+    let whole = fs::read(&file).unwrap();
+    fs::write(&file, "{\"token\": \"t\"").unwrap();
+    for flags in [&both[..], &both[..2], &both[2..], &[]] {
+        let refused = node.run(&[&["doctor"][..], flags].concat());
+        let stderr = text(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(3), "{flags:?}: {stderr}");
+        assert!(
+            stderr.contains("config.json is not valid"),
+            "{flags:?}: {stderr}"
+        );
+        assert!(refused.stdout.is_empty(), "{flags:?}");
+    }
+    let paths = node.run(&[&["env", "paths"][..], &both].concat());
+    assert!(paths.status.success(), "{}", text(&paths.stderr));
+    fs::write(&file, whole).unwrap();
+    let checked = node.run(&[&["doctor", "--check", "process.roles"][..], &both].concat());
+    assert!(!checked.stdout.is_empty(), "{}", text(&checked.stderr));
+}
+
 #[test]
 fn guide_log_follow_reads_each_replacement_from_its_first_byte() {
     use std::io::{BufRead, BufReader, Write};

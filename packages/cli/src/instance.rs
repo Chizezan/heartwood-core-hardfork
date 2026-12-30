@@ -9,7 +9,8 @@
 //! - `config.json` is read, as the reference reads it, from `HEARTWOOD_PATH_CONFIG` when that variable
 //!   is set, else from the config directory of `<token>` and the `--network` given (the
 //!   directory itself when none is given). A file that exists but is not a JSON object with text
-//!   values is refused, where the reference would ignore it.
+//!   values is refused, where the reference would ignore it. With both flags given it is not read:
+//!   a broken one is not in the way of the stop of a running node.
 //! - The five directories come from the kernel's `paths` for `<token>/<network>`, each
 //!   replaced by its `HEARTWOOD_PATH_DATA`, `HEARTWOOD_PATH_CONFIG`, `HEARTWOOD_PATH_CACHE`, `HEARTWOOD_PATH_LOG` or
 //!   `HEARTWOOD_PATH_TEMP` variable when set.
@@ -126,7 +127,10 @@ pub fn resolve(
     refuse_old_path_variables(env)?;
     let first = flags.token.as_deref().unwrap_or(DEFAULT_TOKEN);
     let candidates = config_paths(first, flags.network.as_deref(), env, home, cwd);
-    let (token, network) = read_config(&candidates)?;
+    let (token, network) = match flags.token.is_some() && flags.network.is_some() {
+        true => (None, None),
+        false => read_config(&candidates)?,
+    };
     let token = flags.token.clone().or(token);
     let token = token.unwrap_or_else(|| DEFAULT_TOKEN.to_owned());
     let network = flags.network.clone().or(network);

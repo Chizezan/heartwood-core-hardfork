@@ -423,6 +423,37 @@ fn one_relay_through_every_spelling_of_its_commands() {
     );
 }
 
+/// A node that runs is shown and stopped although its `config.json` is broken, when `--token` and
+/// `--network` say which it is; a command that needs the file still names it, and `config publish
+/// --force` writes it anew.
+#[test]
+fn a_running_node_whose_config_json_is_broken_is_stopped_when_both_flags_name_it() {
+    let mut home = Home::new("broken-config-json", "heartwood");
+    home.run_unsupervised("relay");
+    let config = home.dir.join("config/heartwood/devnet");
+    let file = config.join("config.json");
+    fs::write(&file, "{ not json").unwrap();
+    assert_eq!(home.status("relay"), "online (unsupervised)");
+    let one_flag = |args: &[&str]| {
+        let mut command = home.base();
+        command.args(args).args(["--network", "devnet"]);
+        command.output().unwrap()
+    };
+    let broken = format!("{} is not valid", file.display());
+    for args in [&["relay", "status"][..], &["relay", "stop"]] {
+        refused(&one_flag(args), 1, &broken);
+    }
+    assert_eq!(home.status("relay"), "online (unsupervised)");
+    said(
+        &home.run(&["stop", "relay"]),
+        &format!("stopped {}", home.name("relay")),
+    );
+    assert_eq!(home.status("relay"), "stopped");
+    ok(&home.run(&["config", "publish", "--force"]));
+    ok(&home.run(&["env", "list"]));
+    ok(&one_flag(&["env", "list"]));
+}
+
 #[test]
 fn no_daemon_keeps_the_supervisor_in_the_foreground_and_is_refused_where_it_means_nothing() {
     let home = Home::new("no-daemon", "m2");

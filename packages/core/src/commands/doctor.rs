@@ -28,7 +28,7 @@ use heartwood_cli::doctor::{
     DoctorOptions, DoctorProfile, DoctorScope, HostWorld, MAX_WINDOW, MIN_WINDOW, Redaction,
     RoleSelection, docs, mcp, render,
 };
-use heartwood_cli::instance::InstanceFlags;
+use heartwood_cli::instance::{DEFAULT_TOKEN, InstanceFlags, config_paths, read_config};
 use heartwood_cli::{InstanceError, Role};
 use serde_json::json;
 
@@ -246,6 +246,10 @@ fn scope(flags: &InstanceFlags) -> Result<DoctorScope, String> {
     let home = PathBuf::from(home.ok_or("HOME is not set")?);
     let cwd = std::env::current_dir().unwrap_or_default();
     let instance = heartwood_cli::instance::resolve(Role::Relay, flags, &env, &home, &cwd);
+    // With both flags `resolve` does not read config.json; the doctor names a broken one all the same.
+    let token = flags.token.as_deref().unwrap_or(DEFAULT_TOKEN);
+    let files = config_paths(token, flags.network.as_deref(), &env, &home, &cwd);
+    let instance = instance.and_then(|instance| read_config(&files).map(|_| instance));
     let identity = HostIdentity {
         home: Some(home),
         user: env("USER"),

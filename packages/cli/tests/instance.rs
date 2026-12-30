@@ -261,6 +261,39 @@ fn a_config_json_that_is_not_valid_is_refused() {
     assert_eq!(accepted.name(), "heartwood-devnet-relay");
 }
 
+/// Both flags answer all that `config.json` is read for, so a broken one keeps no command from its
+/// instance. With one flag or none it is still refused, with its path.
+#[test]
+fn a_broken_config_json_is_not_in_the_way_of_a_command_that_names_token_and_network() {
+    let home = scratch("invalid-both-flags");
+    let env = env(&[]);
+    let own = home.join(".config/node1/devnet");
+    let wide = home.join(".config/node1");
+    let default = home.join(".config/heartwood");
+    for dir in [&own, &wide, &default] {
+        write_config(dir, "{\"token\": ");
+    }
+    let both = flags(Some("node1"), Some("devnet"));
+    let named = resolve(Role::Relay, &both, &env, &home, &home).unwrap();
+    assert_eq!(named.name(), "node1-devnet-relay");
+    assert_eq!(named.paths.config, own);
+    write_config(&default.join("devnet"), "[]");
+    for (flags, dir) in [
+        (flags(Some("node1"), None), wide),
+        (flags(None, Some("devnet")), default.join("devnet")),
+        (flags(None, None), default),
+    ] {
+        let refused = resolve(Role::Relay, &flags, &env, &home, &home);
+        assert!(
+            matches!(&refused, Err(InstanceError::Config { path, .. }) if *path == dir.join("config.json")),
+            "{flags:?}: {refused:?}"
+        );
+    }
+    // The flags themselves are checked as before.
+    let bad = flags(Some("../node1"), Some("devnet"));
+    assert!(resolve(Role::Relay, &bad, &env, &home, &home).is_err());
+}
+
 #[test]
 fn names_that_cannot_be_part_of_a_file_name_are_refused() {
     let home = scratch("names");
