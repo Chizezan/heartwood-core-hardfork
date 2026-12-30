@@ -1107,6 +1107,21 @@ impl StateView for ApiViews {
         })
     }
 
+    fn asset_records(&self, assets: Vec<AssetId>) -> BoxFuture<'_, Read<Vec<AssetRecord>>> {
+        Box::pin(async move {
+            self.at_tip(move |snapshot| {
+                let mut found = Vec::new();
+                for asset in assets.iter().filter(|asset| !asset.is_root()) {
+                    if let Some(record) = snapshot.asset_record(asset.as_bytes())? {
+                        found.push(decode_asset_record(*asset, &record).map_err(corrupt)?);
+                    }
+                }
+                Ok(found)
+            })
+            .await
+        })
+    }
+
     fn asset_page(&self, query: AssetQuery) -> BoxFuture<'_, Read<Option<AssetPage>>> {
         Box::pin(async move {
             self.at_tip(move |snapshot| {

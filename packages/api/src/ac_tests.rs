@@ -1088,6 +1088,21 @@ fn hex(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The account of `address` that holds 7 units of each of `assets` (ascending) and nothing else, read
+/// from the record a store would keep of it.
+fn holder_of(address: Address, assets: &[AssetId]) -> Account {
+    let mut record = 1_u16.to_le_bytes().to_vec();
+    record.extend(0_u64.to_le_bytes());
+    record.extend(u32::try_from(assets.len()).expect("a count").to_le_bytes());
+    for asset in assets {
+        record.extend(asset.as_bytes());
+        record.extend(7_u128.to_le_bytes());
+    }
+    // No key, no name, no vote, never a validator.
+    record.extend([0; 4]);
+    heartwood_state::persist::decode_account(address, &record).expect("an account")
+}
+
 /// A state of `count` registered assets (and ROOT) that counts its record reads, with or without
 /// the paged read of the asset list.
 struct Registry {
@@ -1109,8 +1124,12 @@ impl Registry {
 }
 
 impl StateView for Registry {
-    fn account(&self, _address: Address) -> BoxFuture<'_, Read<Option<Account>>> {
-        Box::pin(async { Ok(None) })
+    fn account(&self, address: Address) -> BoxFuture<'_, Read<Option<Account>>> {
+        let account = holder_of(
+            address,
+            &(1..=self.count).map(Registry::id).collect::<Vec<_>>(),
+        );
+        Box::pin(async move { Ok(Some(account)) })
     }
     fn name(&self, _name: Name) -> BoxFuture<'_, Read<Option<NameRecord>>> {
         Box::pin(async { Ok(None) })
@@ -1148,6 +1167,15 @@ impl StateView for Registry {
         self.record_reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let found = (!asset.is_root()).then(|| record(*asset.as_bytes(), "Coin", "GLD", 0));
+        Box::pin(async move { Ok(found) })
+    }
+    fn asset_records(&self, assets: Vec<AssetId>) -> BoxFuture<'_, Read<Vec<AssetRecord>>> {
+        self.record_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let known = assets.iter().filter(|asset| !asset.is_root());
+        let found = known
+            .map(|asset| record(*asset.as_bytes(), "Coin", "GLD", 0))
+            .collect();
         Box::pin(async move { Ok(found) })
     }
     fn asset_created(&self, asset: AssetId) -> BoxFuture<'_, Read<Option<AssetCreated>>> {
@@ -1227,6 +1255,67 @@ fn the_asset_list_of_a_view_with_a_paged_read_costs_the_page_and_answers_the_sam
             fast.reads()
         );
     }
+}
+
+#[test]
+fn the_balances_of_an_account_with_many_assets_cost_a_fixed_number_of_record_reads() {
+    let shown = |n: u8| json!({ "symbol": "GLD", "decimals": 2, "metadata": { "asset_id": hex(Registry::id(n).as_bytes()) } });
+    let root =
+        json!({ "symbol": "ROOT", "decimals": 18, "metadata": { "asset_id": "00".repeat(32) } });
+    let amount = |value: &str, currency: Value| json!({ "value": value, "currency": currency });
+    let mut every = vec![amount("0", root.clone())];
+    every.extend((1..=250).map(|n| amount("7", shown(n))));
+    let named: Vec<Value> = (1..=100).rev().map(shown).collect();
+    let of_named: Vec<Value> = named.iter().map(|one| amount("7", one.clone())).collect();
+    let mut reads = Vec::new();
+    // The route, the currencies it is asked for, where the answer holds the balances, and them.
+    for (path, currencies, at, balances) in [
+        (
+            "/account/balance",
+            Some(json!([root])),
+            "/balances",
+            vec![amount("0", root.clone())],
+        ),
+        (
+            "/account/balance",
+            Some(json!([shown(9)])),
+            "/balances",
+            vec![amount("7", shown(9))],
+        ),
+        (
+            "/account/balance",
+            Some(json!(named)),
+            "/balances",
+            of_named,
+        ),
+        ("/account/balance", None, "/balances", every.clone()),
+        ("/account/details", None, "/balances", every.clone()),
+        (
+            "/account/all-balances",
+            None,
+            "/account_balances/0/balances",
+            every,
+        ),
+    ] {
+        let view = Arc::new(Registry {
+            count: 250,
+            paged: true,
+            record_reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let context = context_over(true, Arc::clone(&view) as Arc<dyn StateView>);
+        let mut body =
+            json!({ "account_identifier": { "address": address(5).to_text(Hrp::Tice) } });
+        if let Some(currencies) = currencies {
+            body["currencies"] = currencies;
+        }
+        let answer = call(&context, path, body).expect("answers");
+        assert_eq!(answer.pointer(at), Some(&Value::Array(balances)), "{path}");
+        reads.push(view.reads());
+    }
+    assert!(
+        reads.iter().all(|reads| *reads <= 2),
+        "{reads:?} record reads"
+    );
 }
 
 #[test]

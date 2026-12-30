@@ -357,6 +357,18 @@ pub trait StateView: Send + Sync {
         let _ = asset;
         Box::pin(async { Ok(None) })
     }
+    /// The records of those of `assets` that are registered ([`StateView::asset_record`]), read
+    /// together at one tip: a route that shows many assets then reads the state once and not once
+    /// for each. The default reads them one by one.
+    fn asset_records(&self, assets: Vec<AssetId>) -> BoxFuture<'_, Read<Vec<AssetRecord>>> {
+        Box::pin(async move {
+            let mut found = Vec::new();
+            for asset in assets {
+                found.extend(self.asset_record(asset).await?);
+            }
+            Ok(found)
+        })
+    }
     /// One page of the registered assets in the order of the asset id (ROOT included), those that
     /// pass the filters of `query`, and how many pass in all: the answer of `/asset/list` read
     /// with the filters and the page pushed into the read, so that its cost is the page's and not
