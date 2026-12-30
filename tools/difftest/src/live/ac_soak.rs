@@ -7,7 +7,7 @@
 //! block, the transactions of each block, the restarts as they happened) and say what held; they
 //! read no node.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::ac_ladder::Finding;
 use super::rules;
@@ -18,6 +18,20 @@ pub const ROUNDS: u32 = 5;
 
 /// The fewest transactions a block, on average.
 pub const MIN_TX_PER_BLOCK: f64 = 20.0;
+
+/// The operations of the mix, as a block's transactions name them (a transfer and a burn have one
+/// name each for ROOT and for the asset).
+pub const OPERATIONS: [&str; 9] = [
+    "TRANSFER",
+    "BURN",
+    "VOTE",
+    "ASSET_METADATA_UPDATE",
+    "TIME_LOCK_TRANSFER",
+    "TIME_LOCK_CLAIM",
+    "HTLC_LOCK",
+    "HTLC_CLAIM",
+    "SWAP",
+];
 
 /// The most memory may grow across a stretch of one process, in percent.
 pub const MAX_GROWTH_PERCENT: f64 = 25.0;
@@ -183,8 +197,13 @@ pub fn judge_memory(
 /// What the run read besides memory.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SoakFacts {
-    /// The transactions of each block of the run, from height 1.
+    /// The transactions of each block of the run, from height 2 (the genesis block holds none of
+    /// the mix).
     pub tx_per_block: Vec<u32>,
+    /// The operations those blocks hold.
+    pub operations: BTreeSet<String>,
+    /// The transactions the pool took of each batch of the generator.
+    pub taken_per_batch: Vec<u32>,
     /// Whether any node left the others' tips.
     pub forked: bool,
     /// Whether any node stopped on an invariant.
@@ -203,6 +222,11 @@ pub struct SoakFacts {
 /// The judge of the run besides memory.
 pub fn judge_run(f: &SoakFacts) -> Vec<Finding> {
     let avg = average_tx(&f.tx_per_block);
+    let taken = average_tx(&f.taken_per_batch);
+    let absent: Vec<&str> = OPERATIONS
+        .into_iter()
+        .filter(|name| !f.operations.contains(*name))
+        .collect();
     let plan = restart_plan();
     let attested = f.attested_after.len() == plan.len()
         && f.attested_after
@@ -226,10 +250,16 @@ pub fn judge_run(f: &SoakFacts) -> Vec<Finding> {
         ),
         Finding::new(
             "soak-rate",
-            avg >= MIN_TX_PER_BLOCK,
+            avg >= MIN_TX_PER_BLOCK && taken >= MIN_TX_PER_BLOCK && absent.is_empty(),
             format!(
-                "{avg:.1} transactions a block on average over {} blocks, at least {MIN_TX_PER_BLOCK}",
-                f.tx_per_block.len()
+                "{avg:.1} transactions a block on average over {} blocks, at least {MIN_TX_PER_BLOCK}; the pool took {taken:.1} a batch over {} batches; operations of the mix in no block: {}",
+                f.tx_per_block.len(),
+                f.taken_per_batch.len(),
+                if absent.is_empty() {
+                    "none".to_owned()
+                } else {
+                    absent.join(", ")
+                }
             ),
         ),
         Finding::new(
@@ -355,7 +385,9 @@ mod tests {
     #[test]
     fn the_rate_the_restarts_the_forks_and_the_length_are_judged() {
         let facts = SoakFacts {
-            tx_per_block: vec![22; 265],
+            tx_per_block: vec![22; 264],
+            operations: OPERATIONS.map(str::to_owned).into(),
+            taken_per_batch: vec![22; 260],
             forked: false,
             invariant_stop: false,
             restart_equal: true,
@@ -374,6 +406,26 @@ mod tests {
         short.end_height = 212;
         assert!(!all_held(&judge_run(&short)));
         assert_eq!(average_tx(&[]), 0.0);
+    }
+
+    #[test]
+    fn the_operations_judged_are_those_of_the_generators_cycle() {
+        use heartwood_txgen::soak::{CYCLE, Kind};
+        let cycle: BTreeSet<&str> = CYCLE
+            .iter()
+            .map(|kind| match kind {
+                Kind::Transfer | Kind::AssetTransfer => "TRANSFER",
+                Kind::Burn | Kind::AssetBurn => "BURN",
+                Kind::Vote => "VOTE",
+                Kind::Metadata => "ASSET_METADATA_UPDATE",
+                Kind::TimeLock => "TIME_LOCK_TRANSFER",
+                Kind::ClaimTimeLock => "TIME_LOCK_CLAIM",
+                Kind::HtlcLock => "HTLC_LOCK",
+                Kind::ClaimHtlc => "HTLC_CLAIM",
+                Kind::Swap => "SWAP",
+            })
+            .collect();
+        assert_eq!(cycle, BTreeSet::from(OPERATIONS));
     }
 
     #[test]

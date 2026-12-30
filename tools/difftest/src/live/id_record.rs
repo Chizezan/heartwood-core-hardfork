@@ -219,8 +219,8 @@ pub fn judge(inputs: &Inputs<'_>) -> RunRecord {
             &mut pass,
         );
     }
-    // A flood window excuses the slots the flood is measured on; it does not excuse a ban, a
-    // violation or a refused block in a node's log, which the flood is not meant to cause.
+    // A flood window excuses the slots the flood is measured on; it does not excuse a ban or a
+    // violation in a node's log, which the flood is not meant to cause.
     let windows: Vec<(i64, i64)> = inputs
         .outcome
         .windows
@@ -246,7 +246,7 @@ pub fn judge(inputs: &Inputs<'_>) -> RunRecord {
     check_line(
         "log-faults",
         &log_problems,
-        "no ban, violation or refused block outside a fault window",
+        "no conservation stop, and no ban or violation (lines of the level debug) outside a fault window",
         &mut lines,
         &mut pass,
     );
@@ -616,6 +616,18 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with("check csd2-and-conservation: pass"))
         );
+    }
+
+    #[test]
+    fn the_log_check_claims_no_refused_block_which_no_line_of_a_node_shows() {
+        let spec = RunSpec::standard(RunId::IdA);
+        let record = judge_with(&passing_outcome(&spec), &BTreeMap::new());
+        let line = record
+            .lines
+            .iter()
+            .find(|l| l.starts_with("check log-faults: pass"))
+            .unwrap();
+        assert!(!line.contains("refused block"), "{line}");
     }
 
     #[test]

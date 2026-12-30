@@ -20,8 +20,6 @@ pub enum Marker {
     Banning,
     /// A protocol violation by a peer.
     ProtocolViolation,
-    /// A refused block.
-    RefusedBlock,
     /// A dropped socket.
     DroppedSocket,
     /// A refused connection, TLS connection or frame.
@@ -44,7 +42,6 @@ impl Marker {
         match self {
             Marker::Banning => "Banning",
             Marker::ProtocolViolation => "Protocol violation",
-            Marker::RefusedBlock => "Refused new block",
             Marker::DroppedSocket => "Dropped the socket of",
             Marker::RefusedConnection => "Refused a",
             Marker::ConservationViolation => "conservation_violation at height",
@@ -56,11 +53,10 @@ impl Marker {
     }
 
     /// Every marker, the longer texts before the shorter ones that could share a start.
-    pub fn all() -> [Marker; 10] {
+    pub fn all() -> [Marker; 9] {
         [
             Marker::ConservationViolation,
             Marker::ProtocolViolation,
-            Marker::RefusedBlock,
             Marker::RefusedConnection,
             Marker::DroppedSocket,
             Marker::ForkDetected,
@@ -76,10 +72,7 @@ impl Marker {
     pub fn is_fault(self) -> bool {
         matches!(
             self,
-            Marker::Banning
-                | Marker::ProtocolViolation
-                | Marker::RefusedBlock
-                | Marker::ConservationViolation
+            Marker::Banning | Marker::ProtocolViolation | Marker::ConservationViolation
         )
     }
 }
@@ -275,6 +268,44 @@ mod tests {
             marker_of(&parse_line(stop).unwrap().message),
             Some(Marker::ConservationViolation)
         );
+    }
+
+    /// The Rust sources of the node's packages. The command line is left out: its doctor names the
+    /// lines it looks for and writes none of them.
+    fn node_sources() -> String {
+        let packages = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages");
+        let mut dirs: Vec<_> = fs::read_dir(packages)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name() != "cli")
+            .map(|entry| entry.path().join("src"))
+            .collect();
+        let mut text = String::new();
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            for path in entries.map(|entry| entry.unwrap().path()) {
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    text.push_str(&fs::read_to_string(path).unwrap());
+                }
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn every_fault_a_run_is_judged_by_is_a_line_the_node_writes() {
+        let sources = node_sources();
+        for marker in Marker::all().into_iter().filter(|m| m.is_fault()) {
+            assert!(
+                sources.contains(&format!("\"{}", marker.text())),
+                "no source of the node writes a line that begins with {:?}",
+                marker.text()
+            );
+        }
     }
 
     #[test]

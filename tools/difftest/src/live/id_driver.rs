@@ -1465,6 +1465,73 @@ mod tests {
         );
     }
 
+    /// An API whose node 1 answers with a chain of 9 blocks and whose other nodes do not answer.
+    struct FirstOnly;
+
+    impl Api for FirstOnly {
+        fn post(&self, node: u32, route: &str, _: &str) -> Res<Reply> {
+            if node != 1 {
+                return Err(format!("node {node} {route}: connection refused"));
+            }
+            let body = match route {
+                "/network/status" => serde_json::json!({
+                    "current_block_identifier": { "index": 9, "hash": "aa" },
+                    "sync_status": { "synced": true },
+                    "metadata": { "round": 1, "seats": 53 } }),
+                "/block" => serde_json::json!({ "block": {
+                    "block_identifier": { "index": 9, "hash": "aa" },
+                    "parent_block_identifier": { "index": 8, "hash": "99" },
+                    "transactions": [],
+                    "metadata": { "timestamp_seconds": 64, "producer": "tice1a", "round": 1,
+                        "reward": "0", "total_fee": "0", "burned_fees": "0", "forger_payout": "0",
+                        "economics_hash": "ee" } } }),
+                other => return Err(format!("no canned answer for {other}")),
+            };
+            Ok(Reply {
+                status: 200,
+                body: body.to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn the_agreement_asks_every_node_the_run_has_not_stopped_and_no_other() {
+        let target = Target {
+            tools: Tools {
+                heartwood: "/bin/heartwood".into(),
+                txgen: "/bin/txgen".into(),
+            },
+            root: "/run/devnet".into(),
+            manifest: Manifest::parse(MANIFEST).unwrap(),
+            network: "devnet".into(),
+            spec: RunSpec::standard(RunId::IdA),
+        };
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let mut l = Live::new(Recorder(log, ok("")), FirstOnly, Fixed, target);
+        let mut facts = Facts::default();
+        let agree = CheckSpec {
+            kind: "nodes-agree".into(),
+            params: BTreeMap::from([("within".to_owned(), serde_json::json!(1))]),
+        };
+        let verdict = l.check(ScenarioId(11), &agree, &facts);
+        assert!(!verdict.ok, "{}", verdict.detail);
+        assert!(verdict.detail.contains("node 2"), "{}", verdict.detail);
+        // Stopped by the scenario, node 2 is not one that has to answer.
+        l.act(
+            ScenarioId(11),
+            "down",
+            &Action::Stop {
+                node: 2,
+                part: Part::Relay,
+                kill: true,
+            },
+            &mut facts,
+        )
+        .unwrap();
+        let verdict = l.check(ScenarioId(11), &agree, &facts);
+        assert!(verdict.ok, "{}", verdict.detail);
+    }
+
     #[test]
     fn a_devnet_command_that_exits_non_zero_is_an_error_with_its_message() {
         let (mut l, _) = live(Output {
