@@ -8,11 +8,18 @@
 //!   unanswered reads no new one while the budget is more than half used.
 //! - Over it, a socket that holds no more than [`LOW_RECEIVED`] is read as before: every request
 //!   but a block fits. The larger messages are read in turn, the oldest first: as many as fit in
-//!   [`RESERVE`] more than the budget, and the oldest always. The others stay in the sockets of
-//!   their peers, which see a slow reader and nothing else.
-//! - Only a message that has the turn and brings less than [`TURN_BYTES`] in [`TURN`] ends its
-//!   socket, without a ban or a score. So half messages keep nobody waiting for good, and a peer
-//!   that sends while it is read is never ended.
+//!   [`RESERVE`] more than the budget, and one always. A message keeps its turn until it is whole.
+//!   The others stay in the sockets of their peers, which see a slow reader and nothing else.
+//! - A message ends its socket, without a ban or a score, when it has the turn and brings less
+//!   than [`TURN_BYTES`] in [`TURN`], or is not whole [`WHOLE`] after its turn began. By then its
+//!   sender has given it up, and would end the connection itself at a later answer.
+//! - So a large message waits for a bounded time. Each of 384 strangers' sockets may read 64 KiB
+//!   beyond the budget, which leaves 72 MiB of the reserve for what the messages with a turn miss,
+//!   3.5 MiB at most in a block: at least 20 have the turn at once. A block that 383 others are
+//!   before has its own after 19 turns of 11 s at most, and what of that time the node processes a
+//!   block, for which whole requests wait.
+//! - A message that is no request on a known route can only end its socket. It has no turn: over
+//!   the budget it does so at once.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -22,7 +29,7 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, timeout};
 
 /// The received bytes that the sockets of strangers hold together before they are read in turn, and
-/// those that the sockets of known peers hold: 384 MiB each, 91 of the largest blocks.
+/// those that the sockets of known peers hold: 384 MiB each, 95 of the largest blocks.
 pub const NODE_RECEIVED: u64 = 384 * 1024 * 1024;
 /// What a socket may hold whatever the others do: 576 KiB, more than a relay's largest batch of
 /// transactions ([`crate::broadcaster::MAX_BATCH_BYTES`]).
@@ -33,6 +40,9 @@ pub const RESERVE: u64 = 4;
 pub const TURN: Duration = Duration::from_secs(5);
 /// The bytes a message that has the turn must bring in each [`TURN`], or its rest.
 pub const TURN_BYTES: u64 = 64 * 1024;
+/// How long after its turn began a message must be whole: what the sender of a block or of
+/// transactions waits for the answer, counted from before that turn.
+pub const WHOLE: Duration = Duration::from_secs(10);
 /// How often a socket that waits looks whether a turn has run out.
 const LOOK: Duration = Duration::from_secs(1);
 
@@ -56,16 +66,16 @@ struct State {
 /// What one socket holds.
 #[derive(Debug)]
 struct Held {
-    /// The bytes of its unfinished message, and what the message still misses.
+    /// The bytes of its unfinished message, and what the message still misses; `None` for one that
+    /// is no request on a known route.
     unfinished: u64,
-    missing: u64,
+    missing: Option<u64>,
     /// When that message began.
     since: Instant,
     /// The bytes of its requests that are not answered.
     waiting: u64,
-    /// The turn its message has: since when it has brought less than [`TURN_BYTES`], and what it
-    /// held then.
-    turn: Option<(Instant, u64)>,
+    /// The turn its message has.
+    turn: Option<Turn>,
     /// It waits to be read.
     asleep: bool,
     /// It has waited since the last [`SocketBytes::was_kept_waiting`].
@@ -73,6 +83,15 @@ struct Held {
     /// It was told to end.
     ended: bool,
     signals: Arc<Signals>,
+}
+
+/// When a turn began, since when its message has brought less than [`TURN_BYTES`], and what the
+/// message held then.
+#[derive(Debug, Clone, Copy)]
+struct Turn {
+    began: Instant,
+    since: Instant,
+    held: u64,
 }
 
 #[derive(Debug, Default)]
@@ -97,37 +116,62 @@ impl Default for ReceiveBudget {
 }
 
 impl Held {
+    /// What the socket holds.
+    fn bytes(&self) -> u64 {
+        self.unfinished.saturating_add(self.waiting)
+    }
+
     /// Whether the socket is not to be read while `used` bytes are held under `limit`.
     fn waits(&self, used: u64, limit: u64) -> bool {
-        if used > limit {
-            self.unfinished.saturating_add(self.waiting) > LOW_RECEIVED && self.turn.is_none()
-        } else {
-            used > limit / 2 && self.waiting > LOW_RECEIVED
-        }
+        self.turn.is_none()
+            && if used > limit {
+                self.bytes() > LOW_RECEIVED
+            } else {
+                used > limit / 2 && self.waiting > LOW_RECEIVED
+            }
+    }
+
+    /// Tell the socket to end.
+    fn end(&mut self) {
+        self.ended = true;
+        self.signals.end.notify_one();
     }
 }
 
 impl State {
-    /// Over the budget, give the turns at `now` and end the messages that did not use theirs.
+    /// Over the budget, give the turns at `now` and end the messages that did not use theirs. What
+    /// the sockets with little hold is no part of the reserve's sum: it has its own bound.
     /// While the unanswered requests alone are over it nobody has one: their bytes come back.
     fn give_turns(&mut self, now: Instant) {
         let none = self.waiting > self.limit;
         let most = self.limit.saturating_add(self.limit / RESERVE);
         let mut wanted = self.used;
-        let mut large: Vec<&mut Held> = (self.sockets.values_mut())
-            .filter(|held| held.unfinished > LOW_RECEIVED && !held.ended)
-            .collect();
-        large.sort_by_key(|held| held.since);
-        for (at, held) in large.into_iter().enumerate() {
-            wanted = wanted.saturating_add(held.missing);
-            if none || (at > 0 && wanted > most) {
-                held.turn = None;
-                continue;
+        let mut large = Vec::new();
+        for held in self.sockets.values_mut() {
+            if held.bytes() <= LOW_RECEIVED {
+                wanted = wanted.saturating_sub(held.bytes());
+            } else if held.unfinished > LOW_RECEIVED && !held.ended {
+                match held.missing {
+                    None => held.end(),
+                    Some(missing) => large.push((missing, held)),
+                }
             }
-            let (since, _) = *held.turn.get_or_insert((now, held.unfinished));
-            if now.saturating_duration_since(since) >= TURN {
-                held.ended = true;
-                held.signals.end.notify_one();
+        }
+        large.sort_by_key(|(_, held)| (held.turn.is_none(), held.since));
+        for (at, (missing, held)) in large.into_iter().enumerate() {
+            wanted = wanted.saturating_add(missing);
+            if held.turn.is_none() && (none || (at > 0 && wanted > most)) {
+                break;
+            }
+            let turn = *held.turn.get_or_insert(Turn {
+                began: now,
+                since: now,
+                held: held.unfinished,
+            });
+            if now.saturating_duration_since(turn.since) >= TURN
+                || now.saturating_duration_since(turn.began) >= WHOLE
+            {
+                held.end();
             }
         }
     }
@@ -173,7 +217,7 @@ impl ReceiveBudget {
         let signals = Arc::new(Signals::default());
         let held = Held {
             unfinished: 0,
-            missing: 0,
+            missing: Some(0),
             since: Instant::now(),
             waiting: 0,
             turn: None,
@@ -208,9 +252,10 @@ pub(super) struct SocketBytes {
 }
 
 impl SocketBytes {
-    /// The socket holds `bytes` of an unfinished message that misses `missing` more; `new` when
-    /// a message was taken since, so that this is the next one.
-    pub(super) fn unfinished(&self, bytes: usize, missing: u64, new: bool) {
+    /// The socket holds `bytes` of an unfinished message that misses `missing` more, or that is
+    /// no request on a known route (`None`); `new` when a message was taken since, so that this is
+    /// the next one.
+    pub(super) fn unfinished(&self, bytes: usize, missing: Option<u64>, new: bool) {
         let (bytes, now) = (bytes as u64, Instant::now());
         let mut state = self.budget.state();
         let Some(held) = state.sockets.get_mut(&self.id) else {
@@ -221,8 +266,10 @@ impl SocketBytes {
         if new || before == 0 {
             (held.since, held.turn) = (now, None);
         }
-        if (held.turn).is_some_and(|(_, then)| bytes.saturating_sub(then) >= TURN_BYTES) {
-            held.turn = Some((now, bytes));
+        if let Some(turn) = &mut held.turn
+            && bytes.saturating_sub(turn.held) >= TURN_BYTES
+        {
+            (turn.since, turn.held) = (now, bytes);
         }
         state.used = state.used.saturating_sub(before).saturating_add(bytes);
         if bytes < before {
@@ -258,9 +305,7 @@ impl SocketBytes {
         };
         let wait = held.waits(used, limit);
         let slept = std::mem::replace(&mut held.asleep, wait);
-        if wait {
-            (held.kept, held.turn) = (true, None);
-        }
+        held.kept |= wait;
         state.asleep = (state.asleep)
             .saturating_add(usize::from(wait))
             .saturating_sub(usize::from(slept));

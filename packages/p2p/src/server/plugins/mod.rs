@@ -127,9 +127,10 @@ impl Plugins {
         Some(frame.saturating_add(limit) as u64)
     }
 
-    /// The close of `session` bans nobody.
-    pub(super) fn close_without_ban(&self, session: SessionId) {
-        self.parts.ban_hammer.refused(session);
+    /// The node kept a request of `session` from `ip` waiting: its close bans nobody for having made
+    /// none.
+    pub(super) fn request_waited(&self, ip: IpAddr, session: SessionId) {
+        self.parts.ban_hammer.established(ip, session);
     }
 
     /// [`Plugins::handle`] of a payload of which so many bytes were not read: none, but for one over

@@ -272,7 +272,7 @@ pub async fn upgrade_with(
         max_message: MAX_MESSAGE,
         judge: None,
         longest: None,
-        expected: 0,
+        expected: Some(0),
         over: false,
         received: received.open(),
         #[cfg(test)]
@@ -363,8 +363,9 @@ pub struct FrameReader {
     judge: Option<Judge>,
     /// What they allow the message in progress, once they have come.
     longest: Option<u64>,
-    /// The bytes the message in progress may still grow to.
-    expected: u64,
+    /// The bytes the message in progress may still grow to; `None` for one that is no request on a
+    /// known route.
+    expected: Option<u64>,
     /// A message was over its route's limit: nothing more is read.
     pub(super) over: bool,
     /// The bytes this socket holds of its budget.
@@ -400,7 +401,7 @@ impl FrameReader {
     /// Count what the reader holds; `new` after a message was taken.
     fn count(&self, new: bool) {
         let bytes = self.buffer.len().saturating_add(self.message.len());
-        let missing = self.expected.saturating_sub(bytes as u64);
+        let missing = (self.expected).map(|expected| expected.saturating_sub(bytes as u64));
         self.received.unfinished(bytes, missing, new);
     }
 
@@ -473,8 +474,10 @@ impl FrameReader {
         }
         let mask = self.take::<4>(at)?;
         let start = at.saturating_add(4);
-        if opcode == 2 {
-            self.expect(fin, length, start, mask)?;
+        match opcode {
+            1 => self.expected = None,
+            2 => self.expect(fin, length, start, mask)?,
+            _ => {}
         }
         let end = usize::try_from(length)
             .ok()
@@ -504,7 +507,7 @@ impl FrameReader {
         }
         let message = std::mem::take(&mut self.message);
         (self.fragmented, self.total) = (None, 0);
-        (self.longest, self.expected) = (None, 0);
+        (self.longest, self.expected) = (None, Some(0));
         self.count(true);
         Ok(Some(match opcode {
             2 => Frame::Binary(message),
@@ -535,7 +538,8 @@ impl FrameReader {
             let declared = usize::try_from(declared).unwrap_or(usize::MAX);
             return Err(Some(Frame::TooLong(head, declared)));
         }
-        self.expected = if fin { declared } else { most };
+        let routed = self.longest != Some(u64::MAX);
+        self.expected = routed.then_some(if fin { declared } else { most });
         Ok(())
     }
 
@@ -584,7 +588,7 @@ impl FrameReader {
 impl Drop for FrameReader {
     /// The requests of the socket may still wait; what the reader held is gone.
     fn drop(&mut self) {
-        self.received.unfinished(0, 0, true);
+        self.received.unfinished(0, Some(0), true);
     }
 }
 
@@ -917,7 +921,7 @@ mod tests {
             max_message: MAX_MESSAGE,
             judge: None,
             longest: None,
-            expected: 0,
+            expected: Some(0),
             over: false,
             received: Arc::<ReceiveBudget>::default().open(),
             drains: 0,

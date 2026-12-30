@@ -33,6 +33,8 @@ use tokio::time::{Instant, sleep, timeout};
 const MIB: usize = 1024 * 1024;
 /// The room of a connection's pipe.
 const PIPE: usize = 16 * 1024;
+/// Longer than any wait of a test.
+const NEVER: Duration = Duration::from_secs(100_000);
 /// The budget of the tests, for the strangers and for the known peers.
 const BUDGET: usize = 8 * MIB;
 
@@ -54,7 +56,12 @@ fn held(bench: &Bench) -> u64 {
 
 /// A connected client from `ip` over a small pipe, its hello done.
 async fn helloed(bench: &Bench, ip: IpAddr) -> Raw {
-    let (client, served) = tokio::io::duplex(PIPE);
+    helloed_over(bench, ip, PIPE).await
+}
+
+/// [`helloed`] over a pipe with room for `room` bytes.
+async fn helloed_over(bench: &Bench, ip: IpAddr, room: usize) -> Raw {
+    let (client, served) = tokio::io::duplex(room);
     bench.server.accept(Box::new(served), ip);
     let mut raw = Raw::open(client).await.unwrap();
     raw.hello().await;
@@ -95,7 +102,12 @@ fn processing(bench: &Bench, running: bool) {
 /// `count` strangers that each send a block of 4 MiB less its last byte as far as the server takes
 /// it, and then hold their sockets open and send nothing.
 async fn holders(bench: &Bench, count: u8) -> Vec<(IpAddr, Raw, usize)> {
-    let message = Arc::new(block_post(2, 4 * MIB));
+    holders_of(bench, count, block_post(2, 4 * MIB)).await
+}
+
+/// [`holders`] of `message`.
+async fn holders_of(bench: &Bench, count: u8, message: Vec<u8>) -> Vec<(IpAddr, Raw, usize)> {
+    let message = Arc::new(message);
     let mut sending = Vec::new();
     for last in 100..100 + count {
         let mut raw = helloed(bench, peer(last)).await;
@@ -120,9 +132,7 @@ async fn answered(mut raw: Raw, message: Arc<Vec<u8>>, id: u32) -> Option<(Raw, 
     let mut written = 0;
     while written < message.len() {
         // A peer whose bytes are not taken waits, as TCP does.
-        let more = raw
-            .write_while_taken(&message[written..], ms(600_000))
-            .await;
+        let more = raw.write_while_taken(&message[written..], NEVER).await;
         if more == 0 {
             return None;
         }
@@ -322,6 +332,101 @@ async fn a_peer_finishes_among_strangers_that_come_back_with_new_half_messages()
     strangers.iter().for_each(JoinHandle::abort);
 }
 
+/// A stranger that sends the `first` bytes of a block of 4 MiB at once, as far as the server and a
+/// pipe of 1 MiB take them, and 72 KiB of the rest every 4 s, over a new socket each time one ends.
+/// It makes a request before, and when `busy`, that has no answer yet, so that the heartbeat never
+/// finds it idle.
+fn trickles_for_ever(bench: &Arc<Bench>, ip: IpAddr, first: usize) -> JoinHandle<()> {
+    let bench = Arc::clone(bench);
+    tokio::spawn(async move {
+        let message = block_post(2, 4 * MIB);
+        let peers = Message::request(3, RouteId::GetPeers, status_request(VERSION));
+        loop {
+            let mut raw = helloed_over(&bench, ip, MIB).await;
+            raw.bytes(&binary(&peers)).await;
+            let mut written = raw.write_while_taken(&message[..first], ms(500)).await;
+            while !closed_now(&bench, ip) {
+                sleep(ms(4_000)).await;
+                let end = (written + 72 * 1024).min(message.len() - 1);
+                let more = &message[written..end];
+                written += raw.write_while_taken(more, ms(100)).await;
+            }
+        }
+    })
+}
+
+/// How long a post of 4 MiB takes that begins after `count` strangers with [`trickles_for_ever`],
+/// under a budget of 64 MiB.
+async fn post_among_trickles(count: u8, first: usize, busy: bool) -> Duration {
+    let bench = Arc::new(Bench::new().await);
+    limit(&bench, 8 * BUDGET);
+    if busy {
+        let never = StubAnswer::After(NEVER, Vec::new());
+        bench.fakes.handlers.answer(RouteId::GetPeers, never);
+    }
+    let strangers: Vec<_> = (100..100 + count)
+        .map(|last| trickles_for_ever(&bench, peer(last), first))
+        .collect();
+    sleep(ms(2_000)).await;
+    let raw = helloed(&bench, peer(2)).await;
+    let status = Message::request(2, RouteId::GetStatus, status_request(VERSION));
+    let (raw, _) = answered(raw, Arc::new(binary(&status)), 2).await.unwrap();
+    let sent = answered(raw, Arc::new(block_post(3, 4 * MIB)), 3);
+    let (_raw, took) = timeout(NEVER, sent).await.unwrap().unwrap();
+    assert!(!closed(&bench, peer(2)));
+    blameless(&bench, [peer(2)]);
+    strangers.iter().for_each(JoinHandle::abort);
+    took
+}
+
+/// The strangers of the two tests below, and the longest wait of the post among them. At least
+/// three of their messages have the turn at once: the reserve is 16 MiB, less the 64 KiB that each
+/// of the 48 sockets may read beyond the budget, and a message with a turn misses 3.5 MiB at most.
+/// Each turn takes 10 s and the second in which the node looks: 46 of the 48 are gone after 16
+/// turns, and the post has the 17th.
+const TRICKLES: u8 = 48;
+const AMONG_TRICKLES: Duration = Duration::from_secs(17 * 11);
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_finishes_among_strangers_that_send_just_enough_to_be_read() {
+    let took = post_among_trickles(TRICKLES, 3 * MIB / 2, false).await;
+    assert!(took <= AMONG_TRICKLES, "{took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_finishes_among_strangers_that_send_just_enough_and_wait_for_an_answer() {
+    let took = post_among_trickles(TRICKLES, 3 * MIB / 2, true).await;
+    assert!(took <= AMONG_TRICKLES, "{took:?}");
+}
+
+/// 16 strangers that hold `message` under a budget of 16 MiB: what the node takes of it, and how
+/// soon a post of 4 MiB is answered after them.
+async fn without_a_route(message: Vec<u8>) {
+    let bench = Bench::new().await;
+    limit(&bench, 2 * BUDGET);
+    let holding = holders_of(&bench, 16, message).await;
+    let open = holding.iter().filter(|(ip, ..)| !closed(&bench, *ip));
+    let taken: usize = open.map(|(_, _, written)| written).sum();
+    let raw = helloed(&bench, peer(2)).await;
+    let sent = answered(raw, Arc::new(block_post(2, 4 * MIB)), 2);
+    let (_raw, took) = timeout(NEVER, sent).await.unwrap().unwrap();
+    assert!(taken <= 3 * BUDGET, "{taken} bytes");
+    assert!(took <= ms(2_000), "{took:?}");
+    blameless(&bench, holding.iter().map(|(ip, ..)| *ip));
+}
+
+#[tokio::test(start_paused = true)]
+async fn text_messages_hold_no_more_than_the_budget_and_have_no_turn() {
+    without_a_route(frame(0x81, &vec![b'a'; 4 * MIB])).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn requests_that_name_no_route_have_no_turn() {
+    let mut message = Message::request(2, RouteId::PostBlock, vec![7; 4 * MIB]);
+    message.path = "p2p.peer.unknown".to_owned();
+    without_a_route(binary(&message)).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn many_peers_that_post_a_full_block_at_once_are_all_answered_and_none_is_ended() {
     let bench = Bench::new().await;
@@ -380,28 +485,43 @@ async fn a_socket_ended_for_its_unfinished_message_is_neither_banned_nor_scored(
     blameless(&bench, holding.iter().map(|(ip, ..)| *ip));
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_peer_the_node_does_not_read_is_not_closed_as_idle() {
-    let bench = Bench::new().await;
-    limit(&bench, BUDGET);
-    // Three blocks whose requests are answered after 50 s hold more than the budget.
-    let slow = StubAnswer::After(ms(50_000), Vec::new());
+/// Three strangers whose posts of 4 MiB are answered after 90 s, which hold more than the budget
+/// until then, and a fourth whose first request, a post of 1 MiB, the node does not read meanwhile.
+async fn kept_waiting(bench: &Bench) -> impl Future<Output = Option<(Raw, Duration)>> + use<> {
+    // Synced long ago: a socket that closes with no request made is banned otherwise.
+    let long_ago = START_MS - 600_000;
+    bench.fakes.node.set_first_synced(Some(long_ago));
+    limit(bench, BUDGET);
+    let slow = StubAnswer::After(ms(90_000), Vec::new());
     bench.fakes.handlers.answer(RouteId::PostBlock, slow);
-    let mut busy = Vec::new();
     for last in 3..6 {
-        let raw = helloed(&bench, peer(last)).await;
-        busy.push(tokio::spawn(answered(
-            raw,
-            Arc::new(block_post(2, 4 * MIB)),
-            2,
-        )));
+        let raw = helloed(bench, peer(last)).await;
+        tokio::spawn(answered(raw, Arc::new(block_post(2, 4 * MIB)), 2));
     }
     sleep(ms(100)).await;
-    let raw = helloed(&bench, peer(2)).await;
+    let raw = helloed(bench, peer(2)).await;
     let post = Message::request(2, RouteId::PostTransactions, transactions(MIB));
-    let (_raw, took) = answered(raw, Arc::new(binary(&post)), 2).await.unwrap();
-    assert!(took > ms(40_000), "the node read on: {took:?}");
+    answered(raw, Arc::new(binary(&post)), 2)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_the_node_does_not_read_is_not_closed_as_idle_or_for_making_no_request() {
+    let bench = Bench::new().await;
+    let post = kept_waiting(&bench).await;
+    let (_raw, took) = post.await.expect("the socket stays open");
+    assert!(took > ms(80_000), "the node read on: {took:?}");
     assert!(!closed(&bench, peer(2)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_gives_up_a_message_the_node_does_not_read_is_not_banned() {
+    let bench = Bench::new().await;
+    let post = kept_waiting(&bench).await;
+    assert!(timeout(ms(12_000), post).await.is_err());
+    // The node sees the end when it reads the socket again.
+    sleep(ms(90_000)).await;
+    assert!(closed(&bench, peer(2)));
+    blameless(&bench, [peer(2)]);
 }
 
 #[tokio::test(start_paused = true)]

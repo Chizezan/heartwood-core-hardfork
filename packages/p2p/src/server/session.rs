@@ -31,8 +31,9 @@
 //!   unwritten when the unwritten bytes of all sockets pass the node's budget
 //!   ([`super::listener::NODE_BACKLOG`]). While they pass half of it, a socket with more than
 //!   that unwritten is read for no new request. One is also dropped whose large message does not
-//!   come on although it is its turn, when all sockets together hold too many received bytes
-//!   ([`super::received`]). The reference keeps such sockets,
+//!   come in its turn, when all sockets together hold too many received bytes
+//!   ([`super::received`]); one the node keeps waiting is neither idle nor without a request.
+//!   The reference keeps such sockets,
 //!   and their unwritten messages, without a bound.
 //! - A message over the payload limit of its route is answered as such as soon as its first bytes
 //!   show the route, and nothing more of it is read.
@@ -289,9 +290,8 @@ impl ServerSession {
                 },
                 () = received.told_to_end() => {
                     let ip = self.parts.ip;
-                    debug!("Dropped the socket of {ip}, whose large message did not come on in its turn");
-                    // The node had no room for it: the close bans nobody.
-                    self.parts.plugins.close_without_ban(self.parts.id);
+                    debug!("Dropped the socket of {ip}, whose large message did not come in its turn");
+                    self.request_waited();
                     break Stop::Terminate(None);
                 }
                 () = sleep_until(beat) => {
@@ -302,8 +302,9 @@ impl ServerSession {
                 () = sleep_until(check_at), if check.is_some() => {
                     check = None;
                     let writes = writer.check();
-                    // A socket the node did not read is not idle.
-                    self.pinged |= received.was_kept_waiting();
+                    if received.was_kept_waiting() {
+                        self.request_waited();
+                    }
                     if writes == Writes::Stalled {
                         debug!("Dropped the socket of {}, which reads nothing", self.parts.ip);
                         break Stop::Terminate(None);
@@ -317,6 +318,10 @@ impl ServerSession {
                     break Stop::Terminate(code.map(str::to_owned));
                 }
                 () = sleep_until(self.request_by.unwrap_or(beat)), if self.request_by.is_some() && !self.requested => {
+                    if received.was_kept_waiting() {
+                        self.request_waited();
+                        continue;
+                    }
                     let ip = self.parts.ip;
                     debug!("Dropped the socket of {ip}, which made no request after its hello");
                     break Stop::Terminate(None);
@@ -357,6 +362,9 @@ impl ServerSession {
             }
         };
         close_signal.send_replace(true);
+        if received.was_kept_waiting() {
+            self.request_waited();
+        }
         let stop = match (stop, writer.backlog()) {
             (Stop::Close(_) | Stop::Echo(_) | Stop::Ended, backlog) if backlog > CLOSE_BACKLOG => {
                 let ip = self.parts.ip;
@@ -420,6 +428,13 @@ impl ServerSession {
         *count = count.saturating_add(1);
         busy.since.elapsed() >= BUSY_POOL_TIME
             && (busy.posts >= BUSY_POOL_POSTS || busy.requests >= BUSY_POOL_REQUESTS)
+    }
+
+    /// The node had no room for the request the socket is sending: the socket is not idle, and it
+    /// has made a request.
+    fn request_waited(&mut self) {
+        (self.pinged, self.requested) = (true, true);
+        (self.parts.plugins).request_waited(self.parts.ip, self.parts.id);
     }
 
     /// A frame from the client; the stop it causes.

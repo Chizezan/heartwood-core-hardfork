@@ -524,8 +524,9 @@ Between the 15-second heartbeat checks, a socket must write at least 64 KiB of t
 waiting at the previous check, or all of those bytes if fewer were waiting. Received bytes have a
 budget too: once the unfinished messages and unanswered requests of all strangers, or those of all
 known peers, exceed 384 MiB, the node reads the messages of sockets that hold more than 576 KiB in
-turn, oldest first, and drops, without a ban, a socket whose turn brings less than 64 KiB in
-5 seconds. These are local node limits.
+turn, oldest first. It then drops, without a ban, a socket whose turn brings less than 64 KiB in
+5 seconds, one whose message is not whole 10 seconds after its first turn began, and one whose
+message is no request on a known route. These are local node limits.
 
 Discovery samples entries from collected `getPeers` replies and merges them in query order. The
 first sampled reply in merge order that includes an address supplies its candidate port. Selected
