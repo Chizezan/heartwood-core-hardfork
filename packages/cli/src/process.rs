@@ -294,7 +294,8 @@ fn foreground(
 /// Spawn the daemon supervisor `program args` with the caller's environment and `env`, its input
 /// and output `/dev/null` and its standard error a pipe (so that `start` can say why one that fails
 /// to start did; it then points it at `/dev/null`), with SIGHUP, SIGINT and SIGTERM blocked from
-/// its first instruction, which std's spawn would unblock: a Ctrl-C sent to the caller's process
+/// its first instruction (std's spawn would leave it the mask of its caller, which blocks them only
+/// while a restart holds them): a Ctrl-C sent to the caller's process
 /// group before the supervisor leaves it then waits, and the supervisor drops it
 /// ([`SuperviseArgs::run`]). SIGCHLD, SIGHUP, SIGINT, SIGPIPE and SIGTERM start at their defaults,
 /// whatever its caller had: a supervisor that inherits an ignored SIGCHLD (from a job runner that

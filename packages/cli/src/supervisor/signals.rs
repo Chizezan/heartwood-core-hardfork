@@ -186,8 +186,11 @@ pub fn leads_group(pid: u32) -> bool {
 /// SIGHUP, SIGINT and SIGTERM held (blocked in the calling thread, before any other thread runs)
 /// while this lives: from the first stop of a restart to its last start, so that a terminal that
 /// closes (or a lost connection), Ctrl-C or SIGTERM cannot end the process between the stop of a
-/// role and its start. Held, not ignored: a node would inherit an ignored signal, while a child
-/// starts with none blocked. A signal that came while held is dropped when this is dropped; a sync
+/// role and its start. Held, not ignored: a node would inherit an ignored signal, while the
+/// supervisor and the node are each started with a mask of their own. Another command started
+/// meanwhile (`systemctl`) has the three blocked too, as std's `Command` leaves a child the mask of
+/// its parent, so that no Ctrl-C ends it either.
+/// A signal that came while held is dropped when this is dropped; a sync
 /// wait asks for a Ctrl-C or SIGTERM before ([`interrupted`]).
 #[derive(Debug)]
 pub struct Held(SigSet);
@@ -287,5 +290,37 @@ fn lock_error(path: &Path, error: &std::io::Error) -> ProcessError {
     ProcessError::Lock {
         path: path.to_path_buf(),
         message: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The signals of the three that a command this thread starts now begins with blocked, by what
+    /// the command reads of itself.
+    fn blocked_in_a_child() -> Vec<Signal> {
+        let status = std::process::Command::new("cat")
+            .arg("/proc/self/status")
+            .output();
+        let status = String::from_utf8(status.unwrap().stdout).unwrap();
+        let mask = status.lines().find_map(|l| l.strip_prefix("SigBlk:"));
+        let mask = u64::from_str_radix(mask.unwrap().trim(), 16).unwrap();
+        let three = [SIGHUP, SIGINT, SIGTERM];
+        three.into_iter().filter(|s| has(mask, *s)).collect()
+    }
+
+    /// A command started while the signals are held (`systemctl`) starts with them blocked, as
+    /// std's `Command` leaves a child the mask of the thread that starts it: a Ctrl-C, which
+    /// reaches it too, does not end it between the stop of a role and its start. One started
+    /// before or after the hold has none of them blocked.
+    #[test]
+    fn a_command_started_while_the_signals_are_held_starts_with_them_blocked() {
+        assert!(blocked_in_a_child().is_empty());
+        let held = Held::new();
+        let during = blocked_in_a_child();
+        drop(held);
+        assert_eq!(during, [SIGHUP, SIGINT, SIGTERM]);
+        assert!(blocked_in_a_child().is_empty());
     }
 }

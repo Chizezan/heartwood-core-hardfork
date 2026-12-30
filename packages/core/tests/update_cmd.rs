@@ -2106,7 +2106,11 @@ run() {
     role=${unit%.service}
     record='{"manager":"systemd","unit":"%s","scope":"user"}'
     printf "$record" "$unit" > "$HEARTWOOD_PATH_DATA/run/${role##*-}.manager.json"
-    exec $(sed -n 's/^ExecStart=//p' "$file")
+    # As the manager starts it: no signal blocked, whatever this script was started with.
+    exec python3 -c 'import os, signal, sys
+for ignored in (signal.SIGPIPE, signal.SIGXFSZ): signal.signal(ignored, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_SETMASK, [])
+os.execvp(sys.argv[1], sys.argv[1:])' $(sed -n 's/^ExecStart=//p' "$file")
   ) </dev/null >>"$dir/$unit.log" 2>&1 &
   echo "$!" > "$dir/$unit.pid"
   pid=$!
@@ -2265,6 +2269,53 @@ fn an_update_and_a_rollback_restart_a_unit_node_hidden_where_proc_is_mounted_hid
         step(5)
     );
     assert_eq!(fs::read(home.bin()).unwrap(), built);
+}
+
+/// The unit stand-in ([`UNIT_STAND_IN`]) starts its node with no signal blocked, as the service
+/// manager does, also when the command that calls it holds some, whichever shell is the host's `sh`:
+/// dash and bash differ in the mask they leave a command they start.
+#[test]
+fn the_unit_stand_in_starts_its_node_with_no_signal_blocked_under_dash_and_bash() {
+    let home = Home::new("stand-in-mask");
+    let pass = home.sealed_node_key();
+    install_relay_unit(&home, &pass);
+    let units = unit_stand_in(&home);
+    let _roles = UnitRoles(&home, &units);
+    let path = units.join("bin/systemctl");
+    let unit = "heartwood-testnet-relay.service";
+    for shell in ["dash", "bash"] {
+        let mut look = Command::new("sh");
+        look.args(["-c", &format!("command -v {shell}")]);
+        let found = look.output().unwrap();
+        if !found.status.success() {
+            eprintln!("skipped, the unit stand-in under {shell}: it is not installed");
+            continue;
+        }
+        // Called by the name `sh`, as it is where it is the host's /bin/sh.
+        let sh = units.join(shell).join("sh");
+        fs::create_dir(units.join(shell)).unwrap();
+        std::os::unix::fs::symlink(text(&found.stdout).trim(), &sh).unwrap();
+        let script = UNIT_STAND_IN.replacen("/bin/sh", sh.to_str().unwrap(), 1);
+        fs::write(&path, script).unwrap();
+        let held = heartwood_cli::supervisor::signals::Held::new();
+        let call = home.command_of(&path, &["--user", "restart", unit]);
+        let out = under_units(call, &units).output().unwrap();
+        drop(held);
+        ok(&out);
+        std::thread::sleep(Duration::from_millis(500));
+        let pid = fs::read_to_string(units.join(format!("{unit}.pid"))).unwrap();
+        let status = fs::read_to_string(format!("/proc/{}/status", pid.trim())).unwrap();
+        let blocked = status.lines().find(|line| line.starts_with("SigBlk:"));
+        assert_eq!(
+            blocked,
+            Some("SigBlk:\t0000000000000000"),
+            "{shell}: {status}"
+        );
+        assert!(
+            status.starts_with("Name:\theartwood\n"),
+            "{shell}: {status}"
+        );
+    }
 }
 
 /// Stops the roles of a home under the unit stand-in, also when the test fails.
