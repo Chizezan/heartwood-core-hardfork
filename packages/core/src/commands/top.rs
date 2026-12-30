@@ -1,6 +1,7 @@
 //! `heartwood top`: the token's running instances across its networks, with `status`'s columns;
 //! `--network` and `--role` narrow them, `--json` prints them as JSON. With none running it exits
-//! 1, saying so (`[]` on standard output with `--json`).
+//! 1, saying so (`[]` on standard output with `--json`). A flag that can name no instance is a
+//! usage error, exit status 2.
 
 use std::process::ExitCode;
 
@@ -26,6 +27,11 @@ pub struct Top {
 
 /// Run `top`.
 pub fn run(top: Top) -> ExitCode {
+    let flags = (top.token.as_deref(), top.network.as_deref());
+    if let Err(error) = heartwood_cli::instance::check_flags(flags) {
+        eprintln!("error: {error}");
+        return ExitCode::from(2);
+    }
     let token = top
         .token
         .unwrap_or_else(|| heartwood_cli::instance::DEFAULT_TOKEN.to_owned());

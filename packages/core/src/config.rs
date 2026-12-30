@@ -24,7 +24,7 @@ use heartwood_kernel::config::{Env, PeersFile, Role, app, env, peers};
 use heartwood_kernel::paths::{Paths, resolve_paths};
 use serde_json::{Map, Value, json};
 
-use heartwood_cli::instance::check_name;
+use heartwood_cli::instance::{check_flags, check_name};
 use heartwood_crypto::transactions::registry::SeedbedFeature;
 use heartwood_p2p::P2pOptions;
 
@@ -426,6 +426,7 @@ impl Base {
         env_name: Option<&str>,
         (process, home, cwd): (&[(String, String)], &Path, &Path),
     ) -> Result<Base, String> {
+        check_flags((token, network)).map_err(|error| error.to_string())?;
         let lookup = |name: &str| process.iter().find(|(key, _)| key == name).map(|(_, v)| v);
         let (mut token, mut network) = (token.map(str::to_owned), network.map(str::to_owned));
         if token.is_none() || network.is_none() {
@@ -1108,6 +1109,23 @@ mod tests {
         }
         fs::write(&file, r#"{"network": "devnet"}"#).unwrap();
         assert_eq!(load().unwrap().network, "devnet");
+    }
+
+    /// The start of a role judges its flags before it makes a path of them, as the commands do.
+    #[test]
+    fn a_flag_that_is_no_name_is_refused_before_a_config_json_is_read() {
+        let tree = crate::app::testing::Tree::new("names-first");
+        let root = tree.root.path();
+        fs::create_dir_all(root.join("outside")).unwrap();
+        fs::write(root.join("outside/config.json"), "{ not json").unwrap();
+        for (what, value, flags) in [
+            ("token", "../outside", (Some("../outside"), None)),
+            ("network", "../../outside", (None, Some("../../outside"))),
+        ] {
+            let refused = Base::load(Role::Relay, flags, None, (&[], root, root)).unwrap_err();
+            let wanted = format!("the {what} {value:?} may hold letters, digits, '-' and '_' only");
+            assert_eq!(refused, wanted);
+        }
     }
 
     /// A directory's variable in `.env` is read nowhere: the start says so and where to set it.

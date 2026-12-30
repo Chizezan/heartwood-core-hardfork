@@ -328,6 +328,34 @@ fn names_that_cannot_be_part_of_a_file_name_are_refused() {
     assert_eq!(fine.unwrap().name(), "Node_1-a-dev-net_2-relay");
 }
 
+/// A flag is judged before any path is made of it: the `config.json` its text would lead to is
+/// not opened, whatever is there.
+#[test]
+fn a_flag_that_is_no_name_is_refused_before_a_config_json_is_read() {
+    let home = scratch("names-first");
+    let env = env(&[]);
+    write_config(&home.join("outside"), "{ not json");
+    write_config(&home.join(".config/heartwood"), "{ not json");
+    for (flags, what, value) in [
+        (flags(Some("../outside"), None), "token", "../outside"),
+        (flags(Some(""), None), "token", ""),
+        (
+            flags(None, Some("../../outside")),
+            "network",
+            "../../outside",
+        ),
+        (flags(None, Some("")), "network", ""),
+    ] {
+        let refused = resolve(Role::Relay, &flags, &env, &home, &home);
+        let value = value.to_owned();
+        assert_eq!(
+            refused,
+            Err(InstanceError::InvalidName { what, value }),
+            "{flags:?}"
+        );
+    }
+}
+
 /// One test per old directory variable: the start is refused with the new name.
 macro_rules! old_path_variable {
     ($($test:ident: $old:literal => $new:literal;)*) => {$(

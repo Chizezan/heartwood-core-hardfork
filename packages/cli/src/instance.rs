@@ -125,6 +125,8 @@ pub fn resolve(
     cwd: &Path,
 ) -> Result<Instance, InstanceError> {
     refuse_old_path_variables(env)?;
+    let given = (flags.token.as_deref(), flags.network.as_deref());
+    check_flags(given)?;
     let first = flags.token.as_deref().unwrap_or(DEFAULT_TOKEN);
     let candidates = config_paths(first, flags.network.as_deref(), env, home, cwd);
     let (token, network) = match flags.token.is_some() && flags.network.is_some() {
@@ -155,6 +157,15 @@ fn refuse_old_path_variables(env: &dyn Fn(&str) -> Option<String>) -> Result<(),
     let old = ["DATA", "CONFIG", "CACHE", "LOG", "TEMP"].map(|kind| format!("CORE_PATH_{kind}"));
     let set = old.iter().filter(|name| env(name).is_some());
     heartwood_kernel::config::check_names(set.map(String::as_str)).map_err(InstanceError::OldName)
+}
+
+/// [`check_name`] on the `token` and the `network` that flags give, before any path is made of them.
+pub fn check_flags((token, network): (Option<&str>, Option<&str>)) -> Result<(), InstanceError> {
+    let given = [("token", token), ("network", network)];
+    let mut given = given
+        .into_iter()
+        .filter_map(|(what, name)| Some((what, name?)));
+    given.try_for_each(|(what, name)| check_name(what, name))
 }
 
 /// Refuse a token or network name (`what`) that is empty or holds anything but letters, digits,
