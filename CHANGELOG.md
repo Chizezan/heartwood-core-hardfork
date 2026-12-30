@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- The check of the files the compiler reads (`make lines-compiled`) passes on the released tree again: its lists had fallen behind the lockfile and the store's schema (#351).
+- The tests of the gate devnet launcher read the present code again and run as part of `make check` and CI (#352).
+- `make id-clean-check` and `make licences` fail when they could not read a folder, a lockfile or the dependency graph, read every lockfile, and follow a dependency that is renamed in the workspace's table (#353).
+- The checks of the independent readings and the finality model suite fail when a record was skipped or a program did not run, and a gate record goes out of date when the vectors, the Python references or the vendored crates change (#374).
+- The test of the licence check runs with the sed of macOS (#404).
+
 ## v0.2.3-testnet.1
 
 - No deadline and no activation: this release changes no rule for blocks or transactions and schedules no height. It is strongly recommended: it repairs security faults, and a relay on `v0.2.2-testnet.1` is easier to slow down until it is updated, though it follows the same chain. Install it on every testnet relay, sentry, forger and indexer as soon as you can, one validator at a time. **No index is rebuilt:** the index schema stays 8 and the store schema 4, as in `v0.2.2-testnet.1`, so an indexer and a relay keep their files, and the release before can still read them after a rollback. The update is run by the updater that is installed, so the changes to `heartwood update` below work from the next update on; run it where the terminal stays open and check `heartwood status` before and after (section 19 of the operating guide). Before the update, look at `app.json`: a package listed twice in one profile now stops the start of its roles (below), and coming from `v0.2.1-testnet.1` or older, so does a CIDR block or a range in the `whitelist` or `blacklist` of the `heartwood-p2p` entry.
