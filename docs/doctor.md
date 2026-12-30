@@ -12,9 +12,9 @@ takes). It never reads a key file: it refuses a key file's name before opening a
 only its metadata, and a file that proves to be a key file by its device and inode (a link under
 another name) is closed unread. It never connects to a peer-to-peer port, and makes no network
 request except HTTP POSTs of read routes (`/network/list`, `/network/status`, `/network/options`,
-`/network/configuration`, `/block`, `/name` and `/validator`) to its own relay's API on a loopback
+`/network/configuration`, `/block`, `/name`, `/validator` and `/validator/list`) to its own relay's API on a loopback
 address: at most 12
-in a run, with no retry. Before it reads the API it confirms that the listening API socket belongs
+in a run and 20 more for our validators, with no retry. Before it reads the API it confirms that the listening API socket belongs
 to the relay. Run as root, it matches the socket against the relay's open descriptors
 (`/proc/<pid>/fd`). The relay makes itself not dumpable to protect its keys, and Linux then hides
 those descriptors from every other user, the node's own user included; the doctor then matches the
@@ -48,7 +48,8 @@ What the doctor reads of this node, and what it says it cannot:
   forger forge is a debug line: `quorum.forging-allowed` answers `unknown` on a log kept at info.
 - Our validators are the ones named with `--validator`, else the ones the forger's "Loaded" line
   and its "forged a new block" lines in the window name. `slots.status` asks the relay's
-  `/validator` for each: a validator resigned temporarily (for inactivity too) or for good is a
+  `/validator` for each, or reads `/validator/list` when there are more than 10, and names each one it
+  could not read as `unknown`, beside the resigned ones too: a validator resigned temporarily (for inactivity too) or for good is a
   `fail`, since it gets no new seat while its forger runs on. A seat it still holds it keeps, and
   forges in, until the chain gives that seat to another validator; `/validator` does not say
   whether it holds one (`ranking.seated` there tells the rank, and is false for every resigned

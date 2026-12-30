@@ -5,7 +5,7 @@
 //! most once a run, lazily, the first time a check asks, through the parsers of
 //! [`crate::doctor::sources`]; a source that cannot be read gives an [`Unknown`] with its
 //! [`Source`] and [`Reason`], which the check reports as `unknown`. [`Budget`] holds the run's
-//! 5 s deadline, its 12 API requests and its 32 MiB of log: once a limit is spent, the sources
+//! 5 s deadline, its 12 API requests (and 20 for our validators) and its 32 MiB of log: once a limit is spent, the sources
 //! not yet read give [`Reason::RunBudget`], [`Reason::ApiBudget`] or a capped log.
 //!
 //! The unknown reasons each source can give:
@@ -268,6 +268,7 @@ impl Unknown {
 pub struct Budget {
     deadline_ms: i64,
     requests_left: Cell<u32>,
+    validator_requests_left: Cell<u32>,
     log_bytes_left: Cell<u64>,
 }
 
@@ -278,6 +279,7 @@ impl Budget {
         Budget {
             deadline_ms: start_ms.saturating_add(run_ms),
             requests_left: Cell::new(api::MAX_REQUESTS),
+            validator_requests_left: Cell::new(api::MAX_VALIDATOR_REQUESTS),
             log_bytes_left: Cell::new(logs::MAX_RUN),
         }
     }
@@ -292,16 +294,25 @@ impl Budget {
 
     /// Take one API request at `now_ms`.
     pub fn take_request(&self, now_ms: i64) -> Result<(), Unknown> {
+        self.take(&self.requests_left, now_ms)
+    }
+
+    /// Take one of the API requests for our validators at `now_ms`.
+    pub fn take_validator_request(&self, now_ms: i64) -> Result<(), Unknown> {
+        self.take(&self.validator_requests_left, now_ms)
+    }
+
+    fn take(&self, requests_left: &Cell<u32>, now_ms: i64) -> Result<(), Unknown> {
         self.check(Source::Api, now_ms)?;
-        let left = self.requests_left.get();
+        let left = requests_left.get();
         let left = left
             .checked_sub(1)
             .ok_or(Unknown::new(Source::Api, Reason::ApiBudget))?;
-        self.requests_left.set(left);
+        requests_left.set(left);
         Ok(())
     }
 
-    /// The API requests taken.
+    /// The API requests taken, those for our validators aside.
     pub fn requests_taken(&self) -> u32 {
         api::MAX_REQUESTS.saturating_sub(self.requests_left.get())
     }
@@ -551,6 +562,9 @@ pub trait View {
     fn api_last_block(&self) -> Result<&ApiBlock, Unknown>;
     /// The block at `height`, from `POST /block`; `None` when the chain has none.
     fn api_block(&self, height: u32) -> Result<Option<ApiBlock>, Unknown>;
+    /// Look `ids` (our validators) up in the relay's list, from `POST /validator/list`, when they
+    /// are too many to be asked for one by one: the two reads below answer from it.
+    fn look_up_validators(&self, _ids: &[String]) {}
     /// A registered validator's address from the local relay, when available.
     fn validator_address(&self, name: &str) -> Option<String>;
     /// The status on the chain of the validator `validator` (an address or a registered name),
@@ -618,6 +632,7 @@ struct Cells {
     syncing: Slot<ApiSyncing>,
     peers: Slot<ApiPeers>,
     last_block: Slot<ApiBlock>,
+    validators: OnceCell<BTreeMap<String, (String, ApiValidator)>>,
     logs: Pair<LogWindow>,
     captures: Pair<CaptureWindow>,
     ntp: Slot<NtpState>,
@@ -755,6 +770,11 @@ impl<'w> Gathered<'w> {
                 block_time_s: configuration.ok().map(|read| read.block_time_s),
             }),
         }
+    }
+
+    /// What the relay's list said of the validator `id`, when it was looked up there.
+    fn listed(&self, id: &str) -> Option<&(String, ApiValidator)> {
+        self.cells.validators.get()?.get(id)
     }
 
     fn api_context(&self) -> Result<ApiContext<'_>, Unknown> {
@@ -1256,13 +1276,33 @@ impl View for Gathered<'_> {
         get(self.cells.last_block.get_or_init(read))
     }
 
+    fn look_up_validators(&self, ids: &[String]) {
+        if ids.len() <= api::MAX_ASKED_SINGLY {
+            return;
+        }
+        self.cells.validators.get_or_init(|| {
+            let read = || {
+                self.api_network_status()?;
+                let context = self.api_context()?;
+                Ok::<_, Unknown>(api::list_validators(&context, self.api_network()?, ids))
+            };
+            read().unwrap_or_default()
+        });
+    }
+
     fn validator_address(&self, name: &str) -> Option<String> {
         self.api_network_status().ok()?;
+        if let Some((address, _)) = self.listed(name) {
+            return Some(address.clone());
+        }
         api::validator_address(&self.api_context().ok()?, self.api_network().ok()?, name)
     }
 
     fn validator_status(&self, validator: &str) -> Result<ApiValidator, Unknown> {
         self.api_network_status()?;
+        if let Some((_, listed)) = self.listed(validator) {
+            return Ok(*listed);
+        }
         api::read_validator(&self.api_context()?, self.api_network()?, validator)
     }
 

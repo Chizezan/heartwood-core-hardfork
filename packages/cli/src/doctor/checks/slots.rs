@@ -224,6 +224,9 @@ pub fn active(input: &CheckInput<'_>) -> Vec<Finding> {
         let mut unresolved = false;
         let mut active = BTreeSet::new();
         let explicit = !input.options.validators.is_empty();
+        if explicit {
+            input.view.look_up_validators(&ours.names);
+        }
         for mut name in ours.names {
             let lookup = explicit && Id::new(IdKind::ValidatorName, &name).is_some();
             if lookup && !signed.contains(name.as_str()) {
@@ -255,12 +258,13 @@ pub fn status(input: &CheckInput<'_>) -> Vec<Finding> {
         if ours.names.is_empty() {
             return out.one(Status::Skipped, Log, "no-validators", Vec::new());
         }
-        let (mut resigned, mut unread) = (Vec::new(), None);
+        input.view.look_up_validators(&ours.names);
+        let (mut resigned, mut unread) = (Vec::new(), Vec::new());
         for name in &ours.names {
             let validator = match input.view.validator_status(name) {
                 Ok(validator) => validator,
                 Err(unknown) => {
-                    unread.get_or_insert(unknown);
+                    unread.push((name, unknown));
                     continue;
                 }
             };
@@ -283,16 +287,22 @@ pub fn status(input: &CheckInput<'_>) -> Vec<Finding> {
             }
             resigned.push(out.to(Fail, Chain, key, values));
         }
-        match (resigned.is_empty(), unread) {
-            (false, _) => Ok(resigned),
-            (true, Some(unknown)) => Err(unknown),
-            (true, None) => out.one(
-                Pass,
-                Chain,
-                "active",
-                vec![("count", int(ours.names.len()))],
-            ),
+        match unread.first() {
+            Some((_, unknown)) if unread.len() == ours.names.len() => return Err(*unknown),
+            None if resigned.is_empty() => {
+                let count = vec![("count", int(ours.names.len()))];
+                return out.one(Pass, Chain, "active", count);
+            }
+            _ => {}
         }
+        // Each validator that could not be read is named, beside the resigned ones too.
+        let unread = unread.into_iter().map(|(name, unknown)| {
+            let reason = Fact::Word(unknown.reason.name());
+            let values = vec![named_as(name), ("reason", reason)];
+            out.to(Status::Unknown, Chain, "unread", values)
+        });
+        resigned.extend(unread);
+        Ok(resigned)
     })
 }
 

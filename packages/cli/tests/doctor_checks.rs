@@ -1281,6 +1281,149 @@ fn a_validator_s_status_is_read_from_the_local_relay_s_validator_route() {
     }
 }
 
+/// A synced relay and its forger, on a chain of `total` validators `val0`, `val1` and so on whose
+/// status `resigned` gives by number: the findings of a run with the first `ours` of them named,
+/// and how many requests the run sent.
+fn run_with_validators(
+    total: usize,
+    ours: usize,
+    resigned: impl Fn(usize) -> bool,
+    options: DoctorOptions,
+) -> (Vec<heartwood_cli::doctor::report::Finding>, usize) {
+    use heartwood_cli::{Role, StatusRow, SupervisedStatus};
+    let block = plain(API_BLOCK_2);
+    let mut world = full_world(API_STATUS_PEERS, API_OPTIONS, API_CONFIGURATION, block);
+    listening_at(&mut world, "0.0.0.0:6003");
+    let forger = StatusRow {
+        pid: Some(4343),
+        name: "heartwood-testnet-forger".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        status: SupervisedStatus::Online,
+        uptime: None,
+        restarts: 0,
+        cpu_percent: None,
+        rss_bytes: None,
+    };
+    world.processes.rows.insert(Role::Forger, (forger, None));
+    world.api.validators = (0..total)
+        .map(|n| {
+            let status = if resigned(n) {
+                "resigned_permanent"
+            } else {
+                "active"
+            };
+            let address = doctor_cases::slots::ADDRESS;
+            serde_json::json!({"name": format!("val{n}"), "address": address, "status": status})
+        })
+        .collect();
+    let scope = scope("/nodes/node1");
+    let log = scope.instance(Role::Forger).name() + "-current.log";
+    let line = include_str!("fixtures/doctor/logs/captured-forger.log");
+    let path = scope.paths.log.join(log);
+    world.fs.contents.insert(path, line.as_bytes().to_vec());
+    let options = DoctorOptions {
+        validators: (0..ours).map(|n| format!("val{n}")).collect(),
+        ..options
+    };
+    let report = run(&world, &scope, &options);
+    let requests = world.api.requests.borrow().len();
+    (report.findings, requests)
+}
+
+/// The findings of `slots.status` in `findings`: the status, the key and the validator of each.
+fn statuses_of(
+    findings: &[heartwood_cli::doctor::report::Finding],
+) -> Vec<(Status, &'static str, Option<String>)> {
+    use heartwood_cli::doctor::report::Fact;
+    let of = findings.iter().filter(|f| f.id.as_str() == "slots.status");
+    of.map(|f| {
+        let named = fact_of(f, "validator").map(|fact| match fact {
+            Fact::Id(id) => id.as_str().to_owned(),
+            other => panic!("{other:?}"),
+        });
+        (f.status, f.advice.key, named)
+    })
+    .collect()
+}
+
+/// A forger may hold many validators' keys: the relay is asked about all of them, however many,
+/// within a bound, and the requests of the other checks are left alone.
+#[test]
+fn the_status_of_many_validators_is_read_within_a_bound_of_requests() {
+    use heartwood_cli::doctor::report::Fact;
+    for ours in [1, 10, 11, 12, 100, 101, 256] {
+        let (findings, requests) =
+            run_with_validators(300, ours, |_| false, DoctorOptions::default());
+        assert_eq!(
+            statuses_of(&findings),
+            [(Status::Pass, "active", None)],
+            "{ours}"
+        );
+        let mut status = findings.iter().filter(|f| f.id.as_str() == "slots.status");
+        let count = status.next().and_then(|f| fact_of(f, "count"));
+        assert_eq!(count, Some(&Fact::Int(ours as i64)));
+        assert!(requests <= 32, "{ours}: {requests} requests");
+        // All of them resigned: each is named.
+        let (findings, _) = run_with_validators(300, ours, |_| true, DoctorOptions::default());
+        let found = statuses_of(&findings);
+        let names: BTreeSet<_> = found.iter().filter_map(|(.., name)| name.clone()).collect();
+        assert_eq!((found.len(), names.len()), (ours, ours), "{found:?}");
+        let failed = |(status, key, _): &(Status, &str, Option<String>)| {
+            (*status, *key) == (Status::Fail, "resigned-permanent")
+        };
+        assert!(found.iter().all(failed), "{ours}: {found:?}");
+    }
+}
+
+/// A validator of ours that could not be read is named as unknown beside those that are resigned,
+/// and beside those that are active: an operator who revokes what is named misses none unawares.
+#[test]
+fn a_validator_that_could_not_be_read_is_named_beside_the_resigned_and_the_active_ones() {
+    // One of ours is not on the chain at all.
+    for ours in [3, 12] {
+        for resigned in [true, false] {
+            let options = DoctorOptions::default();
+            let (findings, _) =
+                run_with_validators(ours - 1, ours, |n| resigned && n == 0, options);
+            let missing = Some(format!("val{}", ours - 1));
+            let mut expected = vec![(Status::Unknown, "unread", missing)];
+            if resigned {
+                let first = Some("val0".to_owned());
+                expected.insert(0, (Status::Fail, "resigned-permanent", first));
+            }
+            assert_eq!(statuses_of(&findings), expected, "{ours}");
+        }
+    }
+    // The list is longer than a run reads: what lies past its end is named, nothing is passed.
+    let options = DoctorOptions::default();
+    let (findings, requests) = run_with_validators(3_000, 2_500, |n| n < 5, options);
+    let found = statuses_of(&findings);
+    let count = |status| found.iter().filter(|(s, ..)| *s == status).count();
+    assert_eq!((count(Status::Fail), count(Status::Unknown)), (5, 500));
+    assert!(requests <= 32, "{requests}");
+}
+
+/// The proof for onboarding still finds its requests when many validators are named, though
+/// `slots.active` and `slots.status` both ask about each of them.
+#[test]
+fn many_named_validators_leave_the_onboarding_proof_its_requests() {
+    use heartwood_cli::doctor::DoctorProfile;
+    for ours in [1, 8, 10, 11, 256] {
+        let options = DoctorOptions {
+            profile: DoctorProfile::Onboarding,
+            ..DoctorOptions::default()
+        };
+        let (findings, requests) = run_with_validators(300, ours, |_| false, options);
+        let of = |id: &str| findings.iter().find(|f| f.id.as_str() == id).unwrap();
+        let active = of("slots.active");
+        assert_eq!(active.advice.key, "no-evidence", "{ours}: {active:#?}");
+        let proof = of("onboarding.sync-proof");
+        assert_eq!(proof.status, Status::Pass, "{ours}: {proof:#?}");
+        assert_eq!(statuses_of(&findings), [(Status::Pass, "active", None)]);
+        assert!(requests <= 32, "{ours}: {requests} requests");
+    }
+}
+
 /// A role that keeps restarting writes its start error just before each start and is started
 /// again at once, so its error capture is always older than its last start: it is read from up to
 /// the restart window before that start. A role that does not restart is read from its start.
