@@ -189,6 +189,16 @@ pub(crate) fn unchecked_views_spent() -> Refusal {
     )
 }
 
+/// The refusal of a swap from a peer whose offers failed too often at this tip: no signature is
+/// verified.
+pub(crate) fn failed_offers_spent() -> Refusal {
+    Refusal::new(
+        PoolCode::Retry,
+        "view_unavailable",
+        "view_unavailable: the offers of this peer's swaps failed too often at this tip; send it again later",
+    )
+}
+
 /// The refusal of evidence from a peer whose verifications failed too often at this block: the
 /// witnesses are not verified.
 pub(crate) fn evidence_budget_spent() -> Refusal {

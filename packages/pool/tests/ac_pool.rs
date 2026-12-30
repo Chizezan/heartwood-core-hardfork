@@ -10,6 +10,8 @@
 
 mod common;
 
+use std::net::IpAddr;
+
 use common::assets::*;
 use common::*;
 use heartwood_crypto::assets::{EscrowId, SwapOffer, hash_lock};
@@ -20,7 +22,7 @@ use heartwood_crypto::transactions::{MemberKey, Transaction};
 use heartwood_pool::revalidate::finality::htlcs_dropped;
 use heartwood_pool::revalidate::slot::time_locks_dropped;
 use heartwood_pool::revalidate::swap::swaps_dropped;
-use heartwood_pool::{Entry, PoolCode, REFUSAL_BUDGET};
+use heartwood_pool::{Entry, OFFER_CHECK_BUDGET, Pool, PoolCode, REFUSAL_BUDGET, Refusal, Source};
 use heartwood_primitives::mldsa::MlDsaSeed;
 use heartwood_primitives::{Address, Amount, AnySecretKey, AssetId, KeyRole};
 use heartwood_state::ApplyContext;
@@ -445,6 +447,109 @@ fn failed_offers_use_up_the_budget_of_the_taker_who_signed_the_swaps() {
         };
         assert_eq!(refused.refusal.reason, expected);
     }
+}
+
+fn peer(last: u8) -> Source {
+    Source::Peer(IpAddr::from([192, 0, 2, last]))
+}
+
+/// Post one transaction from `source` with the pool's clock at `CLOCK`; how it went and the
+/// signatures verified for it.
+fn post_as(
+    pool: &mut Pool,
+    world: &mut World,
+    source: Source,
+    transaction: &Transaction<Operation>,
+) -> (Result<(), Refusal>, u64) {
+    let mut ctx = context(world, CLOCK, None, Some(10), Pause::Free);
+    let (result, checks) = checks_of(|| {
+        pool.add_batch_from(source, &[entry(transaction)], &mut ctx)
+            .expect("a batch")
+    });
+    let refused = result.refused.into_iter().next();
+    (refused.map_or(Ok(()), |r| Err(r.refusal)), checks)
+}
+
+/// The failed offers of one peer are checked up to a bound at each tip, each from another taker.
+/// Beyond it the peer's next swap is answered `view_unavailable` and no signature is verified,
+/// good or not; its other transactions, another peer's swaps and this node's own are judged as ever.
+#[test]
+fn a_peer_has_a_bound_on_the_failed_offers_checked_for_it_at_a_tip() {
+    let takers: Vec<Actor> = (0..OFFER_CHECK_BUDGET + 3).map(|_| Actor::new()).collect();
+    let (mut world, maker, _, offer) = offered(&takers.iter().collect::<Vec<_>>());
+    let stranger = key();
+    let dir = TempDir::new("ac-pool-offer-peer");
+    let mut pool = pool_in(&dir, |_| {});
+    for (n, taker) in takers.iter().enumerate() {
+        let swap = swap_signed(&world, taker, &stranger, &offer, 0);
+        let (answer, checks) = post_as(&mut pool, &mut world, peer(1), &swap);
+        let refusal = answer.expect_err("a failed offer");
+        if n < OFFER_CHECK_BUDGET {
+            assert_eq!(refusal.reason, "offer_invalid_signature", "swap {n}");
+            assert!(refusal.attributable && checks > 0);
+        } else {
+            assert_eq!(refusal.reason, "view_unavailable", "swap {n}");
+            assert_eq!(refusal.code, PoolCode::Retry);
+            assert!(!refusal.attributable, "the budget is held against nobody");
+            assert_eq!(checks, 0);
+        }
+    }
+    // A good swap waits for the next tip where this peer sends it.
+    let honest = swap_by(&world, &takers[0], &maker, &offer, 0);
+    let (answer, checks) = post_as(&mut pool, &mut world, peer(1), &honest);
+    assert_eq!(
+        answer.expect_err("over the bound").reason,
+        "view_unavailable"
+    );
+    assert_eq!(checks, 0);
+    // The peer's other transactions go on.
+    let sink = Address::from_bytes([0xaa; 32]);
+    let payment = world.transfer(&takers[1], 1, sink, ONE_ROOT);
+    assert_eq!(post_as(&mut pool, &mut world, peer(1), &payment).0, Ok(()));
+    // This node's own posts have no bound, and another peer has its own.
+    for extra in 1..=2 + OFFER_CHECK_BUDGET as u128 {
+        let swap = swap_signed(&world, &takers[2], &stranger, &offer, extra);
+        let (answer, _) = post_as(&mut pool, &mut world, Source::Local, &swap);
+        let refusal = answer.expect_err("a failed offer");
+        assert_eq!(refusal.reason, "offer_invalid_signature");
+    }
+    let swap = swap_signed(&world, &takers[2], &stranger, &offer, 100);
+    let (answer, _) = post_as(&mut pool, &mut world, peer(2), &swap);
+    let refusal = answer.expect_err("a failed offer");
+    assert_eq!(refusal.reason, "offer_invalid_signature");
+    // A new tip starts again: the good swap is taken from the peer that had to wait.
+    world.advance(1);
+    assert_eq!(post_as(&mut pool, &mut world, peer(1), &honest).0, Ok(()));
+}
+
+/// The candidates of a block and the rows stored before a restart meet no peer's bound.
+#[test]
+fn a_spent_bound_reaches_neither_the_candidates_of_a_block_nor_the_stored_rows() {
+    let takers: Vec<Actor> = (0..OFFER_CHECK_BUDGET + 2).map(|_| Actor::new()).collect();
+    let (mut world, maker, _, offer) = offered(&takers.iter().collect::<Vec<_>>());
+    let stranger = key();
+    let dir = TempDir::new("ac-pool-offer-forger");
+    let mut pool = pool_in(&dir, |_| {});
+    for taker in &takers {
+        let swap = swap_signed(&world, taker, &stranger, &offer, 0);
+        assert!(post_as(&mut pool, &mut world, peer(1), &swap).0.is_err());
+    }
+    let honest = swap_by(&world, &takers[0], &maker, &offer, 0);
+    let (answer, _) = post_as(&mut pool, &mut world, peer(1), &honest);
+    assert_eq!(
+        answer.expect_err("over the bound").reason,
+        "view_unavailable"
+    );
+    // Another peer brings it, and the block's candidates hold it.
+    assert_eq!(post_as(&mut pool, &mut world, peer(2), &honest).0, Ok(()));
+    let mut ctx = context(&mut world, CLOCK, Some(CLOCK), Some(10), Pause::Free);
+    let collated = pool.collate(&mut ctx, &[]).expect("a collation");
+    assert_eq!(collated.candidates, vec![honest.bytes().to_vec()]);
+    drop(pool);
+    let mut pool = pool_in(&dir, |_| {});
+    let mut ctx = context(&mut world, CLOCK, None, Some(10), Pause::Free);
+    let back = pool.restore(&mut ctx).expect("a restore");
+    assert_eq!(back.added, vec![honest.id()]);
 }
 
 /// A node a block ahead of the peer that sent the swap: the block changed the maker's key and so

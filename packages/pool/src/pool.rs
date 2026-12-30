@@ -46,7 +46,7 @@ use heartwood_transactions::pool_query::{
 };
 
 use crate::admission::{self, Judgement};
-use crate::check_budgets::{OffNonceChecks, Source, UncheckedViews};
+use crate::check_budgets::{FailedOffers, OffNonceChecks, Source, UncheckedViews};
 use crate::errors::{AddError, PoolCode, Refusal, StorageError};
 use crate::evidence_checks::EvidenceChecks;
 use crate::index::{Index, Pooled, Walk, escrow_claim_ids};
@@ -306,6 +306,8 @@ pub struct Pool {
     views_built: AtomicU64,
     /// The witness checks left at the tip for transactions whose nonce is not their sender's next.
     off_nonce: OffNonceChecks,
+    /// The swaps of each peer refused at the tip for their offer's witness.
+    failed_offers: FailedOffers,
     /// The views each peer has had built at the tip for transactions whose witness was not
     /// verified first.
     unchecked_views: UncheckedViews,
@@ -327,6 +329,7 @@ impl Pool {
             refusals_tip: 0,
             views_built: AtomicU64::new(0),
             off_nonce: OffNonceChecks::default(),
+            failed_offers: FailedOffers::default(),
             unchecked_views: UncheckedViews::default(),
             witness_checks: 0,
         })
@@ -412,7 +415,7 @@ impl Pool {
 
     /// [`Pool::add_batch`] for a batch that came from `source`: the checks the pool runs to
     /// refuse an entry are bounded for each peer (`EVIDENCE_CHECK_BUDGET`,
-    /// `OFF_NONCE_CHECK_BUDGET_PER_PEER`).
+    /// `OFF_NONCE_CHECK_BUDGET_PER_PEER`, `OFFER_CHECK_BUDGET`).
     pub fn add_batch_from(
         &mut self,
         source: Source,
@@ -569,6 +572,12 @@ impl Pool {
             Ok(replaced) => replaced,
             Err(refusal) => return refused(Some(id), refusal),
         };
+        // A swap from a peer whose offers failed too often at this tip is not verified.
+        if maker_of(&transaction.unsigned().operation).is_some()
+            && self.failed_offers.spent(source, ctx.tip())
+        {
+            return refused(Some(id), admission::failed_offers_spent());
+        }
         // The witness is the cheapest decisive check: it is verified against the confirmed record
         // before the sender's view is built, and the refusal of one that does not hold counts
         // against whoever sent the transaction. Where it is not verified first, the sender's name
@@ -666,6 +675,9 @@ impl Pool {
             return refused(Some(id), admission::unchecked_views_spent());
         }
         if let Err(refusal) = self.judge(&transaction, alone, witness_checked, online, ctx, views) {
+            if refusal.reason == "offer_invalid_signature" {
+                self.failed_offers.charge(source);
+            }
             // A swap's failed offer counts too, although its sender is blamed: the node's own API
             // blames nobody.
             let counted = !refusal.attributable || refusal.reason == "offer_invalid_signature";

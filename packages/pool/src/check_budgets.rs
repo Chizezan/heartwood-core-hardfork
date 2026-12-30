@@ -1,5 +1,6 @@
 //! The bounds the pool puts on the work it does to refuse an entry: where a batch came from, the
-//! checks a peer may have failed at one block, the witness checks of transactions that cannot be
+//! checks a peer may have failed at one block, the offers of its swaps that may have failed at one
+//! tip, the witness checks of transactions that cannot be
 //! admitted at one tip, and the views a peer may have built for transactions whose witness was not
 //! verified first (`docs/spec/operations.md` section 3). They are rules of the pool, not of a block.
 
@@ -16,6 +17,10 @@ pub const OFF_NONCE_CHECK_BUDGET: usize = 64;
 
 /// How many of those one peer may use at one tip.
 pub const OFF_NONCE_CHECK_BUDGET_PER_PEER: usize = 16;
+
+/// How many swaps of one peer may fail for their offer's witness at one tip before the pool answers
+/// that peer's next swap `view_unavailable` (`Retry`) without verifying a signature of it.
+pub const OFFER_CHECK_BUDGET: usize = 4;
 
 /// How many views one peer may make the pool build at one tip for transactions whose witness was
 /// not verified first (a sender without a record, one with a key change pending, a nonce past the
@@ -103,6 +108,32 @@ impl OffNonceChecks {
     }
 }
 
+/// The swaps refused for their offer's witness, for each peer at the tip being judged.
+#[derive(Debug, Default)]
+pub(crate) struct FailedOffers {
+    tip: u32,
+    peers: PeerCounts,
+}
+
+impl FailedOffers {
+    /// Whether `source` has had its failed offers at `tip`: its next swap is not verified. This
+    /// node's own posts are never limited.
+    pub(crate) fn spent(&mut self, source: Source, tip: u32) -> bool {
+        if self.tip != tip {
+            self.tip = tip;
+            self.peers.clear();
+        }
+        matches!(source, Source::Peer(peer) if self.peers.spent(&peer, OFFER_CHECK_BUDGET))
+    }
+
+    /// The offer of a swap from `source` failed, at the tip last asked for.
+    pub(crate) fn charge(&mut self, source: Source) {
+        if let Source::Peer(peer) = source {
+            self.peers.add(peer);
+        }
+    }
+}
+
 /// The views built for transactions whose witness was not verified first, for each peer at the tip
 /// being judged.
 #[derive(Debug, Default)]
@@ -169,6 +200,21 @@ mod tests {
         assert!(views.take(peer(2), 5), "another peer's share is its own");
         assert!(views.take(Source::Local, 5));
         assert!(views.take(peer(1), 6), "a new tip");
+    }
+
+    #[test]
+    fn a_peer_has_its_share_of_failed_offers_at_a_tip_and_this_node_has_no_bound() {
+        let mut offers = FailedOffers::default();
+        for _ in 0..OFFER_CHECK_BUDGET {
+            for source in [peer(1), Source::Local] {
+                assert!(!offers.spent(source, 5));
+                offers.charge(source);
+            }
+        }
+        assert!(offers.spent(peer(1), 5));
+        assert!(!offers.spent(peer(2), 5), "another peer's share is its own");
+        assert!(!offers.spent(Source::Local, 5));
+        assert!(!offers.spent(peer(1), 6), "a new tip");
     }
 
     fn v6(block: u16, host: u16) -> IpAddr {

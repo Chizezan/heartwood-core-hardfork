@@ -18,7 +18,9 @@ use heartwood_crypto::transactions::{
 };
 use heartwood_crypto::{Milestones, Params};
 use heartwood_pool::{Entry, Options, Pool, PoolContext, PoolFinality, ValidatorVersions};
-use heartwood_primitives::mldsa::{AfterAccept, CrossCheckPolicy, MlDsaSeed, Sampling, selftest};
+use heartwood_primitives::mldsa::{
+    AfterAccept, CrossCheckPolicy, MlDsaSeed, Sampling, call_counts, selftest,
+};
 use heartwood_primitives::{
     Address, Amount, AnySecretKey, AssetId, ChainIdentity, Hrp, KeyRole, SigningContext,
     SigningScope,
@@ -389,6 +391,13 @@ pub fn post_from(
         Some(id) => Ok(*id),
         None => Err(result.refused.into_iter().next().expect("a refusal")),
     }
+}
+
+/// What `work` gives and the signatures verified for it, all of them, on this thread.
+pub fn checks_of<T>(work: impl FnOnce() -> T) -> (T, u64) {
+    let before = call_counts().dispatch_authoritative;
+    let given = work();
+    (given, call_counts().dispatch_authoritative - before)
 }
 
 /// The reason of a refused post.
