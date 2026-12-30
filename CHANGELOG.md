@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The doctor's `slots.missed` and `clock.vs-chain` say that they come with a later release. Before, they always answered `unknown`, as if the relay's store could not be read on this node, and the hardening guide sent readers to `slots.missed` for missed slots. The help and the guides name the indexer's `/search/missed-slots` for them (#422).
 - `heartwood relay:logs` works as `relay:log` does, and so for the forger, the core and the indexer. Before, only this spelling was an unknown command (#177).
 - `heartwood state clear` and `heartwood pool clear` refuse, with exit status 1, when neither the configuration nor the data directory of the instance exists. Before, a mistyped `--token` or `--network` was reported as done, a temporary directory was made for the wrong name, and the relay that was meant started with its old state or pool (#337).
 - After the log could not be rotated for a few minutes, for instance because the disk was full, the node tries once more before it empties a log file that has reached twice its size limit. Before, it did not try again until midnight UTC and lost the lines in between, although there was room again (#355).
