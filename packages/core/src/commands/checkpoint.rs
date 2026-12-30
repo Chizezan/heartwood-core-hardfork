@@ -4,7 +4,7 @@
 //! - `show` prints the checkpoint the release carries for the instance's network, or the one a
 //!   development network's crypto directory holds: its height, block id, finalized height and
 //!   source (`embedded`, or the file's path); `no checkpoint` when there is none. Exit 0; a
-//!   checkpoint file that is refused is an error (exit 2).
+//!   checkpoint file that is refused is an error (exit 1).
 //! - `verify` opens the relay's store read-only and reads the block at the checkpoint's height:
 //!   `match` and `not reached` exit 0, `mismatch` exits 1; no checkpoint, no store or a store that
 //!   cannot be read exits 2. It changes nothing and starts nothing.
@@ -185,7 +185,10 @@ pub fn run(command: CheckpointCommand) -> ExitCode {
         }
         Err(error) => {
             eprintln!("{error}");
-            ExitCode::from(2)
+            ExitCode::from(match command {
+                CheckpointCommand::Show(_) => 1,
+                CheckpointCommand::Verify(_) => 2,
+            })
         }
     }
 }
