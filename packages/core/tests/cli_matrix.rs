@@ -1010,6 +1010,57 @@ fn a_relay_restart_and_stop_report_that_a_hand_started_forger_stays_running() {
     assert_eq!(home.pid("forger"), forger);
 }
 
+/// `service install` names every role that was started by hand and holds a lock the new unit's node
+/// needs, each with the command that stops it: the relay for a relay's and an indexer's unit, the
+/// relay and the forger for a core's. A role its own unit runs is not named, and a core or an
+/// indexer that holds the lock is named itself, as only its own stop frees it.
+#[test]
+fn service_install_names_the_roles_started_by_hand_that_hold_a_lock_the_new_unit_needs() {
+    let mut home = Home::new("install-by-hand", "hand");
+    let named = |home: &Home, unit: &str| -> Vec<String> {
+        let out = home.run(&["service", "install", "--role", unit, "--dry-run"]);
+        let stderr = self::text(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        let by_hand = stderr.lines().filter(|l| l.contains("started by hand"));
+        by_hand.map(str::to_owned).collect()
+    };
+    let line = |role: &str| {
+        format!(
+            "hand-devnet-{role} was started by hand. Run `heartwood {role} stop --network devnet --token hand` before enabling or starting the service."
+        )
+    };
+    let nothing = Vec::<String>::new();
+    for unit in ["relay", "forger", "core", "indexer"] {
+        assert_eq!(named(&home, unit), nothing, "{unit}, nothing runs");
+    }
+    home.run_unsupervised("relay");
+    home.supervise("forger");
+    assert_eq!(named(&home, "relay"), [line("relay")]);
+    assert_eq!(named(&home, "indexer"), [line("relay")]);
+    assert_eq!(named(&home, "core"), [line("relay"), line("forger")]);
+    assert_eq!(named(&home, "forger"), [line("forger")]);
+    // The commands it names free the locks.
+    home.record("relay", &home.unit("relay"), Some("user"));
+    assert_eq!(named(&home, "relay"), nothing);
+    assert_eq!(named(&home, "core"), [line("forger")]);
+    fs::remove_file(home.run_dir().join("relay.manager.json")).unwrap();
+    for role in ["forger", "relay"] {
+        ok(&home.run(&[role, "stop"]));
+    }
+    assert_eq!(named(&home, "core"), nothing);
+    // A core or an indexer holds the relay's lock: its own stop is the way.
+    for (holder, units) in [
+        ("indexer", &["relay", "indexer", "core"][..]),
+        ("core", &["relay", "forger", "indexer", "core"]),
+    ] {
+        home.supervise(holder);
+        for unit in units {
+            assert_eq!(named(&home, unit), [line(holder)], "{holder}, {unit}");
+        }
+        ok(&home.run(&[holder, "stop"]));
+    }
+}
+
 #[test]
 fn a_stopped_unit_node_with_a_stale_record_is_found_from_its_unit_file() {
     let mut home = Home::new("systemd-stale", "u3");

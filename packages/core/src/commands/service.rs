@@ -8,8 +8,8 @@ use clap::{Args, Subcommand};
 use heartwood_cli::Role;
 use heartwood_cli::config::ConfigError;
 use heartwood_cli::config_forger;
-use heartwood_cli::instance::{Instance, InstanceFlags};
-use heartwood_cli::process::RunningForger;
+use heartwood_cli::instance::{Instance, InstanceFlags, token_option};
+use heartwood_cli::process::started_by_hand;
 use heartwood_cli::service::{
     Manager, RunOptions, ServiceError, install_text_with, shell_word, uninstall_text,
 };
@@ -72,13 +72,13 @@ pub fn run(command: ServiceCommand) -> ExitCode {
         ServiceCommand::Install(install) => {
             let f = &install.service;
             super::on_instance(f.role, &f.instance, |instance| {
-                if f.role == Role::Forger
-                    && let Ok(Some(RunningForger::Manual)) = RunningForger::find(instance)
-                {
-                    let stop = RunningForger::stop_command(instance);
+                for running in started_by_hand(instance).unwrap_or_default() {
                     eprintln!(
-                        "{} was started by hand. Run `{stop}` before enabling or starting the service.",
-                        instance.name()
+                        "{} was started by hand. Run `heartwood {} stop --network {}{}` before enabling or starting the service.",
+                        running.name(),
+                        running.role,
+                        running.network,
+                        token_option(&running.token),
                     );
                 }
                 // The core role decides as `core run` does: by the profile of its app.json.

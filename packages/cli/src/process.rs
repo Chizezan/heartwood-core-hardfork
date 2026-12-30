@@ -134,6 +134,33 @@ impl RunningForger {
     }
 }
 
+/// The roles of `instance` started by hand (in the foreground or under the built-in supervisor)
+/// that hold a lock a node of its role needs: the role itself, those it also locks
+/// ([`Role::also_locks`]) and those that hold one of these ([`Role::held_by`]). A role whose lock such
+/// a holder has does not run itself, and one its own service manager runs is left out.
+pub fn started_by_hand(instance: &Instance) -> Result<Vec<Instance>, ProcessError> {
+    let of = |role: Role| Instance {
+        role,
+        ..instance.clone()
+    };
+    let needed = |role: Role| instance.role == role || instance.role.also_locks().contains(&role);
+    let mut found = Vec::new();
+    for role in Role::ALL {
+        let holders = role.held_by();
+        if !needed(role) && !role.also_locks().iter().any(|held| needed(*held)) {
+            continue;
+        }
+        let node = of(role);
+        let inside = |holder: &Role| is_locked(&of(*holder).lock_path()).unwrap_or(false);
+        let runs = is_locked(&node.lock_path())? && !holders.iter().any(inside);
+        let managed = || ManagerRecord::read(&node.manager_path()).ok().flatten();
+        if is_locked(&node.supervisor_lock_path())? || runs && managed().is_none() {
+            found.push(node);
+        }
+    }
+    Ok(found)
+}
+
 /// Start `instance` under a supervisor, running `argv` (the node's command line, the program
 /// first) with `env`; as a daemon, or in the foreground until it stops.
 pub fn start(
