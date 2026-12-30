@@ -585,7 +585,7 @@ impl Scoring {
             match held {
                 0 => heartwood_kernel::warning!("{line} (from {source})"),
                 held => heartwood_kernel::warning!(
-                    "{line} (from {source}; {held} more failures from it in the last second)"
+                    "{line} (from {source}; {held} more failures from it since its last such line)"
                 ),
             }
         }
