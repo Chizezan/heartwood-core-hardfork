@@ -90,6 +90,8 @@ pub struct ServedNode {
     /// The addresses the posts came from, in order.
     posted_from: Mutex<Vec<IpAddr>>,
     failures: Mutex<Vec<String>>,
+    /// Why the pool takes no work, while it takes none: the answer of every post and collation.
+    no_work: Mutex<Option<NodeUnavailable>>,
     incoming: Mutex<Vec<(ChainBlock, bool)>>,
     /// Who each incoming block came from, in order.
     incoming_from: Mutex<Vec<heartwood_p2p::scoring::Source>>,
@@ -120,6 +122,7 @@ impl ServedNode {
             posted: Mutex::default(),
             posted_from: Mutex::default(),
             failures: Mutex::default(),
+            no_work: Mutex::default(),
             incoming: Mutex::default(),
             incoming_from: Mutex::default(),
             incoming_sessions: Mutex::default(),
@@ -180,6 +183,16 @@ impl ServedNode {
     /// The pool fails these lines on every post of transactions (the pool's attribution rule).
     pub fn failing(&self, lines: Vec<String>) {
         *lock(&self.failures) = lines;
+    }
+
+    /// The pool has more work waiting than it takes, or no longer.
+    pub fn pool_is_busy(&self, busy: bool) {
+        *lock(&self.no_work) = busy.then_some(NodeUnavailable::Busy);
+    }
+
+    /// The node has stopped: its pool takes no more work.
+    pub fn pool_has_stopped(&self) {
+        *lock(&self.no_work) = Some(NodeUnavailable::Stopped);
     }
 
     /// The blocks handed to the node as incoming, and whether each came from the forger.
@@ -330,6 +343,9 @@ impl NodeServices for ServedNode {
         exclude: Vec<TransactionId>,
     ) -> BoxFuture<'_, Result<Collation, NodeUnavailable>> {
         lock(&self.collations).push(validate);
+        if let Some(why) = *lock(&self.no_work) {
+            return Box::pin(async move { Err(why) });
+        }
         let pool = lock(&self.pool).clone();
         let chain = self.chain_now();
         Box::pin(async move {
@@ -379,6 +395,9 @@ impl NodeServices for ServedNode {
         transactions: Vec<Vec<u8>>,
     ) -> BoxFuture<'_, Result<PostedTransactions, NodeUnavailable>> {
         lock(&self.posted_from).push(from);
+        if let Some(why) = *lock(&self.no_work) {
+            return Box::pin(async move { Err(why) });
+        }
         self.post_transactions_charged(transactions)
     }
 

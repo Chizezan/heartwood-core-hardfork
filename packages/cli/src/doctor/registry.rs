@@ -190,11 +190,12 @@ const ONBOARDING: &[DoctorProfile] = &[DoctorProfile::Onboarding];
 
 /// Every check, in the report's order.
 #[rustfmt::skip]
-pub static ENTRIES: [CheckEntry; 49] = [
+pub static ENTRIES: [CheckEntry; 50] = [
     // Processes.
     CheckEntry { id: "process.roles", area: Area::Process, subjects: &[RELAY, FORGER, Subject::Indexer], sources: &[S::Process, S::Files], statuses: &[P, W, F, U], profiles: DEFAULT, run: checks::process::roles },
     CheckEntry { id: "process.core-role", area: Area::Process, subjects: &[HOST], sources: &[S::Process], statuses: &[K], profiles: DEFAULT, run: checks::process::core_role },
     CheckEntry { id: "relay.start-errors", area: Area::Process, subjects: &[RELAY], sources: &[S::ErrorCapture, S::RelayLog, S::Process], statuses: &[P, F, U, K], profiles: DEFAULT, run: checks::process::relay_start_errors },
+    CheckEntry { id: "relay.pool-busy", area: Area::Process, subjects: &[RELAY], sources: &[S::RelayLog], statuses: &[P, W, U, K], profiles: DEFAULT, run: checks::process::relay_pool_busy },
     // Peers and sync.
     CheckEntry { id: "peers.count", area: Area::Peers, subjects: &[RELAY], sources: &[S::Api, S::Config], statuses: &[P, W, F, U, K], profiles: DEFAULT, run: checks::peers::count },
     CheckEntry { id: "peers.height", area: Area::Peers, subjects: &[RELAY], sources: &[S::Api, S::RelayLog], statuses: &[P, W, F, U, K], profiles: DEFAULT, run: checks::peers::height },

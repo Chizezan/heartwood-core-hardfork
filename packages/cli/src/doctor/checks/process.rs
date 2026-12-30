@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use crate::doctor::registry::CheckInput;
-use crate::doctor::report::Basis::{self, Process};
+use crate::doctor::report::Basis::{self, Log, Process};
 use crate::doctor::report::Status::{self, Fail, Pass, Warn};
 use crate::doctor::report::{Advice, Fact, Finding, keys};
 use crate::doctor::seams::Subject::{self, Host, Relay};
@@ -276,6 +276,31 @@ pub fn relay_start_errors(input: &CheckInput<'_>) -> Vec<Finding> {
         let excerpts = capture.iter().flat_map(|c| c.excerpts.iter());
         found.untrusted = excerpts.take(EXCERPTS).cloned().collect();
         Ok(vec![found])
+    })
+}
+
+/// `relay.pool-busy`: the pool calls that found no room, as the relay's log counts them.
+pub fn relay_pool_busy(input: &CheckInput<'_>) -> Vec<Finding> {
+    on_relay(input, || {
+        let log = input.view.log(Role::Relay)?;
+        log.shows(Level::Warning)?;
+        let mut sums = [0_u64; 3];
+        for event in &log.events {
+            if let LineKind::PoolBusy {
+                posts,
+                requests,
+                forger,
+            } = event.kind
+            {
+                for (sum, more) in sums.iter_mut().zip([posts, requests, forger]) {
+                    *sum = sum.saturating_add(more);
+                }
+            }
+        }
+        let [posts, requests, forger] = sums;
+        let verdict = either(sums == [0; 3], (Pass, "none"), (Warn, "busy"));
+        let facts = ints![posts, requests, forger];
+        Ok(vec![fin(input, Relay, (Log, verdict, facts))])
     })
 }
 

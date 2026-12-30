@@ -249,6 +249,73 @@ fn warn_not_handed(error: &NodeError, now_ms: i64) {
     }
 }
 
+/// How often the calls the pool had no room for are logged: one line a minute at most, whoever
+/// makes them and however many there are.
+const POOL_BUSY_EVERY_MS: i64 = 60_000;
+
+/// A pool call that found no room, by who made it.
+#[derive(Debug, Clone, Copy)]
+enum PoolCaller {
+    /// A peer's post.
+    Post,
+    /// A peer's request.
+    Request,
+    /// The forger's request.
+    Forger,
+}
+
+/// The pool calls that found no room since the last line about them.
+#[derive(Debug)]
+struct PoolBusy {
+    /// When the last line was due, on the monotonic clock; negative before the first.
+    last_ms: std::sync::atomic::AtomicI64,
+    /// By [`PoolCaller`], in its order.
+    calls: [std::sync::atomic::AtomicU64; 3],
+}
+
+impl PoolBusy {
+    const fn new() -> PoolBusy {
+        PoolBusy {
+            last_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
+            calls: [const { std::sync::atomic::AtomicU64::new(0) }; 3],
+        }
+    }
+
+    /// Count a call at `now_ms`; the counts of a line, when one is due, which start again at 0.
+    fn count(&self, caller: PoolCaller, now_ms: i64) -> Option<[u64; 3]> {
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let [posts, requests, forger] = &self.calls;
+        let of_caller = match caller {
+            PoolCaller::Post => posts,
+            PoolCaller::Request => requests,
+            PoolCaller::Forger => forger,
+        };
+        of_caller.fetch_add(1, relaxed);
+        let before = self.last_ms.load(relaxed);
+        let due = now_ms.saturating_sub(before) >= POOL_BUSY_EVERY_MS
+            && (self
+                .last_ms
+                .compare_exchange(before, now_ms, relaxed, relaxed))
+            .is_ok();
+        due.then(|| [posts, requests, forger].map(|calls| calls.swap(0, relaxed)))
+    }
+}
+
+/// The calls of this process's relay.
+static POOL_BUSY: PoolBusy = PoolBusy::new();
+
+/// Count a pool call of `caller` that ended with `result`, when the pool had no room for it.
+fn note_pool_busy<T>(result: &Result<T, NodeUnavailable>, caller: PoolCaller, now_ms: i64) {
+    if !matches!(result, Err(NodeUnavailable::Busy)) {
+        return;
+    }
+    if let Some([posts, requests, forger]) = POOL_BUSY.count(caller, now_ms) {
+        heartwood_kernel::warning!(
+            "The pool had no room for {posts} post(s) and {requests} request(s) of peers and {forger} request(s) of the forger since the last such line"
+        );
+    }
+}
+
 /// Whether a warning last given at `last` is due again at `now_ms`: it is, once in
 /// [`BUSY_WARNING_EVERY_MS`], and the caller that finds it due takes the turn.
 fn warning_due(last: &std::sync::atomic::AtomicI64, now_ms: i64) -> bool {
@@ -435,7 +502,10 @@ fn log_unplanned(
 }
 
 fn unavailable<T>(result: Result<T, NodeError>) -> Result<T, NodeUnavailable> {
-    result.map_err(|_| NodeUnavailable)
+    result.map_err(|error| match error {
+        NodeError::Busy(_) => NodeUnavailable::Busy,
+        _ => NodeUnavailable::Stopped,
+    })
 }
 
 impl RelayServices {
@@ -461,7 +531,11 @@ impl RelayServices {
                 self.node
                     .post_transactions_as(source, entries.clone())
                     .await,
-            )?;
+            );
+            if from.is_some() {
+                note_pool_busy(&result, PoolCaller::Post, self.clock.monotonic_ms());
+            }
+            let result = result?;
             self.announce.record(from, &entries, &result);
             let failures = (result.refused.iter())
                 .filter(|refused| refused.refusal.attributable)
@@ -725,7 +799,14 @@ impl NodeServices for RelayServices {
     ) -> BoxFuture<'_, Result<Collation, NodeUnavailable>> {
         Box::pin(async move {
             let exclude = exclude.into_iter().map(|id| id.0).collect();
-            let transactions = unavailable(self.node.collate(validate, exclude).await)?;
+            let transactions = unavailable(self.node.collate(validate, exclude).await);
+            let caller = if validate {
+                PoolCaller::Forger
+            } else {
+                PoolCaller::Request
+            };
+            note_pool_busy(&transactions, caller, self.clock.monotonic_ms());
+            let transactions = transactions?;
             // Whatever the node thread gives, a reply never holds more than a block can.
             let (now, epoch) = (
                 self.clock.now_ms(),
@@ -1093,6 +1174,21 @@ mod tests {
         fn below_anchor(&self) -> Option<u32> {
             self.below_anchor
         }
+    }
+
+    /// The first call is a line at once, a flood after it is one line a minute with every call in
+    /// it, and none is counted twice.
+    #[test]
+    fn pool_calls_with_no_room_are_one_line_a_minute_with_all_of_them_in_it() {
+        let busy = PoolBusy::new();
+        assert_eq!(busy.count(PoolCaller::Post, 5), Some([1, 0, 0]));
+        for n in 0..1_000 {
+            assert_eq!(busy.count(PoolCaller::Request, 6 + n), None);
+        }
+        assert_eq!(busy.count(PoolCaller::Forger, 60_004), None);
+        assert_eq!(busy.count(PoolCaller::Post, 60_005), Some([1, 1_000, 1]));
+        assert_eq!(busy.count(PoolCaller::Request, 60_006), None);
+        assert_eq!(busy.count(PoolCaller::Request, 200_000), Some([0, 2, 0]));
     }
 
     fn services(node: &Node, calls: &Arc<FakeNode>) -> RelayServices {

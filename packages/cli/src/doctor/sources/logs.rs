@@ -294,6 +294,16 @@ pub enum LineKind {
     AttestationsNotDelivered,
     /// "Could not get unconfirmed transactions from pool".
     PoolUnavailable,
+    /// "The pool had no room for N post(s) and N request(s) of peers and N request(s) of the
+    /// forger since the last such line".
+    PoolBusy {
+        /// The peers' posts.
+        posts: u64,
+        /// The peers' requests.
+        requests: u64,
+        /// The forger's requests.
+        forger: u64,
+    },
     /// "Writing the signing record took N ms".
     SigningRecordSlow {
         /// N.

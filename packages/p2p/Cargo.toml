@@ -317,6 +317,12 @@ required-features = ["node", "difftest"]
 name = "client_rules"
 required-features = ["node", "difftest"]
 
+# What a peer and the forger get from a node whose pool has more work than it takes, over TLS, and
+# how long a socket lives on such answers.
+[[test]]
+name = "busy_pool"
+required-features = ["node", "difftest"]
+
 # The server's controllers over a node that stores a chain of ID blocks: the answers, the limits of
 # the wire specification on both sides, the scoring of a post's failures, two sessions over TLS.
 [[test]]

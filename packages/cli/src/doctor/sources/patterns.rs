@@ -90,6 +90,7 @@ pub const TEMPLATES: &[Template] = &[
     t("AttestationKeysRepeated", Relay, Warning, &["The attestation session from ", " declares ", " keys again; each copy counts as a validator on this node"], None, "packages/p2p/src/attestation_links.rs"),
     t("StatusUnasked", Relay, Warning, &["No peer has asked this relay for its status for ", " minutes, so the attestations of its ", " linked validators reach no other node: other relays count them offline and refuse their revokes as validator_offline. Make the relay's P2P port reachable so that other nodes hold it as a peer, or list a reachable relay first in the forgers' relays, which also moves their block calls to it (docs/operating.md, section 15)"], None, "packages/p2p/src/status_server.rs"),
     t("StatusAskedAgain", Relay, Info, &["A peer asked this relay for its status again: attestations leave it again"], None, "packages/p2p/src/status_server.rs"),
+    t("PoolBusy", Relay, Warning, &["The pool had no room for ", " post(s) and ", " request(s) of peers and ", " request(s) of the forger since the last such line"], None, "packages/core/src/app/services.rs"),
     t("BlockReceived", Relay, Info, &["Received new block forged by validator ", " (#", ") at height ", " with ", " reward on ", ""], Some("📦"), "packages/p2p/src/server/controllers/blocks.rs"),
     t("RemoteAccessNoMatch", Relay, Warning, &["The remoteAccess entry ", " matches no address: it admits no forger"], None, "packages/p2p/src/server/controllers/mod.rs"),
     t("RemoteAccessEmpty", Relay, Warning, &["remoteAccess admits no address: no forger can reach this relay's internal routes"], None, "packages/p2p/src/server/controllers/mod.rs"),
@@ -491,6 +492,11 @@ fn build(kind: &str, c: &[&str]) -> Option<LineKind> {
         },
         "NotAttesting" => K::NotAttesting {
             far_slot: far(FAR_STATUS, c.first()),
+        },
+        "PoolBusy" => K::PoolBusy {
+            posts: c.first()?.parse().ok()?,
+            requests: c.get(1)?.parse().ok()?,
+            forger: c.get(2)?.parse().ok()?,
         },
         "SigningRecordSlow" => K::SigningRecordSlow {
             millis: c.first()?.parse().ok()?,

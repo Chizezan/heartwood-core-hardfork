@@ -38,6 +38,10 @@ const SOURCES: &[(&str, &str)] = &[
         include_str!("../../../packages/core/src/app/relay.rs"),
     ),
     (
+        "packages/core/src/app/services.rs",
+        include_str!("../../../packages/core/src/app/services.rs"),
+    ),
+    (
         "packages/core/src/config.rs",
         include_str!("../../../packages/core/src/config.rs"),
     ),

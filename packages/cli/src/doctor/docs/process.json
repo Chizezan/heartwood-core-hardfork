@@ -78,6 +78,28 @@
         "other": "The relay stopped at start with an error the doctor does not sort. Read its error log with `heartwood relay log --error`. See https://docs.iceroot.com/validators/doctor/#relay-start-errors."
       },
       "docs": "https://docs.iceroot.com/validators/doctor/#relay-start-errors"
+    },
+    {
+      "id": "relay.pool-busy",
+      "title": "Pool calls with no room",
+      "area": "process",
+      "subjects": [
+        "relay"
+      ],
+      "sources": [
+        "the relay's log"
+      ],
+      "rules": {
+        "pass": "The relay's log shows no call that the pool had no room for.",
+        "warn": "It shows some: the pool had more work waiting than it takes.",
+        "unknown": "The relay's log could not be read, or its level hides the lines needed.",
+        "skipped": "This host does not run a relay."
+      },
+      "advice": {
+        "none": "The pool had room for every call in the window.",
+        "busy": "The pool had more work waiting than it takes: it had no room for {posts} post(s) and {requests} request(s) of peers and {forger} request(s) of the forger. The relay writes this at most once a minute, with the calls since the line before. A short burst needs nothing: a peer asks again, and no peer is banned for it. If it goes on, look at the host's load (host.resources), and keep the relay that a forger uses behind sentries: a block for which the forger's request found no room holds no transactions. See https://docs.iceroot.com/validators/doctor/#relay-pool-busy."
+      },
+      "docs": "https://docs.iceroot.com/validators/doctor/#relay-pool-busy"
     }
   ]
 }

@@ -31,6 +31,7 @@ use crate::config::{Package, RelayConfig};
 use heartwood_cli::Role;
 
 mod activation;
+mod busy_pool;
 #[cfg(test)]
 mod digest;
 mod facts;

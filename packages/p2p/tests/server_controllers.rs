@@ -32,7 +32,9 @@ use heartwood_p2p::node_services::PeerSide;
 use heartwood_p2p::peer::Peer;
 use heartwood_p2p::scoring::{ScoreRules, Scoring};
 use heartwood_p2p::server::controllers::Controllers;
-use heartwood_p2p::server::seams::{RouteHandlers, ServerRefusal, ServerRequest, SessionId};
+use heartwood_p2p::server::seams::{
+    PoolNote, RouteHandlers, ServerRefusal, ServerRequest, SessionId,
+};
 use heartwood_p2p::tls::{self, TlsProfile};
 use heartwood_p2p::transport::{Dial, Stream};
 use heartwood_p2p_wire::RouteId;
@@ -125,6 +127,7 @@ impl Bench {
             session: SessionId(1),
             from_forger: ip == forger(),
             node_id,
+            pool: PoolNote::default(),
         };
         self.controllers.handle(route, request).await
     }

@@ -24,7 +24,9 @@ use super::ServerOptions;
 use super::await_block::await_block;
 use super::ban_hammer::BanHammer;
 use super::rate_limit::InboundLimiter;
-use super::seams::{RouteHandlers, ServerRefusal, ServerRequest, SessionId, SocketClosed};
+use super::seams::{
+    PoolAnswer, PoolNote, RouteHandlers, ServerRefusal, ServerRequest, SessionId, SocketClosed,
+};
 use super::validation::{VersionGate, check_derived_size, check_request, check_size};
 use crate::node_services::{AwaitRecord, NodeServices, PeerSide};
 use crate::scoring::{Offence, Source, Violation};
@@ -37,6 +39,8 @@ pub struct Answer {
     /// `connection: close`: a refusal to a caller that is not the forger. Over nes it only
     /// changes the text the refusal carries on (see [`super::session::reply`]).
     pub close: bool,
+    /// What the pool did with the request, when it asked the pool for work.
+    pub pool: Option<PoolAnswer>,
 }
 
 /// What the plugin chain is made of.
@@ -96,8 +100,10 @@ impl Plugins {
         closed: SocketClosed,
     ) -> Answer {
         let from_forger = self.is_forger(ip);
+        let pool = PoolNote::default();
+        let note = pool.clone();
         let result = match route {
-            Some(route) => (self.chain(route, payload, ip, session, from_forger, closed)).await,
+            Some(route) => (self.chain(route, payload, ip, session, closed, note)).await,
             None => Err(ServerRefusal::new(404, "Not Found")),
         };
         if let Err(refusal) = &result
@@ -125,7 +131,12 @@ impl Plugins {
             }
         }
         let close = !from_forger && result.is_err();
-        Answer { result, close }
+        let pool = pool.get();
+        Answer {
+            result,
+            close,
+            pool,
+        }
     }
 
     async fn chain(
@@ -134,9 +145,10 @@ impl Plugins {
         payload: Vec<u8>,
         ip: IpAddr,
         session: SessionId,
-        from_forger: bool,
         closed: SocketClosed,
+        pool: PoolNote,
     ) -> Result<Vec<u8>, ServerRefusal> {
+        let from_forger = self.is_forger(ip);
         let parts = &self.parts;
         let public = !route.is_internal();
         if !public && !from_forger {
@@ -199,6 +211,7 @@ impl Plugins {
             session,
             from_forger,
             node_id: parts.ban_hammer.node_of(session),
+            pool,
         };
         parts.handlers.handle(route, request).await
     }

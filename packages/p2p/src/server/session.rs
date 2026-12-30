@@ -57,7 +57,7 @@ use super::listener::{
     CLOSE_BACKLOG, Frame, FrameReader, FrameWriter, MAX_BACKLOG, MAX_MESSAGE, Writes,
 };
 use super::plugins::{Answer, Plugins};
-use super::seams::{SessionId, SocketClosed};
+use super::seams::{PoolAnswer, SessionId, SocketClosed};
 use crate::handshake::{HelloRefusal, refusal_answer};
 use crate::scoring::Violation;
 
@@ -70,6 +70,13 @@ pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a socket the server closes waits for the client's close frame, unless a newer socket
 /// from its address opens first.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a socket may have had nothing from the pool but busy answers, from the first of them,
+/// before one more of them ends it (see [`BusyPool`]).
+const BUSY_POOL_TIME: Duration = Duration::from_secs(60);
+/// The fewest posts among those answers that end the socket.
+const BUSY_POOL_POSTS: u32 = 10;
+/// The fewest requests among them that end the socket.
+const BUSY_POOL_REQUESTS: u32 = 30;
 /// Two client pings closer than this end the socket.
 const PING_LIMIT: Duration = Duration::from_secs(1);
 /// The largest hello subscription payload read.
@@ -199,6 +206,17 @@ async fn await_close(
     .await;
 }
 
+/// The answers a socket has had from a pool with no room since the pool last served it. A socket
+/// that has had enough of them for [`BUSY_POOL_TIME`] ends, and nobody is banned: an honest peer
+/// reaches another node, and one that only keeps the pool busy does not hold a socket for it.
+#[derive(Debug)]
+struct BusyPool {
+    /// When the first of them was given.
+    since: Instant,
+    posts: u32,
+    requests: u32,
+}
+
 /// The nes server session of one socket.
 pub struct ServerSession {
     parts: SessionParts,
@@ -214,6 +232,8 @@ pub struct ServerSession {
     last_ping: Option<Instant>,
     /// When the messages after the hello of the last second came.
     recent: VecDeque<Instant>,
+    /// The busy answers of the pool since it last served the socket.
+    busy_pool: Option<BusyPool>,
 }
 
 impl ServerSession {
@@ -229,6 +249,7 @@ impl ServerSession {
             in_flight: 0,
             last_ping: None,
             recent: VecDeque::new(),
+            busy_pool: None,
         }
     }
 
@@ -282,6 +303,11 @@ impl ServerSession {
                         break stop;
                     }
                     self.in_flight = self.in_flight.saturating_sub(1);
+                    if self.pool_too_busy(answer.pool) {
+                        let ip = self.parts.ip;
+                        debug!("Dropped the socket of {ip}, for which the pool had no room for long");
+                        break Stop::Terminate(None);
+                    }
                     match reply(answer) {
                         Reply::Payload(payload) => self.send(&writer, &Message::response(id, payload)),
                         Reply::Graceful(body) => self.send(&writer, &Message::graceful_error(id, &body)),
@@ -344,6 +370,33 @@ impl ServerSession {
             }
             Stop::Ended => SessionEnd::Closed,
         }
+    }
+
+    /// Count what the pool did with a request; whether the socket has had nothing but busy answers
+    /// for too long.
+    fn pool_too_busy(&mut self, answer: Option<PoolAnswer>) -> bool {
+        let post = match answer {
+            None => return false,
+            Some(PoolAnswer::Served) => {
+                self.busy_pool = None;
+                return false;
+            }
+            Some(PoolAnswer::BusyPost) => true,
+            Some(PoolAnswer::BusyRequest) => false,
+        };
+        let busy = self.busy_pool.get_or_insert_with(|| BusyPool {
+            since: Instant::now(),
+            posts: 0,
+            requests: 0,
+        });
+        let count = if post {
+            &mut busy.posts
+        } else {
+            &mut busy.requests
+        };
+        *count = count.saturating_add(1);
+        busy.since.elapsed() >= BUSY_POOL_TIME
+            && (busy.posts >= BUSY_POOL_POSTS || busy.requests >= BUSY_POOL_REQUESTS)
     }
 
     /// A frame from the client; the stop it causes.

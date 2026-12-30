@@ -37,7 +37,9 @@ use heartwood_p2p::attestation::{AttestationStore, record, verified};
 use heartwood_p2p::attestation_links::AttestationLinks;
 use heartwood_p2p::chain::ChainBlock;
 use heartwood_p2p::node_id::NodeId;
-use heartwood_p2p::server::seams::{ServerRefusal, ServerRequest, SessionEvents, SessionId};
+use heartwood_p2p::server::seams::{
+    PoolNote, ServerRefusal, ServerRequest, SessionEvents, SessionId,
+};
 use heartwood_p2p::view::{BlockPing, ChainView, ValidatorInfo};
 use heartwood_p2p_wire::internal::AttestationRequest;
 use heartwood_pool::{Entry, ValidatorVersions};
@@ -89,6 +91,7 @@ impl Bridge {
             session: self.session,
             from_forger: true,
             node_id: Some(NodeId::of(&self.key).0),
+            pool: PoolNote::default(),
         }
     }
 

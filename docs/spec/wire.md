@@ -112,6 +112,11 @@ hello's `nodeId` must equal it (`node_id_mismatch`). The TLS profile is unchange
   disconnected for the period of the option `finalityConflictDisconnectSeconds` (`config.md`): its node id's sessions
   are refused and not dialled until the period ends. It is not scored or banned, and its address and subnet are not
   limited.
+- **A pool with no room.** A node's transaction pool takes a bounded amount of waiting work. When it has no room, the
+  node answers a peer's post with no accepted id and a peer's request for the pool with the pool's size and no
+  transaction, and the socket stays open. A socket that has had nothing from the pool but such answers for 60 s, at
+  least 10 posts or 30 requests among them, is closed without a ban. The forger link's request fails instead. These
+  are local node limits.
 - **No weaker transport.** The listener has no plaintext port, and a dial that does not complete the
   profile is not retried in plaintext.
 
