@@ -680,6 +680,7 @@ pub(crate) fn check_keys(
     passphrase_file: Option<&Path>,
     flag: Option<&str>,
 ) -> Result<(), ForgerError> {
+    let first = super::relay::publish_first(instance, &config_forger::path(&instance.paths.config));
     check_keys_in(
         &instance.paths.config,
         &instance.network,
@@ -687,6 +688,7 @@ pub(crate) fn check_keys(
         passphrase_file,
         Some((instance.role, flag)),
     )
+    .map_err(|error| config(format!("{first}{error}")))
 }
 
 /// The key file of `config_dir` for a forger of the core role on `network`, checked as a forger's

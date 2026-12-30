@@ -705,7 +705,28 @@ pub(crate) fn check_started_node_key(
         )));
     }
     let unlock = Unlocker::new(passphrase_file.map(Path::to_path_buf));
-    open_node_key(dir, &instance.network, &instance.token, &unlock).map(|_| ())
+    let first = publish_first(instance, &node_key::path(dir));
+    open_node_key(dir, &instance.network, &instance.token, &unlock)
+        .map(|_| ())
+        .map_err(|error| config(format!("{first}{error}")))
+}
+
+/// What the start of `instance` says before the refusal over `key`, a key file of its role that is
+/// not there, while `config publish` has written nothing yet: that this comes first. Empty else.
+pub(super) fn publish_first(instance: &heartwood_cli::instance::Instance, key: &Path) -> String {
+    let dir = &instance.paths.config;
+    let missing = |e: std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    if !fs::symlink_metadata(key).is_err_and(missing)
+        || heartwood_kernel::config::env::published(dir)
+    {
+        return String::new();
+    }
+    format!(
+        "{} holds no configuration yet: run `heartwood config publish --network {}{}` first; after that, ",
+        dir.display(),
+        instance.network,
+        heartwood_cli::instance::token_option(&instance.token)
+    )
 }
 
 /// Why a started `role` cannot open a sealed key, and what to do: give `flag`, the option of the

@@ -1297,6 +1297,43 @@ fn start_all_with_no_known_role_says_so_and_a_running_forger_is_refused_before_i
     refused(&out, 1, "already running");
 }
 
+/// Where nothing was published yet, the start of every role that misses its key file names `config
+/// publish` before the key, whatever else the folder holds; once published, the key alone.
+#[test]
+fn a_start_before_config_publish_names_it_first_also_in_a_folder_that_holds_other_files() {
+    let home = Home::new("publish-first", "early");
+    home.crypto();
+    let config = home.dir.join("config/early/devnet");
+    let key = fs::read(config.join("node-key.json")).unwrap();
+    fs::remove_file(config.join("node-key.json")).unwrap();
+    let publish = "heartwood config publish --network devnet --token early";
+    let starts = [
+        ("relay", "node-key.json"),
+        ("indexer", "node-key.json"),
+        ("forger", "validators.json"),
+        ("core", "validators.json"),
+    ];
+    for (role, file) in starts {
+        let out = home.run(&[role, "start"]);
+        refused(&out, 1, publish);
+        let stderr = text(&out.stderr);
+        let (first, then) = (stderr.find(publish), stderr.find(file));
+        assert!(then.is_some() && first < then, "{role}: {stderr}");
+        assert!(home.state(role).is_none(), "{role} was started");
+    }
+    // The key that was there first stays, and the command works with no flag more.
+    fs::write(config.join("node-key.json"), &key).unwrap();
+    ok(&home.run(&["config", "publish"]));
+    assert_eq!(fs::read(config.join("node-key.json")).unwrap(), key);
+    fs::remove_file(config.join("node-key.json")).unwrap();
+    for (role, file) in starts {
+        let out = home.run(&[role, "start"]);
+        refused(&out, 1, file);
+        assert!(!text(&out.stderr).contains("config publish"), "{role}");
+    }
+    refused(&home.run(&["config", "publish"]), 1, "--force");
+}
+
 #[test]
 fn the_same_token_given_twice_is_one_token() {
     let home = Home::new("same-token", "m20");

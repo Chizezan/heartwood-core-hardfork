@@ -29,6 +29,9 @@ use crate::config::names;
 /// The key parts that the reference's nested assignment skips.
 const PROTOTYPE: [&str; 3] = ["__proto__", "prototype", "constructor"];
 
+/// The files `config publish` writes into a configuration directory.
+pub const PUBLISHED: [&str; 4] = [".env", "app.json", "peers.json", "config.json"];
+
 /// The node's environment: every variable, after the `.env` files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Env {
@@ -109,11 +112,7 @@ pub fn load(
         if error.kind() != std::io::ErrorKind::NotFound {
             return fail(format!("cannot be read: {error}"));
         }
-        let fresh = match config_dir.read_dir() {
-            Ok(mut entries) => entries.next().is_none(),
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        };
-        let hint = if fresh {
+        let hint = if !published(config_dir) {
             "Run heartwood config publish --network <network> to create the configuration."
         } else {
             "Check the selected network and restore .env from backup. Publishing with --force also replaces peers.json, app.json and config.json."
@@ -141,6 +140,18 @@ pub fn load(
         vars.insert(key, text);
     }
     Ok(Env { vars, unread })
+}
+
+/// Whether `config_dir` holds one of the files of `config publish` ([`PUBLISHED`]), whatever else is in
+/// it. A link in the place of one, and an entry that cannot be looked at, count as one.
+pub fn published(config_dir: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    PUBLISHED.iter().any(
+        |name| match std::fs::symlink_metadata(config_dir.join(name)) {
+            Ok(_) => true,
+            Err(error) => !matches!(error.kind(), NotFound | NotADirectory),
+        },
+    )
 }
 
 /// Whether the node's load skips `key`, a key of its `.env` file: a dotted part of it names
@@ -218,6 +229,46 @@ mod tests {
         assert!(unreadable.starts_with("cannot be read"));
         assert!(!unreadable.contains("backup"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Keys and the chain's files alone are a configuration that was never published: there is no
+    /// `.env` to restore and nothing of `config publish` to write over. Any of its four files, a
+    /// link in the place of one included, is one that was.
+    #[test]
+    fn a_missing_env_beside_keys_alone_asks_for_the_first_publish() {
+        let dir = scratch("keys-alone");
+        fs::create_dir(dir.join("crypto")).unwrap();
+        fs::write(dir.join("node-key.json"), "{}").unwrap();
+        fs::write(dir.join("validators.json"), "{}").unwrap();
+        let detail = || load(&dir, &dir, "heartwood", []).unwrap_err().detail;
+        let first = detail();
+        assert!(
+            first.contains("heartwood config publish --network"),
+            "{first}"
+        );
+        assert!(
+            !first.contains("backup") && !first.contains("--force"),
+            "{first}"
+        );
+        for name in ["app.json", "peers.json", "config.json"] {
+            fs::write(dir.join(name), "").unwrap();
+            let partial = detail();
+            assert!(
+                partial.contains("restore .env from backup"),
+                "{name}: {partial}"
+            );
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        for name in [".env", "app.json", "peers.json", "config.json"] {
+            std::os::unix::fs::symlink(dir.join("nowhere"), dir.join(name)).unwrap();
+            let linked = detail();
+            assert!(
+                linked.contains("restore .env from backup"),
+                "{name}: {linked}"
+            );
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

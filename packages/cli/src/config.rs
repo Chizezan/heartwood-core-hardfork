@@ -1,5 +1,5 @@
 //! `config publish`: an instance's configuration files from the built-in template (for any network
-//! name; an existing directory refused without `--force`), and the writer of the key files that
+//! name; refused without `--force` where one of them is), and the writer of the key files that
 //! the other configuration commands share (0600, four-space indentation and a final newline,
 //! through a synced temporary file and a rename).
 //!
@@ -83,7 +83,7 @@ impl fmt::Display for Published {
 /// A configuration command failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ConfigError {
-    /// The configuration directory holds files and `--force` was not given.
+    /// The configuration directory holds a file that `publish` writes and `--force` was not given.
     #[error("Please use the --force flag if you wish to overwrite the existing configuration")]
     Exists {
         /// The directory.
@@ -171,11 +171,11 @@ pub fn can_write_in(dir: &Path) -> bool {
     access(dir, AccessFlags::W_OK | AccessFlags::X_OK).is_ok()
 }
 
-/// Write `instance`'s configuration files from the template; with `force`, over an existing
-/// directory's.
+/// Write `instance`'s configuration files from the template, beside the keys and crypto files that
+/// are there; with `force`, over an existing directory's.
 pub fn publish(instance: &Instance, force: bool) -> Result<Published, ConfigError> {
     let dir = &instance.paths.config;
-    if !force && fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()) {
+    if !force && heartwood_kernel::config::env::published(dir) {
         return Err(ConfigError::Exists { dir: dir.clone() });
     }
     fs::create_dir_all(dir).map_err(|e| io(dir, e))?;

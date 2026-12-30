@@ -3,7 +3,7 @@
 //! directories, and the colon spellings of the `config` commands.
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use heartwood_cli::argv::rewrite;
@@ -137,6 +137,83 @@ fn publish_fills_a_directory_that_exists_and_is_empty() {
     fs::create_dir_all(&instance.paths.config).unwrap();
     publish(&instance, false).unwrap();
     assert_eq!(fs::read_dir(&instance.paths.config).unwrap().count(), 4);
+}
+
+/// Beside keys and the chain's files that were there first, `publish` writes its four files with no
+/// `--force` and leaves the others byte for byte. One of its own files, a link or a folder in the
+/// place of one, or a folder it may not look into is still refused, and nothing is written.
+#[test]
+fn publish_writes_beside_the_keys_and_refuses_beside_any_file_of_its_own() {
+    let own = [".env", "app.json", "peers.json", "config.json"];
+    let kept = [
+        ("node-key.json", 0o600),
+        ("validators.json", 0o600),
+        ("consensus.key", 0o600),
+        ("crypto/network.json", 0o644),
+    ];
+    let with_keys = |name: &str| {
+        let instance = instance(&scratch(name));
+        let config = instance.paths.config.clone();
+        fs::create_dir_all(config.join("crypto")).unwrap();
+        for (file, mode) in kept {
+            fs::write(config.join(file), format!("{file}\u{0}\n")).unwrap();
+            fs::set_permissions(config.join(file), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        (instance, config)
+    };
+    let untouched = |config: &Path| {
+        for (file, bits) in kept {
+            let bytes = fs::read(config.join(file)).unwrap();
+            assert_eq!(bytes, format!("{file}\u{0}\n").as_bytes(), "{file}");
+            assert_eq!(mode(&config.join(file)), bits, "{file}");
+        }
+    };
+    let (node, config) = with_keys("publish-beside-keys");
+    let published = publish(&node, false).unwrap();
+    assert_eq!(published.files, own.map(|name| config.join(name)));
+    untouched(&config);
+    // Its own files are there now.
+    let again = publish(&node, false).unwrap_err();
+    assert!(matches!(again, ConfigError::Exists { .. }), "{again:?}");
+
+    let listed = |config: &Path| {
+        let entries = fs::read_dir(config).unwrap();
+        let mut names: Vec<_> = entries.map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    for (at, name) in own.into_iter().enumerate() {
+        for kind in ["file", "link", "folder"] {
+            let (node, config) = with_keys(&format!("publish-{kind}-{at}"));
+            let place = config.join(name);
+            match kind {
+                "file" => fs::write(&place, "mine").unwrap(),
+                "link" => symlink(config.join("nowhere"), &place).unwrap(),
+                _ => fs::create_dir(&place).unwrap(),
+            }
+            let before = listed(&config);
+            let refused = publish(&node, false).unwrap_err();
+            assert!(
+                matches!(refused, ConfigError::Exists { .. }),
+                "{name}, {kind}: {refused:?}"
+            );
+            assert_eq!(listed(&config), before, "{name}, {kind}");
+            untouched(&config);
+        }
+    }
+    // A folder that cannot be searched may hold them. Root searches any.
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let (node, config) = with_keys("publish-unreadable");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let refused = publish(&node, false);
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(refused, Err(ConfigError::Exists { .. })),
+        "{refused:?}"
+    );
+    untouched(&config);
 }
 
 #[test]
