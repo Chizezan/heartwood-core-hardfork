@@ -263,10 +263,73 @@ fn set_refuses_a_name_that_the_node_does_not_know() {
             "HEARTWOOD_P2P_HOTS=1\n"
         );
     }
-    for key in ["HEARTWOOD_P2P_PORT", "HEARTWOOD_API_PORT", "MY_OWN"] {
+    for key in ["HEARTWOOD_P2P_PORT", "HEARTWOOD_P2P_HOST", "MY_OWN"] {
         set(&instance, key, "46111").unwrap();
         assert_eq!(get(&instance, key).unwrap().as_deref(), Some("46111"));
     }
+}
+
+/// The names of the API's settings, which `app.json` holds.
+const API_NAMES: [&str; 9] = [
+    "HEARTWOOD_API_HOST",
+    "HEARTWOOD_API_PORT",
+    "HEARTWOOD_API_DISABLED",
+    "HEARTWOOD_API_TRUST_PROXY",
+    "HEARTWOOD_API_RATE_LIMIT_DISABLED",
+    "HEARTWOOD_API_RATE_LIMIT_WHITELIST",
+    "HEARTWOOD_API_RATE_LIMIT_BLACKLIST",
+    "HEARTWOOD_API_RATE_LIMIT_USER_LIMIT",
+    "HEARTWOOD_API_RATE_LIMIT_USER_EXPIRES",
+];
+
+/// `set` refuses a name of the API's settings without a word of the value, and the file stays.
+#[test]
+fn set_refuses_the_names_of_the_apis_settings() {
+    let instance = with_env("api-refused", Some("A=1\n"));
+    for key in API_NAMES {
+        let refused = set(&instance, key, "zq7391").unwrap_err().to_string();
+        let start = format!("{key} is not read from .env");
+        assert!(refused.starts_with(&start), "{refused}");
+        // The API's rate limit has no lists of addresses: there is no place to name.
+        let none = key.ends_with("LIST");
+        assert_eq!(refused.contains("app.json"), !none, "{refused}");
+        assert_eq!(refused == start, none, "{refused}");
+        assert!(!refused.contains("zq7391"), "{refused}");
+    }
+    let late = set(&instance, "HEARTWOOD_API_HOST zq7391", "1").unwrap_err();
+    assert!(!late.to_string().contains("zq7391"), "{late}");
+    assert_eq!(fs::read_to_string(file(&instance)).unwrap(), "A=1\n");
+}
+
+/// Lines under the names of the API's settings that are in the file already are shown by `list` and
+/// `get`, stay when another variable is set, and one taken out of the file is gone.
+#[test]
+fn lines_of_the_apis_settings_are_listed_kept_and_can_be_taken_out() {
+    let lines = API_NAMES.map(|name| format!("{name}=zq7391\n"));
+    let instance = with_env("api-lines", Some(&(lines.concat() + "A=1\n")));
+    let held = |there: &[&str]| {
+        let (vars, shown) = (list(&instance).unwrap(), list_text(&instance).unwrap());
+        for name in API_NAMES {
+            let has = there.contains(&name);
+            assert_eq!(
+                vars.contains(&(name.into(), "zq7391".into())),
+                has,
+                "{name}"
+            );
+            assert_eq!(shown.contains(&format!("{name} ")), has, "{shown}");
+            let got = get_text(&instance, name);
+            assert_eq!(got.is_ok_and(|text| text == "zq7391\n"), has, "{name}");
+        }
+    };
+    held(&API_NAMES);
+    set(&instance, "HEARTWOOD_P2P_PORT", "46111").unwrap();
+    set(&instance, "A", "2").unwrap();
+    held(&API_NAMES);
+    let text = fs::read_to_string(file(&instance)).unwrap();
+    fs::write(file(&instance), text.replace(&lines[1], "")).unwrap();
+    set(&instance, "A", "3").unwrap();
+    held(&[&API_NAMES[..1], &API_NAMES[2..]].concat());
+    assert_eq!(get(&instance, "A").unwrap().as_deref(), Some("3"));
 }
 
 #[test]

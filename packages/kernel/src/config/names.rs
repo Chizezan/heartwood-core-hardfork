@@ -92,14 +92,10 @@ const KEPT_VARIABLES: &[&str] = &[
     "SERVICE_MANAGER", "SERVICE_UNIT",
 ];
 
-/// The other variables that count as known in `.env`: those of the API, which the documentation
-/// accepts there although `app.json` holds these settings, and those that a unit file, a build or
-/// a tool of the repository sets for its own use.
+/// The other variables that count as known in `.env`: those that a unit file, a build or a tool of
+/// the repository sets for its own use.
 #[rustfmt::skip]
 const OTHER_VARIABLES: &[&str] = &[
-    "API_HOST", "API_PORT", "API_DISABLED", "API_TRUST_PROXY",
-    "API_RATE_LIMIT_DISABLED", "API_RATE_LIMIT_WHITELIST", "API_RATE_LIMIT_BLACKLIST",
-    "API_RATE_LIMIT_USER_LIMIT", "API_RATE_LIMIT_USER_EXPIRES",
     "SERVICE_SCOPE",
     "RELEASE", "GIT_COMMIT",
     "DEVNET_PREFIX", "DIFFTEST_DIR", "PANIC_SEAM", "SELFTEST_VECTORS",
@@ -127,17 +123,31 @@ pub fn not_read_from_file(name: &str) -> Option<&'static str> {
     found.map(|(_, how)| *how)
 }
 
-/// Why nothing reads a line of the `.env` file under `name`, when that has the node's prefix and is
-/// no known variable, a mistyped one say: why the earlier node's setting is gone, or that there is no
-/// such setting. `None` for a known variable and for a name without the prefix.
-pub fn unknown_in_file(name: &str) -> Option<&'static str> {
-    let suffix = name.strip_prefix(VARIABLE_PREFIX)?;
+/// The name to say about a line of the `.env` file under `key` that nothing reads, and what follows
+/// "is not read": `: ` and where to set it instead ([`not_read_from_file`]), where `app.json` holds
+/// it, why the earlier node's setting is gone or that there is no such setting; nothing for a list of
+/// the API's rate limit, which has no place. `None` for a known variable and a key without the node's
+/// prefix. The name ends where the key holds what no name does: a part of the value may follow.
+pub fn unread_in_file(key: &str) -> Option<(&str, String)> {
+    let suffix = key.strip_prefix(VARIABLE_PREFIX)?;
+    let name = key
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()?;
     let known = [KEPT_VARIABLES, OTHER_VARIABLES];
-    if suffix.starts_with(TEST_VARIABLES) || known.iter().any(|list| list.contains(&suffix)) {
+    let how = if name != key {
+        "more than a name stands before its `=` or `:`"
+    } else if let Some(how) = not_read_from_file(key) {
+        how
+    } else if suffix.starts_with(TEST_VARIABLES) || known.iter().any(|list| list.contains(&suffix))
+    {
         return None;
-    }
-    let removed = REMOVED_VARIABLES.iter().find(|(key, _)| *key == suffix);
-    Some(removed.map_or("no setting of the node has this name", |(_, how)| *how))
+    } else if ["API_RATE_LIMIT_WHITELIST", "API_RATE_LIMIT_BLACKLIST"].contains(&suffix) {
+        return Some((name, String::new()));
+    } else {
+        let removed = REMOVED_VARIABLES.iter().find(|(key, _)| *key == suffix);
+        removed.map_or("no setting of the node has this name", |(_, how)| *how)
+    };
+    Some((name, format!(": {how}")))
 }
 
 /// The variables of the earlier node that have no counterpart, with the reason. A setting that moved

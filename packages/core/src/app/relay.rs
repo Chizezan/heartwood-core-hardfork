@@ -2133,6 +2133,41 @@ mod tests {
         serving.stop(Ok(())).await.expect("a clean stop");
     }
 
+    /// A relay whose `.env` has a line under each name of the API's settings starts, warned of all
+    /// nine, and serves the API where `app.json` says and not where a line does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relay_starts_with_the_names_of_the_apis_settings_in_its_env_file() {
+        let tree = Tree::new("env-api-starts");
+        heartwood_cli::node_key::generate(&tree.config(), false).unwrap();
+        fs::write(
+            tree.config().join(".env"),
+            super::super::testing::api_lines("1"),
+        )
+        .unwrap();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let path = tree.config().join("app.json");
+        let mut app: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let api = serde_json::json!({"package": "heartwood-api", "options": {"server": {"http": {"port": port}}}});
+        app["relay"]["plugins"].as_array_mut().unwrap().push(api);
+        fs::write(&path, app.to_string()).unwrap();
+        let relay = tree.load();
+        let warned = relay
+            .warnings
+            .iter()
+            .filter(|w| w.contains(".env is not read"));
+        assert_eq!(warned.count(), 9, "{:?}", relay.warnings);
+        let mut prepared = prepare(&relay, &RelayRun::default()).expect("a relay in order");
+        prepared.p2p.host = "127.0.0.1".parse().unwrap();
+        prepared.p2p.port = 0;
+        let serving = Serving::start(&relay, prepared, 0).await.expect("a relay");
+        let open = tokio::net::TcpStream::connect(("127.0.0.1", port)).await;
+        assert!(open.is_ok(), "{open:?}");
+        serving.stop(Ok(())).await.expect("a clean stop");
+    }
+
     /// The release checkpoint of the configuration reaches the running relay's node thread: a
     /// plain `checkpoint.json` beside the network files, above the stored tip.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

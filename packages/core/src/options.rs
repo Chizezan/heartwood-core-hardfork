@@ -562,6 +562,44 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The place that the text about a line of `.env` names for each setting of the API is an option
+    /// that the API's reader takes: a wrong value there is refused under that very key. The two lists
+    /// of the earlier rate limit have none.
+    #[test]
+    fn the_places_named_for_the_apis_variables_are_options_the_api_reads() {
+        let dir = crate::app::testing::Scratch::new("api-places");
+        let lines = crate::app::testing::api_lines("1");
+        std::fs::write(dir.path().join(".env"), lines).unwrap();
+        let env = heartwood_kernel::config::env::load(dir.path(), dir.path(), "t", []).unwrap();
+        let start = |name: &str| format!("HEARTWOOD_API_{name} in ");
+        let line = |name: &str| {
+            let found = env.unread().iter().find(|w| w.starts_with(&start(name)));
+            found.unwrap_or_else(|| panic!("no warning of {name}"))
+        };
+        for (name, key) in [
+            ("HOST", "server.http.host"),
+            ("PORT", "server.http.port"),
+            ("DISABLED", "server.http.enabled"),
+            ("TRUST_PROXY", "plugins.trustedProxies"),
+            ("RATE_LIMIT_DISABLED", "plugins.rateLimit.enabled"),
+            ("RATE_LIMIT_USER_LIMIT", "plugins.rateLimit.requests"),
+            ("RATE_LIMIT_USER_EXPIRES", "plugins.rateLimit.windowSeconds"),
+        ] {
+            let words: Vec<&str> = line(name).split(' ').collect();
+            assert!(words.contains(&key) && words.contains(&API), "{words:?}");
+            let wrong = key
+                .rsplit('.')
+                .fold(json!({"no": "value"}), |value, part| json!({part: value}));
+            assert_eq!(api(&wrong, Some(4003)).unwrap_err().key, key);
+        }
+        for list in ["whitelist", "blacklist"] {
+            let line = line(&format!("RATE_LIMIT_{}", list.to_uppercase()));
+            assert!(line.ends_with(".env is not read"), "{line}");
+            let entry = json!({"plugins": {"rateLimit": {list: {"no": "value"}}}});
+            assert_eq!(api(&entry, Some(4003)), api(&json!({}), Some(4003)));
+        }
+    }
+
     #[test]
     fn the_api_listens_on_loopback_at_the_networks_port_unless_the_operator_says_otherwise() {
         let given = api(&json!({}), Some(4003)).unwrap().unwrap();

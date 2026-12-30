@@ -1945,6 +1945,62 @@ fn force_and_y_confirm_as_yes_does() {
     }
 }
 
+/// The names of the API's settings in `.env` are nothing to an update: it says and does what it does
+/// without them, and the new binary's look at the role's start (`internal parse-argv`) passes.
+#[test]
+fn an_update_goes_on_with_the_names_of_the_apis_settings_in_the_env_file() {
+    let limits = [
+        "DISABLED",
+        "WHITELIST",
+        "BLACKLIST",
+        "USER_LIMIT",
+        "USER_EXPIRES",
+    ];
+    let limits = limits.map(|name| format!("RATE_LIMIT_{name}"));
+    let names = ["HOST", "PORT", "DISABLED", "TRUST_PROXY"].map(String::from);
+    let lines = (names.into_iter().chain(limits)).map(|n| format!("HEARTWOOD_API_{n}=zq7391\n"));
+    let lines: String = lines.collect();
+    let said = [("env-plain", ""), ("env-api-names", lines.as_str())].map(|(test, more)| {
+        let home = Home::new(test);
+        home.channel(TAG, -86_400, 180);
+        home.publish(&wrapper(TAG), &home.key);
+        ok(&home.run(&["config", "publish", "--network", "testnet"]));
+        let config = home.dir.join("config/heartwood/testnet");
+        // The two files that the release does not hold for the test network.
+        fs::create_dir_all(config.join("crypto")).unwrap();
+        for file in ["genesisBlock.json", "exceptions.json"] {
+            fs::write(config.join("crypto").join(file), "{}").unwrap();
+        }
+        let env = config.join(".env");
+        let text = fs::read_to_string(&env).unwrap();
+        fs::write(&env, format!("{more}{text}")).unwrap();
+        let pass = home.sealed_node_key();
+        home.start("relay", &pass);
+        let pid = home.pid("relay");
+        let node = ["/x/heartwood", "relay", "run", "--network", "testnet"];
+        ok(&home.run(&[&["internal", "parse-argv", "--"], &node[..]].concat()));
+        let out = home.update(&["--yes", "--restart", "--passphrase-file", &pass]);
+        let stdout = ok(&out);
+        assert!(
+            stdout.contains("started heartwood-testnet-relay"),
+            "{stdout}"
+        );
+        assert_eq!(home.status("relay"), "online");
+        assert_ne!(home.pid("relay"), pid);
+        let stderr = text_of_home(&home, &out.stderr);
+        assert!(!stderr.contains("zq7391"), "{stderr}");
+        // The configuration was read: the version floor was judged by it.
+        assert!(!stderr.contains("floor"), "{stderr}");
+        stderr
+    });
+    assert_eq!(said[0], said[1]);
+}
+
+/// `bytes` as text, with the home's directory as `HOME`.
+fn text_of_home(home: &Home, bytes: &[u8]) -> String {
+    text(bytes).replace(home.dir.to_str().unwrap(), "HOME")
+}
+
 #[test]
 fn no_restart_leaves_the_relay_on_the_old_binary_and_a_rollback_restarts_it_on_the_file() {
     let home = Home::new("no-restart");

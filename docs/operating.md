@@ -1670,8 +1670,8 @@ The P2P number comes from `HEARTWOOD_P2P_HOST` and `HEARTWOOD_P2P_PORT` in `.env
 and `server.port` options of the `heartwood-p2p` entry). Without them the node's built-in default is
 4002, on every address (`0.0.0.0`); the template writes the network's number (section 5). The API's
 address and port are the `server.http.host` and `server.http.port` options of the `heartwood-api`
-entry in `app.json`; no environment variable sets them (the variables `HEARTWOOD_API_HOST` and
-`HEARTWOOD_API_PORT` are accepted without a warning and not read). Without the options the API listens
+entry in `app.json`; no environment variable sets them (a line of `.env` under `HEARTWOOD_API_HOST` or
+`HEARTWOOD_API_PORT` is not read, and the start warns of it). Without the options the API listens
 on `127.0.0.1` at the network's API port (`ports.api` of `network.json`). There is no plaintext P2P
 transport: `server.transport` is refused as not an option. On the public testnet (`chain_id: 17668`), the
 default ports are `17668` (P2P, open inbound on public relays), `17669` (API, loopback or behind a TLS

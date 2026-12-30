@@ -10,7 +10,7 @@
 //!   order they came), and nothing else: comments and blank lines are dropped, and the text has
 //!   no final line break. A key the node's load refuses or skips, a variable the node sets itself
 //!   before it reads the file ([`heartwood_kernel::config::not_read_from_file`]), a name with the
-//!   node's prefix that it does not know ([`heartwood_kernel::config::unknown_in_file`]), and a file
+//!   node's prefix that it does not know ([`heartwood_kernel::config::unread_in_file`]), and a file
 //!   that already holds a key its start refuses, are refused
 //!   ([`heartwood_kernel::config::env::check_file_key`]). The file is replaced through a temporary file and a rename in its
 //!   directory, held without following a link, with the mode the file had, under a lock from the
@@ -268,9 +268,8 @@ pub fn set(instance: &Instance, key: &str, value: &str) -> Result<(), EnvError> 
         let why = "no part of a key may be __proto__, prototype or constructor";
         return not_read(format!("{key} is skipped by the node: {why}"));
     }
-    let set_before = heartwood_kernel::config::not_read_from_file(key);
-    if let Some(how) = set_before.or_else(|| heartwood_kernel::config::unknown_in_file(key)) {
-        return not_read(format!("{key} is not read from .env: {how}"));
+    if let Some((name, how)) = heartwood_kernel::config::unread_in_file(key) {
+        return not_read(format!("{name} is not read from .env{how}"));
     }
     check_key(key)?;
     if value.contains(BREAKS) {

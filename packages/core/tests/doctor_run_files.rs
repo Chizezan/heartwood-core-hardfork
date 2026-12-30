@@ -418,6 +418,69 @@ fn doctor_warns_of_a_list_entry_that_matches_no_peer() {
     assert_eq!(load("203.0.113.0/24").0, "refused");
 }
 
+/// An `.env` with a line under each name of the API's settings: `config.load` warns of the nine and
+/// does not fail, and neither form of the report holds their value.
+#[test]
+fn doctor_warns_of_the_names_of_the_apis_settings_in_the_env_file() {
+    use heartwood_cli::doctor::registry::CheckId;
+    use heartwood_cli::doctor::report::Status;
+    use heartwood_cli::doctor::seams::Subject;
+    use heartwood_cli::doctor::{DoctorOptions, DoctorScope, HostWorld, render, run};
+    use serde_json::json;
+    use std::fs;
+
+    let limits = [
+        "DISABLED",
+        "WHITELIST",
+        "BLACKLIST",
+        "USER_LIMIT",
+        "USER_EXPIRES",
+    ];
+    let limits = limits.map(|name| format!("RATE_LIMIT_{name}"));
+    let names = ["HOST", "PORT", "DISABLED", "TRUST_PROXY"].map(String::from);
+    let lines = (names.into_iter().chain(limits)).map(|n| format!("HEARTWOOD_API_{n}=zq7391\n"));
+    let node = Node::new("env-api-names", &lines.collect::<String>());
+    let network = json!({
+        "name": "devnet",
+        "chainId": 1,
+        "hrp": "tice",
+        "epoch": "2026-01-01T00:00:00Z",
+        "genesisHash": "06".repeat(32),
+        "ports": {"p2p": 6102, "api": 6103, "indexer": 6104},
+    });
+    node.write("crypto/network.json", &network.to_string());
+    node.write(
+        "crypto/milestones.json",
+        r#"{"milestones":[{"height":1,"activeValidators":6,"blockTime":8}]}"#,
+    );
+    node.write("crypto/genesisBlock.json", "{}");
+    node.write("crypto/exceptions.json", "{}");
+    node.write("peers.json", r#"{"list": []}"#);
+    let mut instance = node.instance(Role::Relay);
+    instance.network = "devnet".into();
+    fs::create_dir_all(instance.lock_path().parent().unwrap()).unwrap();
+    fs::write(instance.lock_path(), "").unwrap();
+    let view = node.view();
+    let scope = DoctorScope::of(&instance, None, None);
+    let options = DoctorOptions {
+        checks: vec![CheckId::parse("config.load").unwrap()],
+        ..DoctorOptions::default()
+    };
+    let report = run(&HostWorld::new(&scope, &view), &scope, &options);
+    let shown = render::render_text(&report, false);
+    let relay = report.findings.iter().find(|f| f.subject == Subject::Relay);
+    let relay = relay.unwrap();
+    assert_eq!(relay.status, Status::Warn, "{shown}");
+    let named = relay.untrusted.iter();
+    let named = named.filter(|u| u.text.starts_with("HEARTWOOD_API_"));
+    assert_eq!(named.count(), 9, "{shown}");
+    let json = render::render_json(&report);
+    assert!(
+        !json.contains("zq7391") && !shown.contains("zq7391"),
+        "{shown}"
+    );
+}
+
 /// The node gives the doctor no reader of the relay's store, so the two checks that judge its
 /// window say that they come with a later release, as the other checks that are not built do, and
 /// not that a source of the operator's node could not be read. Both roles run here.

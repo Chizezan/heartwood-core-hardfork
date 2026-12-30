@@ -17,6 +17,16 @@ const NOT_READ: &[&str] = &[
     "API_LOG",
     "DB_HOST",
     "WALLET_SYNC_ENABLED",
+    // The API's settings, which app.json holds.
+    "API_DISABLED",
+    "API_HOST",
+    "API_PORT",
+    "API_RATE_LIMIT_BLACKLIST",
+    "API_RATE_LIMIT_DISABLED",
+    "API_RATE_LIMIT_USER_EXPIRES",
+    "API_RATE_LIMIT_USER_LIMIT",
+    "API_RATE_LIMIT_WHITELIST",
+    "API_TRUST_PROXY",
     // Set by the node itself before it reads the file.
     "ENV",
     "NETWORK_NAME",

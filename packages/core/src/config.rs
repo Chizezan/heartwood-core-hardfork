@@ -1209,6 +1209,24 @@ mod tests {
         }
     }
 
+    /// An `.env` with a line under each name of the API's settings stops no role: each is a warning,
+    /// which holds no value.
+    #[test]
+    fn the_names_of_the_apis_settings_in_the_env_file_are_warnings_of_every_role() {
+        let tree = relay_and_forger_tree("env-api-names");
+        fs::write(
+            tree.config().join(".env"),
+            crate::app::testing::api_lines("zq7391"),
+        )
+        .unwrap();
+        let forger = forger_config(&tree).unwrap().base.warnings;
+        for warnings in [tree.load().warnings, forger] {
+            let named = |w: &&String| w.starts_with("HEARTWOOD_API_") && w.contains(" is not read");
+            assert_eq!(warnings.iter().filter(named).count(), 9, "{warnings:?}");
+            assert!(!warnings.concat().contains("zq7391"), "{warnings:?}");
+        }
+    }
+
     #[test]
     fn an_option_under_its_earlier_name_stops_the_start_with_the_name_to_use() {
         let tree = crate::app::testing::Tree::new("p2p-old-option");

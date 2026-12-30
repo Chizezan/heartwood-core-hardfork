@@ -16,7 +16,7 @@
 //! A key the node sets itself before it reads the file (`HEARTWOOD_PATH_*`, `HEARTWOOD_TOKEN`, ...:
 //! [`names::not_read_from_file`]) is not read from it, whatever the process holds; the load names
 //! each such line in [`Env::unread`], for the start's warnings, and each line under a name with the
-//! node's prefix that is no variable of its own ([`names::unknown_in_file`]), a mistyped one say.
+//! node's prefix that is no variable of its own ([`names::unread_in_file`]), a mistyped one say.
 
 use std::path::{Path, PathBuf};
 
@@ -72,7 +72,7 @@ impl Env {
 
     /// The lines of the `.env` file under a name the node sets itself before it reads the file
     /// ([`names::not_read_from_file`]), each saying where to set it instead, and those under a name
-    /// it does not know ([`names::unknown_in_file`]): for the start's warnings.
+    /// it does not know ([`names::unread_in_file`]): for the start's warnings.
     pub fn unread(&self) -> &[String] {
         &self.unread
     }
@@ -125,11 +125,10 @@ pub fn load(
         .map_err(|old| refused(&path, old))?;
     let mut unread = Vec::new();
     for (key, value) in pairs {
-        let set_before = names::not_read_from_file(&key);
-        if let Some(how) = set_before.or_else(|| names::unknown_in_file(&key)) {
-            unread.push(format!("{key} in {} is not read: {how}", path.display()));
+        if let Some((name, how)) = names::unread_in_file(&key) {
+            unread.push(format!("{name} in {} is not read{how}", path.display()));
         }
-        if set_before.is_some() || skipped(&key) || vars.contains_key(&key) {
+        if names::not_read_from_file(&key).is_some() || skipped(&key) || vars.contains_key(&key) {
             continue;
         }
         check_file_key(&key).map_err(fail)?;
@@ -370,6 +369,78 @@ mod tests {
         );
         assert_eq!(env.get("HEARTWOOD_P2P_PORT"), Some("9"));
         assert_eq!(env.get("MY_OWN"), Some("1"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A line under a name of the API's settings says where in `app.json` the setting is, or, where
+    /// the API has none, only that it is not read; the value is in none of the texts.
+    #[test]
+    fn a_name_of_the_apis_settings_is_named_with_its_place_in_app_json() {
+        let dir = scratch("api-names");
+        let path = dir.join(".env");
+        let at = path.display();
+        let entry = "heartwood-api entry";
+        let lines = [
+            (
+                "HOST",
+                format!(": set server.http.host of the {entry} in app.json"),
+            ),
+            (
+                "PORT",
+                format!(": set server.http.port of the {entry} in app.json"),
+            ),
+            (
+                "DISABLED",
+                format!(": set server.http.enabled to false in the {entry} of app.json"),
+            ),
+            (
+                "TRUST_PROXY",
+                format!(": list the proxies in plugins.trustedProxies of the {entry} in app.json"),
+            ),
+            (
+                "RATE_LIMIT_DISABLED",
+                format!(": set plugins.rateLimit.enabled to false in the {entry} of app.json"),
+            ),
+            ("RATE_LIMIT_WHITELIST", String::new()),
+            ("RATE_LIMIT_BLACKLIST", String::new()),
+            (
+                "RATE_LIMIT_USER_LIMIT",
+                format!(": set plugins.rateLimit.requests of the {entry} in app.json"),
+            ),
+            (
+                "RATE_LIMIT_USER_EXPIRES",
+                format!(": set plugins.rateLimit.windowSeconds of the {entry} in app.json"),
+            ),
+        ];
+        let text = lines
+            .iter()
+            .map(|(name, _)| format!("HEARTWOOD_API_{name}=zq7391\n"));
+        fs::write(&path, text.collect::<String>()).unwrap();
+        let env = load(&dir, &dir, "heartwood", vars(&[])).unwrap();
+        let wanted =
+            lines.map(|(name, how)| format!("HEARTWOOD_API_{name} in {at} is not read{how}"));
+        assert_eq!(env.unread(), wanted);
+        assert!(!env.unread().concat().contains("zq7391"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A line whose sign comes late has a part of its value in its key: the text holds the name at
+    /// its beginning only, whether that name is known or not.
+    #[test]
+    fn the_text_about_a_line_that_is_not_read_holds_no_part_of_its_value() {
+        let dir = scratch("late-sign");
+        let path = dir.join(".env");
+        fs::write(
+            &path,
+            "HEARTWOOD_API_HOST zq7391:4003\nHEARTWOOD_P2P_PORT zq7391=1\n\
+             HEARTWOOD_P2P_HOTS\tzq7391:1\nHEARTWOOD_PATH_DATA-zq7391=1\n",
+        )
+        .unwrap();
+        let env = load(&dir, &dir, "heartwood", vars(&[])).unwrap();
+        let how = "more than a name stands before its `=` or `:`";
+        let wanted = ["API_HOST", "P2P_PORT", "P2P_HOTS", "PATH_DATA"]
+            .map(|name| format!("HEARTWOOD_{name} in {} is not read: {how}", path.display()));
+        assert_eq!(env.unread(), wanted);
         fs::remove_dir_all(&dir).unwrap();
     }
 

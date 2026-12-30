@@ -253,10 +253,10 @@ fingerprint, and two nodes with different values still agree on every block.
 
 The `heartwood-api` and `heartwood-indexer` packages read their options from the `options` object of
 their entry in `app.json` and from nothing else: no environment variable and no command-line flag sets one of them. The environment
-reader accepts the names `HEARTWOOD_API_HOST`, `HEARTWOOD_API_PORT`, `HEARTWOOD_API_DISABLED`,
+reader names each line of `.env` under `HEARTWOOD_API_HOST`, `HEARTWOOD_API_PORT`, `HEARTWOOD_API_DISABLED`,
 `HEARTWOOD_API_TRUST_PROXY`, `HEARTWOOD_API_RATE_LIMIT_DISABLED`,
 `HEARTWOOD_API_RATE_LIMIT_WHITELIST`, `HEARTWOOD_API_RATE_LIMIT_BLACKLIST`,
-`HEARTWOOD_API_RATE_LIMIT_USER_LIMIT` and `HEARTWOOD_API_RATE_LIMIT_USER_EXPIRES` without a
+`HEARTWOOD_API_RATE_LIMIT_USER_LIMIT` or `HEARTWOOD_API_RATE_LIMIT_USER_EXPIRES` in a
 warning, and the API package does not read any of them, so setting one changes nothing (the `.env`
 that `heartwood config publish` writes does not set them). The earlier node's names of these settings
 (`CORE_API_HOST` and the rest) stop the start with the option of this table that replaces them. A key is a dotted path inside the
