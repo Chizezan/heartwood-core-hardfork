@@ -958,7 +958,9 @@ CHECKS=(
     # no peer (it measures 15,378 with both), and the answers of a busy pool and the check of far tips that follow.
     # heartwood-p2p goes from 15,600 to 15,650 for the requests that do not wait for a peer that is not dialled again yet
     # and the turns of the peers that have no further block; it measures 15,623, nothing trimmed.
-    "heartwood-p2p:packages/p2p/src !packages/p2p/src/testing:15650"
+    # heartwood-p2p goes from 15,650 to 16,100 for the budget of the received bytes of all sockets and the turns of the
+    # large messages above it; it measures 16,060, nothing trimmed.
+    "heartwood-p2p:packages/p2p/src !packages/p2p/src/testing:16100"
     "heartwood-p2p client side:packages/p2p/src/nes packages/p2p/src/transport.rs packages/p2p/src/connector.rs packages/p2p/src/rate_limiter.rs packages/p2p/src/utils packages/p2p/src/peer.rs packages/p2p/src/repository.rs packages/p2p/src/communicator.rs packages/p2p/src/attestation.rs packages/p2p/src/processor.rs packages/p2p/src/scoring.rs packages/p2p/src/verifier.rs packages/p2p/src/nsect.rs packages/p2p/src/monitor.rs packages/p2p/src/chunk_cache.rs packages/p2p/src/download.rs packages/p2p/src/broadcaster.rs packages/p2p/src/seeds.rs packages/p2p/src/diversity.rs packages/p2p/src/options.rs packages/p2p/src/view.rs packages/p2p/src/seams.rs packages/p2p/src/errors.rs packages/p2p/src/lib.rs:"
     "heartwood-p2p TLS profile (wire v2):packages/p2p/src/tls:"
     "heartwood-p2p server transport:packages/p2p/src/server !packages/p2p/src/server/controllers packages/p2p/src/node_services.rs packages/p2p/src/devnet.rs:"

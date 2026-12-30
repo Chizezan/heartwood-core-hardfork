@@ -54,6 +54,8 @@
 - Several `heartwood env set` at the same time no longer lose a change: each waits for the one before it, for at most five seconds, and is refused after that. `heartwood config publish --force` waits in the same way (#358).
 - `heartwood config publish --force` that is refused because of a link or a folder in the place of one of its files leaves every file as it was. Before, `.env` could be the template's already (#359).
 - `heartwood env get` refuses a key that no line of the file can hold, with the words of `env set`, instead of saying that it does not exist (#402).
+- The peer-to-peer server holds the bytes of unfinished messages and unanswered requests to a budget for the whole node: 384 MiB for unknown peers and 384 MiB for known ones. Above it, large messages are read in turn and have 10 seconds each; no peer is banned for it.
+- A message over the size limit of its route is refused as soon as its first bytes show the route.
 
 ## v0.2.3-testnet.1
 
