@@ -373,6 +373,13 @@ fn render_with(
     if !binary.is_absolute() || text.chars().any(char::is_control) {
         return Err(io(binary, "not an absolute UTF-8 path without control codes").into());
     }
+    // systemd undoes no `$$` in a program's path, only in the words behind it, and refuses a unit
+    // whose program has a quote or a backslash in its path, escaped or not.
+    if text.contains(['$', '"', '\'', '\\']) {
+        let why = "a unit cannot run a program with a `$`, a quote or a backslash in its path: \
+                   put it into a folder without them, such as /usr/local/bin";
+        return Err(io(binary, why).into());
+    }
     let clean = |text: &str| text.chars().filter(|c| !c.is_control()).collect::<String>();
     let (token, network) = (clean(&instance.token), clean(&instance.network));
     let user = manager == Manager::SystemdUser;

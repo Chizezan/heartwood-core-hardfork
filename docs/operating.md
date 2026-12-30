@@ -1488,7 +1488,8 @@ and gets 30 seconds to finish), `UMask=0077`, `NoNewPrivileges=yes` and `LimitNO
 need no mount namespace). The binary's path in `ExecStart` is the real file of the binary you ran
 `service install` with, every symbolic link resolved: run it from the binary at its permanent place,
 and after an upgrade that puts the binary somewhere else, install the unit again. A link you repoint
-later does not change a unit that is already written.
+later does not change a unit that is already written. A binary whose path has a `$`, a quote or a
+backslash in it is refused, as systemd could not start it.
 
 **Restarts under a unit.** The manager starts a node that ended again after a pause. With systemd 254 or
 later the pause is 1 s at first and grows with each restart since you last started the unit, up to 60 s;

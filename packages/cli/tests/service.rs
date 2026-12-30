@@ -407,10 +407,10 @@ fn a_binary_path_is_quoted_for_systemd_and_a_relative_one_refused() {
             None,
         )
     };
-    let text = unit("/opt/my heartwood/100%/bin/$x\"y").unwrap();
+    let text = unit("/opt/my heartwood/100%/bin/x").unwrap();
     let exec = text.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
     assert!(
-        exec.starts_with("ExecStart=\"/opt/my heartwood/100%%/bin/$$x\\\"y\" relay run"),
+        exec.starts_with("ExecStart=\"/opt/my heartwood/100%%/bin/x\" relay run"),
         "{exec}"
     );
     assert!(unit("heartwood").is_err());
@@ -433,6 +433,36 @@ fn a_binary_path_is_quoted_for_systemd_and_a_relative_one_refused() {
     .unwrap();
     assert!(
         !text.lines().any(|l| l.starts_with("ExecStartPre")),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_program_path_with_a_dollar_a_quote_or_a_backslash_is_refused_and_no_unit_written() {
+    let root = scratch("program-path");
+    let out = root.join("units");
+    let relay = instance(&root, Role::Relay);
+    let write = |manager, binary: &str| {
+        let binary = Path::new(binary);
+        install_text(&relay, Role::Relay, manager, binary, None, Some(&out))
+    };
+    for manager in [Manager::SystemdUser, Manager::SystemdSystem] {
+        for sign in ['$', '"', '\'', '\\'] {
+            let program = format!("/srv/a{sign}b/heartwood");
+            let refused = write(manager, &program).expect_err(&program).to_string();
+            assert!(
+                refused.contains(&program) && refused.contains("/usr/local/bin"),
+                "{refused}"
+            );
+            assert!(!out.exists(), "a unit was written for {program}");
+        }
+    }
+    // What systemd reads back in a program's path is written, quoted.
+    let text = write(Manager::SystemdUser, "/srv/a b/100%/#;é/heartwood").unwrap();
+    assert!(text.starts_with("Wrote "), "{text}");
+    let text = fs::read_to_string(out.join("node1-devnet-relay.service")).unwrap();
+    assert!(
+        text.contains("\nExecStart=\"/srv/a b/100%%/#;é/heartwood\" relay run --token="),
         "{text}"
     );
 }
