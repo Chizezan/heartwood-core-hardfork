@@ -13,7 +13,8 @@
 //!   node's prefix that it does not know ([`heartwood_kernel::config::unknown_in_file`]), and a file
 //!   that already holds a key its start refuses, are refused
 //!   ([`heartwood_kernel::config::env::check_file_key`]). The file is replaced through a temporary file and a rename in its
-//!   directory, held without following a link, with the mode the file had. A link in the file's
+//!   directory, held without following a link, with the mode the file had, under a lock from the
+//!   read to the rename, so that two commands at once lose neither's change. A link in the file's
 //!   place is refused on a read and replaced, never written through, on a write.
 //! - The reference's argument parser reads a flag's value that looks like a number as a number,
 //!   and its text is then the number's ([`flag_text`]): `--value 0x10` sets `16`. A `--key` that
@@ -30,6 +31,7 @@ use heartwood_kernel::config::env;
 use nix::fcntl::OFlag;
 use thiserror::Error;
 
+use crate::config::{ConfigError, lock_env};
 use crate::errors::ProcessError;
 use crate::seams::Instance;
 use crate::supervisor::RunDir;
@@ -81,6 +83,18 @@ pub enum EnvError {
     /// A key that the node's load of the file refuses or does not read.
     #[error("{0}")]
     NotRead(String),
+    /// Another command holds the file's lock and did not end in time.
+    #[error("{0}")]
+    Busy(String),
+}
+
+impl From<ConfigError> for EnvError {
+    fn from(error: ConfigError) -> EnvError {
+        match error {
+            ConfigError::Io { path, message } => EnvError::Io { path, message },
+            other => EnvError::Busy(other.to_string()),
+        }
+    }
 }
 
 impl From<ProcessError> for EnvError {
@@ -254,6 +268,10 @@ pub fn set(instance: &Instance, key: &str, value: &str) -> Result<(), EnvError> 
     if value.contains(breaks) {
         return Err(EnvError::Unwritable("value"));
     }
+    // Read again under the lock, as a command that held it may have written; the first look finds a
+    // missing file or a link before a lock is made beside it.
+    load(instance)?;
+    let _lock = lock_env(&instance.paths.config)?;
     let mut file = load(instance)?;
     assign(&mut file.vars, key, value);
     // The node's start refuses the whole file for an old name or a dotted key, wherever it is.

@@ -14,6 +14,7 @@ use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use heartwood_crypto::utils::js;
 use nix::fcntl::OFlag;
@@ -21,6 +22,7 @@ use serde_json::json;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::config_forger::{Lock, lock_within};
 use crate::seams::Instance;
 
 /// The template's files and their modes. The `.env` and `app.json` are the template with their
@@ -108,6 +110,12 @@ pub enum ConfigError {
     NotYetBuilt(&'static str),
 }
 
+/// The lock of the `.env` in the configuration directory `dir`, which `env set` holds from its read
+/// to its rename and `publish --force` while it writes: a command waits for the other for some seconds.
+pub(crate) fn lock_env(dir: &Path) -> Result<Lock, ConfigError> {
+    lock_within(&dir.join(".env"), Duration::from_secs(5))
+}
+
 /// `error` as a failure of the file at `path`.
 pub(crate) fn io(path: &Path, error: impl fmt::Display) -> ConfigError {
     let (path, message) = (path.to_path_buf(), error.to_string());
@@ -190,6 +198,7 @@ pub fn publish(instance: &Instance, force: bool) -> Result<Published, ConfigErro
             _ => (name, text, mode),
         })
         .chain([("config.json", config.as_str(), 0o644)]);
+    let _lock = force.then(|| lock_env(dir)).transpose()?;
     let mut written = Vec::new();
     for (name, text, mode) in files {
         write_atomic(&dir.join(name), text.as_bytes(), mode)?;

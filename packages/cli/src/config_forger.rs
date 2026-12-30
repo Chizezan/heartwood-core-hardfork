@@ -24,6 +24,8 @@ use std::io::Read;
 use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use heartwood_primitives::address::{Address, Hrp};
 use heartwood_primitives::hex;
@@ -356,16 +358,24 @@ fn promote(document: &mut Value, file: &Path, address: &str) -> Result<KeyId, Co
     Ok(id)
 }
 
-/// The lock of a key file that a command reads and writes back, held until it is dropped: two
+/// How often a command that waits for a lock tries it again.
+const LOCK_POLL: Duration = Duration::from_millis(20);
+
+/// The lock of a key file, or of `.env`, that a command reads and writes back, held until it is dropped: two
 /// commands that each read the whole file and wrote it back would lose the change of the first.
 /// It is the operating system's advisory lock on a file beside the key file, so it is released
 /// when the process ends, however it ends, and there is no stale lock to recover.
-struct Lock(#[allow(dead_code)] File);
+pub(crate) struct Lock(#[allow(dead_code)] File);
 
 /// Take the lock of `file`, or refuse the command when another holds it.
 fn lock(file: &Path) -> Result<Lock, ConfigError> {
+    lock_within(file, Duration::ZERO)
+}
+
+/// Take the lock of `file`, waiting for at most `wait` while another command holds it.
+pub(crate) fn lock_within(file: &Path, wait: Duration) -> Result<Lock, ConfigError> {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
-    let path = file.with_file_name(format!(".{name}.lock"));
+    let path = file.with_file_name(format!(".{}.lock", name.trim_start_matches('.')));
     // Opened without following a link and without waiting on a pipe, and checked once open: the
     // lock is on the file that is there, and a file of someone else's making is not repaired.
     let flags = (OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits();
@@ -386,13 +396,21 @@ fn lock(file: &Path) -> Result<Lock, ConfigError> {
             "is not a regular file that only its user can reach",
         ));
     }
-    match held.try_lock() {
-        Ok(()) => Ok(Lock(held)),
-        Err(TryLockError::WouldBlock) => Err(keys(format!(
-            "another command is changing {}: try again when it has ended",
-            file.display()
-        ))),
-        Err(TryLockError::Error(error)) => Err(crate::config::io(&path, error)),
+    let deadline = Instant::now() + wait;
+    loop {
+        match held.try_lock() {
+            Ok(()) => return Ok(Lock(held)),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(LOCK_POLL);
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(keys(format!(
+                    "another command is changing {}: try again when it has ended",
+                    file.display()
+                )));
+            }
+            Err(TryLockError::Error(error)) => return Err(crate::config::io(&path, error)),
+        }
     }
 }
 

@@ -107,12 +107,14 @@ fn set_writes_every_variable_as_envfile_does() {
         fs::read_to_string(file(&instance)).unwrap(),
         "10=3\nb=changed\na=2\nc=4"
     );
-    // Only the file is left in the directory.
-    let names: Vec<_> = fs::read_dir(&instance.paths.config)
+    // Only the file and its lock are left in the directory.
+    let mut names: Vec<_> = fs::read_dir(&instance.paths.config)
         .unwrap()
         .flatten()
+        .map(|entry| entry.file_name())
         .collect();
-    assert_eq!(names.len(), 1);
+    names.sort();
+    assert_eq!(names, [".env", ".env.lock"]);
 }
 
 #[test]
@@ -188,6 +190,57 @@ fn set_refuses_a_variable_the_node_sets_before_it_reads_the_file_and_says_where_
     }
     assert!(set(&instance, "HEARTWOOD_ENV", "test").is_err());
     assert_eq!(fs::read_to_string(file(&instance)).unwrap(), "A=1\n");
+}
+
+/// Every change of commands that run at the same time is in the file: each waits for the one
+/// before it to have written.
+#[test]
+fn changes_made_at_the_same_time_are_all_kept() {
+    for round in 0..20 {
+        let instance = with_env(&format!("at-once-{round}"), Some("A=1\n"));
+        let done: Vec<Result<(), EnvError>> = std::thread::scope(|scope| {
+            let set_one = |k: u32| {
+                let instance = &instance;
+                scope.spawn(move || set(instance, &format!("KEY_{k}"), "x"))
+            };
+            let running: Vec<_> = (0..8).map(set_one).collect();
+            running.into_iter().map(|one| one.join().unwrap()).collect()
+        });
+        assert_eq!(done, vec![Ok(()); 8], "round {round}");
+        for k in 0..8 {
+            let kept = get(&instance, &format!("KEY_{k}")).unwrap();
+            assert_eq!(kept.as_deref(), Some("x"), "round {round}, KEY_{k}");
+        }
+    }
+}
+
+/// The wait has an end: a command that keeps the lock keeps the next from its change, which says
+/// so, and nothing is written. `config publish --force` replaces the same file, so it waits too.
+#[test]
+fn a_change_that_waits_too_long_is_refused_and_writes_nothing() {
+    let instance = with_env("held", Some("A=1\n"));
+    let lock = instance.paths.config.join(".env.lock");
+    let held = fs::File::create(&lock).unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    held.lock().unwrap();
+    let wanted = format!(
+        "another command is changing {}: try again when it has ended",
+        file(&instance).display()
+    );
+    std::thread::scope(|scope| {
+        let changed = scope.spawn(|| set(&instance, "B", "2").map_err(|e| e.to_string()));
+        let published = scope.spawn(|| {
+            let done = heartwood_cli::config::publish(&instance, true);
+            done.map(drop).map_err(|e| e.to_string())
+        });
+        assert_eq!(changed.join().unwrap(), Err(wanted.clone()));
+        assert_eq!(published.join().unwrap(), Err(wanted.clone()));
+    });
+    assert_eq!(fs::read_to_string(file(&instance)).unwrap(), "A=1\n");
+    assert!(!instance.paths.config.join("app.json").exists());
+    // Let go, it is free at once.
+    drop(held);
+    set(&instance, "B", "2").unwrap();
 }
 
 /// A mistyped name of a setting is refused with the reason, and so is one of the earlier node's
