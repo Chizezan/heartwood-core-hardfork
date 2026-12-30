@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A peer is no longer lost when its connection breaks while there is nothing to ask it. The node reconnected once by itself, stayed silent, and was cut off and banned by the other side. It now connects again when it next has a request, at most once in ten seconds for each address (#348).
+- A configured seed that does not become a peer is named in the log with the reason: it could not be reached, a hello was refused, its chain did not pass the check, or it has this node's own node id. Each reason is told at most once in ten minutes (#325).
+- When a seed's node moves to another address, the next look for peers comes after 60 seconds, as after any other lost seed, and not after ten minutes (#317).
+- The message on a refused `peers.json` now describes the whole file, with its `list` and `sources` (#329).
+- The log line on a peer's failures says that the held-back ones are counted since the last such line, not in the last second (#214).
 - When `heartwood update` undoes an update and systemd refuses to start a unit on the earlier binary because its failed starts used up the unit's start limit, the update runs `systemctl reset-failed` for that unit once and starts it once more. Before, the relay and its forger stayed stopped on a binary that works (#290).
 - `heartwood <role> start --no-daemon` run by a program that ignores SIGCHLD no longer ends with exit status 0 when nothing was started: it took the `stopped` record of an earlier run for its own when the supervisor could not write its state file, for example on a full disk (#297).
 - The doctor's `slots.missed` and `clock.vs-chain` say that they come with a later release. Before, they always answered `unknown`, as if the relay's store could not be read on this node, and the hardening guide sent readers to `slots.missed` for missed slots. The help and the guides name the indexer's `/search/missed-slots` for them (#422).
