@@ -509,6 +509,71 @@ fn install_writes_the_unit_into_the_directory_and_uninstall_removes_it() {
 }
 
 #[test]
+fn an_install_over_a_unit_with_other_lines_keeps_it_and_says_where() {
+    let root = scratch("kept");
+    let out = root.join("units");
+    let relay = instance(&root, Role::Relay);
+    let write = |binary: &str| {
+        install_text(
+            &relay,
+            Role::Relay,
+            Manager::SystemdUser,
+            Path::new(binary),
+            None,
+            Some(&out),
+        )
+    };
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let files = || fs::read_dir(&out).unwrap().count();
+    let path = out.join("node1-devnet-relay.service");
+    let old = |end: &str| out.join(format!("node1-devnet-relay.service.old{end}"));
+    let written = write(BINARY).unwrap();
+    let unit = fs::read_to_string(&path).unwrap();
+    // The same unit again: nothing is lost, so nothing is kept or said.
+    assert_eq!(write(BINARY).unwrap(), written);
+    assert_eq!(files(), 1);
+
+    // Edited by hand and closed to other accounts: the copy is not open to them either.
+    let edited = unit.replace("[Service]\n", "[Service]\nLoadCredentialEncrypted=pass\n");
+    fs::write(&path, &edited).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+    let said = write(BINARY).unwrap();
+    assert_eq!(fs::read_to_string(old("")).unwrap(), edited);
+    assert_eq!(mode(&old("")), 0o400);
+    assert_eq!(fs::read_to_string(&path).unwrap(), unit);
+    assert!(said.contains(&old("").display().to_string()), "{said}");
+    assert!(said.contains("systemctl --user daemon-reload\n"), "{said}");
+
+    // An older copy is never written over, nor a link in the copy's place followed.
+    let target = root.join("elsewhere");
+    std::os::unix::fs::symlink(&target, old(".1")).unwrap();
+    fs::write(&path, "[Unit]\n# mine\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    let said = write(BINARY).unwrap();
+    assert!(!target.exists() && fs::symlink_metadata(old(".1")).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(old("")).unwrap(), edited);
+    assert_eq!(fs::read_to_string(old(".2")).unwrap(), "[Unit]\n# mine\n");
+    assert_eq!(mode(&old(".2")), 0o600);
+    assert!(said.contains(&old(".2").display().to_string()), "{said}");
+
+    // Other options are other lines too.
+    write("/opt/heartwood/bin/heartwood").unwrap();
+    assert_eq!(fs::read_to_string(old(".3")).unwrap(), unit);
+
+    // A link in the unit's place is refused as before, and no copy is made of what it leads to.
+    fs::remove_file(&path).unwrap();
+    fs::write(&target, "kept").unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let before = files();
+    let refused = write(BINARY).unwrap_err();
+    assert!(refused.to_string().contains("symbolic link"), "{refused}");
+    assert_eq!(
+        (files(), fs::read_to_string(&target).unwrap()),
+        (before, "kept".to_owned())
+    );
+}
+
+#[test]
 fn the_text_the_commands_print_names_the_commands_that_enable_and_disable_the_unit() {
     let name = "the_text_the_commands_print_names_the_commands_that_enable_and_disable_the_unit";
     let (root, child) = isolated(name, |_| Vec::new());

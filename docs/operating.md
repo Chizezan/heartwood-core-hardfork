@@ -1579,6 +1579,12 @@ out=$(systemd-analyze --user verify ~/units/heartwood-testnet-relay.service 2>&1
 if printf '%s\n' "$out" | grep -F heartwood-testnet-relay; then exit 1; fi
 ```
 
+When `service install` finds a unit with other lines in the directory it writes to, such as one you
+edited by hand, it keeps that one beside the new unit as `<unit>.old` (`<unit>.old.1` and so on when the
+name is taken) and says so. Put your changes into the new unit again before you reload the manager, or keep
+them in a drop-in (`systemctl --user edit <unit>`), which no install touches. The `cp` below keeps no copy
+of an installed unit.
+
 Then place the unit and enable it. These commands reach your service manager, so the guide's check shows
 them and does not run them:
 

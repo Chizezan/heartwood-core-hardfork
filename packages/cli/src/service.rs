@@ -33,8 +33,11 @@
 //! unit whose file is gone, which would leave the node running and the unit enabled.
 
 use std::fs;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use nix::fcntl::OFlag;
 use thiserror::Error;
 
 use crate::config::{ConfigError, io, write_atomic};
@@ -88,6 +91,8 @@ pub struct Installed {
     pub path: PathBuf,
     /// The unit's name.
     pub unit: String,
+    /// The copy of the unit that was there with other lines.
+    pub kept: Option<PathBuf>,
 }
 
 /// A service command failed.
@@ -443,8 +448,58 @@ fn write_unit(
     let unit = unit_name(instance, role);
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
     let path = dir.join(&unit);
+    let kept = keep_edited(&path, text.as_bytes())?;
     write_atomic(&path, text.as_bytes(), 0o644)?;
-    Ok(Installed { path, unit })
+    Ok(Installed { path, unit, kept })
+}
+
+/// Keep the unit at `path` when it holds other bytes than `text`, which replaces it: a copy beside
+/// it, `<unit>.old`, or `<unit>.old.1` and so on where that name is taken, so that no older copy is
+/// written over and no link followed. The copy is its owner's alone, and read-only when the unit
+/// is, as a unit may name credentials. A link in the unit's place is left for the write to refuse,
+/// and a unit that cannot be read or copied is not replaced.
+fn keep_edited(path: &Path, text: &[u8]) -> Result<Option<PathBuf>, ServiceError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(io(path, e).into()),
+        _ => return Ok(None),
+    }
+    let (mut old, mut mode) = (Vec::new(), 0);
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlag::O_NOFOLLOW.bits())
+        .open(path)
+        .and_then(|mut file| {
+            mode = file.metadata()?.permissions().mode() & 0o600;
+            file.read_to_end(&mut old)
+        })
+        .map_err(|e| io(path, e))?;
+    if old == text {
+        return Ok(None);
+    }
+    let mut create = fs::OpenOptions::new();
+    create.write(true).create_new(true).mode(mode);
+    let mut taken = 0_u32;
+    loop {
+        let mut copy = path.as_os_str().to_owned();
+        copy.push(".old");
+        if taken > 0 {
+            copy.push(format!(".{taken}"));
+        }
+        let copy = PathBuf::from(copy);
+        match create.open(&copy) {
+            Ok(mut file) => {
+                let written = file.write_all(&old).and_then(|()| file.sync_all());
+                written.map_err(|e| {
+                    let _ = fs::remove_file(&copy);
+                    io(&copy, e)
+                })?;
+                return Ok(Some(copy));
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => taken = taken.saturating_add(1),
+            Err(e) => return Err(io(&copy, e).into()),
+        }
+    }
 }
 
 /// The runtime unit directory of `manager`, where `systemctl enable --runtime` links a unit:
@@ -565,9 +620,16 @@ pub fn install_text_with(
             "{text}\n# Save this as {SYSTEM_DIR}/{unit}, then run:\n# {steps}\n"
         ));
     }
-    let path = write_unit(instance, role, manager, &text, dir)?.path;
+    let Installed { path, kept, .. } = write_unit(instance, role, manager, &text, dir)?;
+    let kept = kept.map_or_else(String::new, |kept| {
+        format!(
+            "The unit that was there had other lines and is kept as {}: put any changes of your \
+             own into the new unit again, or into a drop-in, before you reload the manager\n",
+            kept.display()
+        )
+    });
     Ok(format!(
-        "Wrote {}\nTo enable it from the manager's unit directory, run:\n{steps}\n",
+        "Wrote {}\n{kept}To enable it from the manager's unit directory, run:\n{steps}\n",
         path.display()
     ))
 }
