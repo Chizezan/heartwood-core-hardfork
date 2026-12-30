@@ -33,6 +33,13 @@
 - The checks of the independent readings and the finality model suite fail when a record was skipped or a program did not run, and a gate record goes out of date when the vectors, the Python references or the vendored crates change (#374).
 - The test of the licence check runs with the sed of macOS (#404).
 - `heartwood status` no longer calls a node under a service manager, or one run by hand, `older` because the system clock was moved after its start, and `heartwood update --restart-relay` (and the other role flags) no longer stops such an up-to-date node. The version was judged by a start time worked out from the process's age. It is now judged by the file the process has open or, where that cannot be read, by the time its pid file was written. Where neither settles it, the version is `unknown` and the node is left running, with a line that says so. A change of the binary's mode, user or links after the start still reads as `older` (#249, in part).
+- `heartwood service install --role core` warns when a validator of the core's forger has no signing record, and takes `--never-signed` with the checks and the warning of the forger's unit. Before, it wrote the unit without a word and refused the flag (#142).
+- A broken `config.json` no longer keeps a command that names both `--token` and `--network` from its node, for instance the `stop` of one that runs. `heartwood doctor` still names the broken file (#177).
+- `heartwood update` reads the program of a unit as systemd does: with the signs `-`, `@`, `:`, `+` and `!` before it, in single quotes, and with `%h`. Before, it refused such a unit as one that runs another file. What it still refuses, such as another specifier in the path, it names, with what to write instead (#423).
+- `heartwood service install` names every role that was started by hand and is in the way of the new unit, each with the command that stops it. Before, it did so only for a forger (#32).
+- `heartwood config publish` needs no `--force` in a folder that holds only keys and `crypto` files, and leaves them as they are. A start that misses its key in a folder without a configuration names `config publish` first (#43).
+- `make check` stops at once when `python3` is missing and says what needs it (#44).
+- The check before an update stops a role covers the indexer's peer-to-peer options too. An indexer with an address range in `whitelist` or `blacklist` was stopped, and the new release then refused to start it (#424).
 
 ## v0.2.3-testnet.1
 
