@@ -394,6 +394,16 @@ impl TestChain {
         self
     }
 
+    /// The validators of `order` (by index) are seated, each with its first consensus key.
+    pub fn seating_these(mut self, order: &[u8]) -> TestChain {
+        self.seated = order.iter().map(|index| address(*index)).collect();
+        for index in order {
+            let first = || vec![(1, public_key(seed(*index, 0)))];
+            self.keys.entry(address(*index)).or_insert_with(first);
+        }
+        self
+    }
+
     /// Only validators 0 to `count - 1` are seated.
     pub fn seating(mut self, count: u8) -> TestChain {
         self.seated.truncate(usize::from(count));

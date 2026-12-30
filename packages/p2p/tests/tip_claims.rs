@@ -351,6 +351,40 @@ async fn a_tip_by_a_validator_the_node_cannot_check_waits_for_the_peers_next_tip
     }
 }
 
+/// The seats change at a round boundary between the common block and a tip far above it: from slot
+/// 40 on validator 5 sits in the place of validator 0. The tip is the block of slot 45, the first
+/// place of the next round. The node judges its signer by the seats it knows itself: a signer that
+/// gained the seat, or that holds it only on the peer's branch, names no claim, and the peer is
+/// kept, unscored and a source, until a tip by a validator the node knows. A signer whose seat the
+/// node does not know to be lost still names a claim, and the follower judges its blocks.
+#[tokio::test(start_paused = true)]
+async fn a_tip_whose_signer_gained_or_lost_its_seat_in_between_is_never_held_against_the_peer() {
+    let (before, after) = ([0, 1, 2, 3, 4], [5, 1, 2, 3, 4]);
+    let ours = chain(38, 0);
+    for (what, known, on_the_branch, is_claim) in [
+        ("gained, not known here yet", before, after, false),
+        ("gained, known here", after, after, true),
+        ("lost here, held on the branch", after, before, false),
+        ("lost, not known here yet", before, before, true),
+    ] {
+        let by_seat = |slot: u32| on_the_branch[usize::from(producer_of(slot))];
+        let mut theirs = fork(&ours, 20, 39, 3, |_| None);
+        for slot in 40..=45 {
+            theirs = and_one(&theirs, by_seat(slot), seed(by_seat(slot), 0));
+        }
+        let node = TestChain::new(ours.clone()).seating_these(&known);
+        let bench = bench(node, ServedNode::new(theirs.clone())).await;
+        // `full_ping` holds that the peer is kept with no violation and no infraction.
+        bench.full_ping().await;
+        let claims = if is_claim { vec![(45, 20)] } else { vec![] };
+        assert_eq!(bench.claims(), claims, "{what}");
+        bench.is_a_source(20).await;
+        let next = and_one(&theirs, by_seat(46), seed(by_seat(46), 0));
+        bench.moves_on_to(next).await;
+        assert_eq!(bench.claims(), vec![(46, 20)], "{what}, the next tip");
+    }
+}
+
 /// The node's own state holds the key a validator changed to: a tip signed with it is a claim, and
 /// one signed with the key it replaced is not.
 #[tokio::test(start_paused = true)]
