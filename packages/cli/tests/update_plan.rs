@@ -75,6 +75,8 @@ struct Fake {
     gives_up: Option<&'static str>,
     /// The role whose supervisor still starts it again and again after a failed start.
     still_starting: Option<&'static str>,
+    /// The role another hand starts, once the run has made the call named.
+    theirs: Option<(&'static str, &'static str)>,
     /// The role whose stop a person asks for, once the run has made the call named.
     asked: Option<(&'static str, &'static str)>,
 }
@@ -118,6 +120,12 @@ impl Lifecycle for Fake {
             true => Ok(Stopped::Already),
             false => Ok(Stopped::Now),
         }
+    }
+
+    fn running(&self, instance: &Instance) -> bool {
+        self.theirs.is_some_and(|(role, call)| {
+            self.is(Some(role), instance) && self.calls.borrow().iter().any(|c| c == call)
+        })
     }
 
     fn stop_asked(&self, instance: &Instance) -> bool {
@@ -803,6 +811,50 @@ fn a_forger_whose_stop_is_asked_for_during_the_update_or_its_undo_is_left_stoppe
         );
         assert!(!error.contains("left stopped"), "{error}");
         assert!(!error.contains("forger start"), "{error}");
+    }
+}
+
+/// A role another hand starts during the update is no failed start: the update stays and the role
+/// is left alone, also one whose file cannot be told, which is said. When the update is undone for
+/// another reason, that role is not stopped, nor named as left stopped.
+#[test]
+fn a_role_another_hand_starts_during_the_update_neither_undoes_it_nor_is_stopped() {
+    let mut roles = relay_and_forger();
+    roles.push(known("other", Role::Forger, true));
+    let steps = plan(&roles, &chosen(&roles, &all()));
+    let waits = "synced? heartwood-devnet-relay";
+    for (wrong_file, start_fails) in [
+        (None, None),
+        (Some("heartwood-devnet-forger"), None),
+        (None, Some("other-devnet-forger")),
+    ] {
+        let fake = Fake {
+            synced: true,
+            wrong_file,
+            start_fails,
+            theirs: Some(("heartwood-devnet-forger", waits)),
+            ..Fake::default()
+        };
+        let (done, lines) = run(&steps, &fake);
+        let error = done.as_ref().err().cloned().unwrap_or_default();
+        assert_eq!(done.is_ok(), start_fails.is_none(), "{error}");
+        let acts = fake.acts();
+        let swap = acts.iter().position(|a| a == "swap").unwrap();
+        let after = &acts[swap..];
+        for act in ["start", "stop"] {
+            let act = format!("{act} heartwood-devnet-forger");
+            assert!(!after.contains(&act), "{acts:?}");
+        }
+        assert_eq!(after.contains(&"swap back".to_owned()), !error.is_empty());
+        assert!(!error.contains("left stopped"), "{error}");
+        let line = "left running: heartwood-devnet-forger was started by another hand";
+        assert!(lines.iter().any(|l| l.starts_with(line)), "{lines:?}");
+        let unsure = "heartwood-devnet-forger may not run the file now in place";
+        assert_eq!(
+            lines.iter().any(|l| l.starts_with(unsure)),
+            wrong_file.is_some(),
+            "{lines:?}"
+        );
     }
 }
 

@@ -23,7 +23,9 @@
 //!   download and the question; each stop reads it again. A role its stop finds already stopped
 //!   (stopped by another hand since, such as a forger moved to another machine) is not started by
 //!   the run, and no forger starts after a relay or core left so. Nor is one whose stop a person
-//!   asks for later in the run, an undo included ([`Lifecycle::stop_asked`]).
+//!   asks for later in the run, an undo included ([`Lifecycle::stop_asked`]). A role another hand
+//!   has started by the time the run comes to it is no failed start: it is left running, never
+//!   stopped by an undo, and a file it runs that is not the new one, or cannot be told, is said.
 //! - **Rollback.** A failed start undoes the replacement when safe and restores only the roles
 //!   this run stopped. A forger starts only once its relay is
 //!   synced again. A rollback (`update --rollback`) keeps the binary it replaces, so that this
@@ -288,12 +290,22 @@ pub fn execute(
     let mut stopped = Vec::new();
     let mut skipped = Vec::new();
     let mut started = Vec::new();
+    // Started by another hand: neither this run's to stop nor left stopped.
+    let mut theirs = Vec::new();
     let mut swapped = false;
     let reversible = ops.binary_rollback_safe();
     let verify = |i: &Instance, row: StatusRow, say: &mut dyn FnMut(String)| {
         say(lifecycle::started(&row.name, row.pid, roles.how(i)));
         ops.runs_target(i, row.pid)
             .map_err(|why| format!("{}: {why}", i.name()))
+    };
+    let look = |i: &Instance, say: &mut dyn FnMut(String)| {
+        if let Err(why) = ops.runs_target(i, None) {
+            let name = i.name();
+            say(format!(
+                "{name} may not run the file now in place ({why}): if so, stop it and start it again from that file"
+            ));
+        }
     };
     let run = (|| -> Result<Option<String>, String> {
         for step in head {
@@ -316,9 +328,17 @@ pub fn execute(
             match step {
                 Step::Start(i) if !skipped.contains(&i) => {
                     let begun = lifecycle::begin(i, roles, say);
-                    if let Ok(Begun::Asked) = begun {
-                        skipped.push(i);
-                        continue;
+                    match begun {
+                        Ok(Begun::Asked) => {
+                            skipped.push(i);
+                            continue;
+                        }
+                        Ok(Begun::Running) => {
+                            theirs.push(i);
+                            look(i, say);
+                            continue;
+                        }
+                        _ => {}
                     }
                     if reversible && !matches!(begun, Err(ProcessError::AlreadyRunning { .. })) {
                         started.push(i);
@@ -357,14 +377,20 @@ pub fn execute(
         Ok(None)
     })();
     let left = |running: &[&Instance]| {
-        let missing = stopped.iter().filter(|i| !running.contains(i));
+        let missing = stopped
+            .iter()
+            .filter(|i| !running.contains(i) && !theirs.contains(i));
         missing.map(|i| i.name()).collect::<Vec<_>>()
     };
     let mut reason = match run {
         Ok(None) => return Ok(()),
         Ok(Some(why)) => {
             let missing = tail.iter().filter_map(|s| match s {
-                Step::Start(i) if !started.contains(&i) && !skipped.contains(&i) => Some(i.name()),
+                Step::Start(i)
+                    if !started.contains(&i) && !skipped.contains(&i) && !theirs.contains(&i) =>
+                {
+                    Some(i.name())
+                }
                 _ => None,
             });
             return Err(fail(why, &missing.collect::<Vec<_>>()));
@@ -420,6 +446,10 @@ pub fn execute(
             }
             match lifecycle::begin(i, roles, say).map_err(|e| e.to_string())? {
                 Begun::Started(row) => verify(i, row, say).map(|()| true),
+                Begun::Running => {
+                    look(i, say);
+                    Ok(true)
+                }
                 Begun::Asked => Ok(false),
             }
         })();

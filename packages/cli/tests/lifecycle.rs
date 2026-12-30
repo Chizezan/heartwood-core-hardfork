@@ -68,6 +68,8 @@ struct Fake {
     level_reads: Cell<u32>,
     /// Whether the relay's supervisor has given up on it (the role is `errored`).
     given_up: bool,
+    /// The role another hand starts, once the run has made the call named.
+    theirs: Option<(String, String)>,
     /// The role whose stop a person asks for, once the run has made the call named.
     asked: Option<(String, String)>,
 }
@@ -101,6 +103,13 @@ impl Lifecycle for Fake {
                 Stopped::Now
             },
         )
+    }
+
+    fn running(&self, instance: &Instance) -> bool {
+        let theirs = self.theirs.as_ref();
+        theirs.is_some_and(|(name, call)| {
+            *name == instance.name() && self.calls.borrow().contains(call)
+        })
     }
 
     fn stop_asked(&self, instance: &Instance) -> bool {
@@ -737,6 +746,31 @@ fn a_role_whose_stop_is_asked_for_during_the_run_is_left_stopped() {
         acts(&fake),
         [format!("stop {forger}"), format!("stop {relay}")]
     );
+}
+
+/// A forger another hand starts while the run waits for the relay is said to run and is neither
+/// started nor stopped, also when that hand stopped it first.
+#[test]
+fn a_role_another_hand_starts_during_the_run_is_left_running() {
+    let roles = [
+        known("heartwood", Role::Relay, true, Some(1)),
+        known("heartwood", Role::Forger, true, Some(2)),
+    ];
+    let forger = name("heartwood", Role::Forger);
+    let waits = format!("synced? {}", name("heartwood", Role::Relay));
+    for asked in [None, Some((forger.clone(), waits.clone()))] {
+        let fake = Fake {
+            synced: true,
+            theirs: Some((forger.clone(), waits.clone())),
+            asked,
+            ..Fake::default()
+        };
+        let (done, lines) = run(&plan_restart(&roles), &fake);
+        assert_eq!(done, Ok(()));
+        let line = format!("left running: {forger} was started by another hand during this run");
+        assert_eq!(lines.last(), Some(&line));
+        assert_eq!(acts(&fake).last(), Some(&waits));
+    }
 }
 
 #[test]

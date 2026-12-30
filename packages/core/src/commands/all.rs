@@ -15,7 +15,7 @@ use heartwood_cli::lifecycle::{
     self, Known, Lifecycle, PlanError, SYNC_TIMEOUT, Step, parse_duration,
 };
 use heartwood_cli::process::{self, StopMarks, Stopped};
-use heartwood_cli::seams::{NodeApi, StatusRow};
+use heartwood_cli::seams::{NodeApi, StatusRow, SupervisedStatus};
 use heartwood_cli::{Instance, Role, systemctl};
 
 use super::say;
@@ -168,6 +168,17 @@ impl Lifecycle for Ops {
         }
     }
 
+    fn running(&self, instance: &Instance) -> bool {
+        // A core or an indexer that holds this role's lock is no run of this role, and neither is a
+        // command that holds it and names no pid (`snapshot rollback`).
+        let held = super::core::refuse_running(instance, &instance.role.held_by()).is_err();
+        let runs = |row: StatusRow| {
+            let unnamed = row.status == SupervisedStatus::OnlineUnsupervised && row.pid.is_none();
+            row.status.is_running() && !unnamed
+        };
+        !held && process::status(instance).is_ok_and(runs)
+    }
+
     fn stop_asked(&self, instance: &Instance) -> bool {
         self.marks.asked_since(instance)
     }
@@ -181,7 +192,9 @@ impl Lifecycle for Ops {
 
     fn start(&self, instance: &Instance) -> Result<StatusRow, ProcessError> {
         let others: &[Role] = match instance.role {
-            Role::Relay | Role::Forger => &[Role::Core],
+            Role::Relay => &[Role::Core],
+            // Itself too, so that a forger already running is told from a start that failed.
+            Role::Forger => &[Role::Core, Role::Forger],
             Role::Core => &[Role::Core, Role::Forger, Role::Relay],
             Role::Indexer => &[Role::Core, Role::Relay],
         };

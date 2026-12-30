@@ -2976,6 +2976,63 @@ fn a_forger_stopped_while_a_run_waits_for_its_relay_stays_stopped_and_no_later_s
     assert_eq!(fs::read_to_string(home.bin()).unwrap(), wrapper(TAG));
 }
 
+/// A forger that another hand starts while a run waits for the relay's sync is no failed start:
+/// `restart all`, `start all --forger` and `update --restart` say that it runs already, leave its
+/// process alone and end with status 0, and the update stays, also for a forger run in a terminal
+/// without a supervisor. The update says when that forger may not run its new file: here the file
+/// is a script that runs the built binary, elsewhere.
+#[test]
+fn a_forger_started_by_hand_while_a_run_waits_for_its_relay_is_left_running_and_undoes_nothing() {
+    let net = ["--network", "testnet", "--sync-timeout", "60s"];
+    let update = ["--yes", "--restart", "--sync-timeout", "60s"];
+    let said = "left running: heartwood-testnet-forger was started by another hand during this run";
+    for what in [
+        "restart all",
+        "start all",
+        "update",
+        "update, in a terminal",
+    ] {
+        let (mut home, synced, pass) = running_pair("started-in-wait");
+        let old = home.inode(&home.bin());
+        let file = ["--passphrase-file", &pass];
+        let command = match what {
+            "restart all" => home.command(&[&["restart", "all"], &net[..], &file].concat()),
+            "start all" => {
+                ok(&home.run(&["stop", "all", "-q", "--network", "testnet"]));
+                home.command(&[&["start", "all", "--forger"], &net[..], &file].concat())
+            }
+            _ => home.updater(&[&update[..], &file].concat()),
+        };
+        let mut started = None;
+        let mut terminal = None;
+        let out = acting_during_the_wait(command, &synced, || {
+            if what == "update, in a terminal" {
+                let mut run = home.command(&["forger", "run", "--network", "testnet"]);
+                terminal = Some(run.stdout(Stdio::null()).spawn().unwrap());
+                for _ in 0..200 {
+                    if home.pid("forger").is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            } else {
+                home.start("forger", &pass);
+            }
+            started = home.pid("forger");
+        });
+        home.children.extend(terminal);
+        let stdout = ok(&out);
+        assert!(started.is_some(), "{what}");
+        assert_eq!(home.pid("forger"), started, "{what}: {stdout}");
+        assert!(stdout.contains(said), "{what}: {stdout}");
+        assert!(!stdout.contains("rolling back"), "{what}: {stdout}");
+        let unsure = "heartwood-testnet-forger may not run the file now in place";
+        let updated = what.starts_with("update");
+        assert_eq!(stdout.contains(unsure), updated, "{what}: {stdout}");
+        assert_eq!(home.inode(&home.bin()) != old, updated, "{what}");
+    }
+}
+
 #[test]
 fn a_rollback_to_a_binary_the_version_floor_refuses_is_refused_and_nothing_changes() {
     let home = Home::new("rollback-floor");

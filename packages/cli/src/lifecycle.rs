@@ -15,7 +15,8 @@
 //!   roles, forgers included, as `start all --forger` does (`update_run::chosen`). The running state the plan was made from is read again by each stop: a
 //!   role found already stopped there (stopped by another hand since, such as a forger moved to
 //!   another machine) is not started, and no forger starts after a relay or core left so. Nor is a
-//!   role whose stop a person asks for later in the run ([`Lifecycle::stop_asked`]).
+//!   role whose stop a person asks for later in the run ([`Lifecycle::stop_asked`]). A role that
+//!   another hand has started by then runs, as the run wanted: it is left alone.
 //! - **Relay, core or indexer.** The relay and the roles that hold its lock ([`Role::held_by`]) never
 //!   run together. When more than one has state and none runs, `start all` takes the one that stands
 //!   (it has a unit, or its last run did not end `errored`) when only one does, else the one started
@@ -213,6 +214,11 @@ pub trait Lifecycle {
 
     /// Stop `instance` and see both of its locks released.
     fn stop(&self, instance: &Instance) -> Result<Stopped, ProcessError>;
+
+    /// Whether `instance` runs, under a supervisor, a unit or neither. `false` by default.
+    fn running(&self, _instance: &Instance) -> bool {
+        false
+    }
 
     /// Whether a person has asked for the stop of `instance` (`<role> stop`, `stop all`) since
     /// this run began ([`crate::process::StopMarks`]): the run then leaves it stopped, also when
@@ -800,22 +806,34 @@ pub fn execute(
 pub(crate) enum Begun {
     /// It started the role; its row.
     Started(StatusRow),
+    /// It left the role as it runs, and said so: another hand started it during the run.
+    Running,
     /// It left the role stopped, and said so: a person asked for its stop during the run.
     Asked,
 }
 
-/// Start `instance` as a step of a run, unless a person has asked for its stop since the run began
-/// ([`Lifecycle::stop_asked`]).
+/// Start `instance` as a step of a run, unless another hand has started it since the run stopped it
+/// or found it stopped ([`Lifecycle::running`]), or a person has asked for its stop since the run
+/// began ([`Lifecycle::stop_asked`]).
 pub(crate) fn begin(
     instance: &Instance,
     ops: &dyn Lifecycle,
     say: &mut dyn FnMut(String),
 ) -> Result<Begun, ProcessError> {
+    if ops.running(instance) {
+        say(started_by_another(&instance.name()));
+        return Ok(Begun::Running);
+    }
     if ops.stop_asked(instance) {
         say(stopped_meanwhile(&instance.name()));
         return Ok(Begun::Asked);
     }
     let row = ops.start(instance);
+    // Started by another hand between the look above and this start.
+    if matches!(row, Err(ProcessError::AlreadyRunning { .. })) && ops.running(instance) {
+        say(started_by_another(&instance.name()));
+        return Ok(Begun::Running);
+    }
     // Asked for while the role started, by a stop that may have found nothing to stop yet.
     if ops.stop_asked(instance) {
         ops.stop(instance)?;
@@ -859,6 +877,7 @@ pub fn execute_checked(
                 left.retain(|name| *name != instance.name());
                 match begun {
                     Begun::Started(row) => say(started(&row.name, row.pid, ops.how(instance))),
+                    Begun::Running => {}
                     Begun::Asked => not_ours.push(instance.name()),
                 }
             }
@@ -992,6 +1011,11 @@ pub fn already_stopped(name: &str) -> String {
 /// started by the run.
 pub fn stopped_by_another(name: &str) -> String {
     format!("not started: {name} was stopped before this run stopped it")
+}
+
+/// What a run that comes to start `name` says when it runs by then.
+pub fn started_by_another(name: &str) -> String {
+    format!("left running: {name} was started by another hand during this run")
 }
 
 /// What a run says of `name`, whose stop a person asked for during the run, instead of starting
