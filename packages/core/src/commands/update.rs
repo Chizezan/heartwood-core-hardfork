@@ -181,7 +181,7 @@ fn started(command: &super::Command) -> Option<(Role, heartwood_cli::instance::I
 
 /// For `internal parse-argv`: the refusal of a role's start `command` whose `app.json` lists a
 /// package twice in a profile, which this binary refuses to start since 0.2.3 (the relay read
-/// the last entry, the forger the first), or whose peer-to-peer options a relay or core refuses,
+/// the last entry, the forger the first), or whose peer-to-peer options its relay part refuses,
 /// such as an address range in `whitelist` or `blacklist`, which 0.2.1 started with. An earlier
 /// binary that updates to this one asks before anything stops, so a role that runs with such a
 /// file is left running and the text says what to change. The options are read without the
@@ -203,7 +203,7 @@ fn app_refusal(command: &super::Command) -> Option<String> {
     };
     let why = match app::load(&instance.paths.config, profile) {
         Err(twice @ app::AppConfigError::Twice { .. }) => twice.to_string(),
-        Ok(app) if matches!(role, Role::Relay | Role::Core) => {
+        Ok(app) if role != Role::Forger => {
             let named = |p: &&app::PluginEntry| Package::named(&p.package) == Some(Package::P2p);
             let entry = app.plugins.iter().find(named)?;
             let refused = crate::options::p2p(&entry.options, &Env::default()).err()?;

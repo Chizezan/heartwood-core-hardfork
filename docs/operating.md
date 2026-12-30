@@ -2564,7 +2564,7 @@ heartwood update --network testnet --reinstall             download, check and i
    node started before 0.2.3 runs with and 0.2.3 refuses (section 4), stops the update here with
    `<name>: the new binary refuses its command line: <config>/app.json: app.json lists <package> twice
    in its <profile> profile: keep one of the two entries, then run the update again: ... nothing was
-   stopped`, and the role runs on. The `heartwood-p2p` options of a relay's or core's profile that
+   stopped`, and the role runs on. The `heartwood-p2p` options of a relay's, core's or indexer's profile that
    stop its start end the update here in the same way (`... app.json: the heartwood-p2p option
    whitelist is not valid: ...: correct it, then run the update again: ...`), such as an address range
    in `whitelist` or `blacklist`, which 0.2.1 ran with (section 15).

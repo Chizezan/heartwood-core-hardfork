@@ -512,10 +512,9 @@ fn internal_parse_argv_refuses_a_start_whose_lists_the_relay_would_refuse() {
     let home = Home::new("parse-argv-lists");
     let config = home.dir.join("cfg");
     fs::create_dir_all(&config).unwrap();
-    let parse = |role: &str, options: &str| {
-        let p2p = format!(r#"[{{"package": "heartwood-p2p", "options": {options}}}]"#);
+    let parse_with = |role: &str, p2p: &str| {
         let app = format!(
-            r#"{{"core": {{"plugins": {p2p}}}, "relay": {{"plugins": {p2p}}}, "forger": {{"plugins": []}}}}"#
+            r#"{{"core": {{"plugins": {p2p}}}, "relay": {{"plugins": {p2p}}}, "forger": {{"plugins": []}}, "indexer": {{"plugins": {p2p}}}}}"#
         );
         fs::write(config.join("app.json"), app).unwrap();
         let mut command = Command::new(BIN);
@@ -525,7 +524,14 @@ fn internal_parse_argv_refuses_a_start_whose_lists_the_relay_would_refuse() {
         command.env("HEARTWOOD_PATH_CONFIG", &config);
         command.output().unwrap()
     };
-    for role in ["relay", "core"] {
+    let parse = |role: &str, options: &str| {
+        parse_with(
+            role,
+            &format!(r#"[{{"package": "heartwood-p2p", "options": {options}}}]"#),
+        )
+    };
+    for role in ["relay", "core", "indexer"] {
+        ok(&parse_with(role, "[]"));
         for key in ["whitelist", "blacklist"] {
             for (list, named) in [
                 (r#"["*", "203.0.113.0/24"]"#, "\"203.0.113.0/24\""),
