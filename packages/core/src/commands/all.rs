@@ -3,6 +3,8 @@
 //! rule are [`heartwood_cli::lifecycle`]'s; this module holds the flags and the process
 //! operations of this binary (each start checked as the role's own start checks it).
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,7 +18,9 @@ use heartwood_cli::lifecycle::{
 };
 use heartwood_cli::process::{self, StopMarks, Stopped};
 use heartwood_cli::seams::{NodeApi, StatusRow, SupervisedStatus};
-use heartwood_cli::{Instance, Role, systemctl};
+use heartwood_cli::supervisor::signals::is_locked;
+use heartwood_cli::systemctl::UnitNode;
+use heartwood_cli::{Instance, Role, systemctl, update_run};
 
 use super::say;
 
@@ -117,13 +121,16 @@ pub struct AllStatus {
 }
 
 /// The process operations of this binary: through a role's systemd unit when one runs it or is
-/// installed for it ([`heartwood_cli::systemctl`]), else through the supervisor.
+/// installed for it ([`heartwood_cli::systemctl`]), else through the supervisor. A role that runs
+/// under the supervisor when its start is checked is started there again ([`Ops::unit`]).
 #[derive(Default)]
 pub(crate) struct Ops {
     pub(crate) passphrases: PassphraseFlags,
     pub(crate) quiet: bool,
     /// The stop marks of the roles when this run began, read before their running state.
     pub(crate) marks: StopMarks,
+    /// The names of the roles that ran under the supervisor when their start was checked.
+    pub(crate) supervised: RefCell<BTreeSet<String>>,
 }
 
 impl Ops {
@@ -138,6 +145,34 @@ impl Ops {
             Role::Relay | Role::Indexer => self.passphrases.relay_passphrase_file.as_deref(),
         }
     }
+
+    /// The unit of `instance` ([`systemctl::unit_of`]); none for a role that does not run now and
+    /// ran under the supervisor when its start was checked: an installed unit file was not in use
+    /// then, and starting it was not checked.
+    fn unit(&self, instance: &Instance) -> Result<Option<UnitNode>, ProcessError> {
+        let unit = systemctl::unit_of(instance)?;
+        let ran = self.supervised.borrow().contains(&instance.name());
+        Ok(match ran && !is_locked(&instance.lock_path())? {
+            true => None,
+            false => unit,
+        })
+    }
+
+    /// The command that starts the forger `instance` again as it ran
+    /// ([`update_run::forger_start_command`]), with `--supervisor` for one that ran under the
+    /// supervisor beside a unit that is installed and not enabled.
+    pub(crate) fn forger_start_command(&self, instance: &Instance) -> String {
+        let unit = systemctl::unit_of(instance).ok().flatten();
+        let idle = unit.as_ref().is_some_and(|unit| unit.enabled.is_none())
+            && matches!(self.unit(instance), Ok(None));
+        let unit = unit.filter(|_| !idle);
+        let file = self.file(instance);
+        let mut command = update_run::forger_start_command(instance, unit.as_ref(), file);
+        if idle {
+            command.push_str(" --supervisor");
+        }
+        command
+    }
 }
 
 impl Lifecycle for Ops {
@@ -148,9 +183,12 @@ impl Lifecycle for Ops {
         };
         // The unit's own command line runs, with the passphrase file it names; the forger's
         // signing record is read all the same.
-        if let Some(unit) = systemctl::unit_of(instance)? {
+        if let Some(unit) = self.unit(instance)? {
             unit.check(instance, "start")?;
             return super::check_record(instance).map_err(refused);
+        }
+        if is_locked(&instance.supervisor_lock_path())? {
+            self.supervised.borrow_mut().insert(instance.name());
         }
         super::check_caller(instance)?;
         let argv = self.argv(instance)?;
@@ -162,7 +200,7 @@ impl Lifecycle for Ops {
     }
 
     fn stop(&self, instance: &Instance) -> Result<Stopped, ProcessError> {
-        match systemctl::unit_of(instance)? {
+        match self.unit(instance)? {
             Some(unit) => unit.stop(instance, &mut |line| say(self.quiet, line)),
             None => lifecycle::stop_confirmed(instance),
         }
@@ -184,7 +222,7 @@ impl Lifecycle for Ops {
     }
 
     fn how(&self, instance: &Instance) -> &'static str {
-        match systemctl::unit_of(instance) {
+        match self.unit(instance) {
             Ok(Some(_)) => "systemd",
             _ => "supervisor",
         }
@@ -199,7 +237,7 @@ impl Lifecycle for Ops {
             Role::Indexer => &[Role::Core, Role::Relay],
         };
         super::core::refuse_running(instance, others)?;
-        if let Some(unit) = systemctl::unit_of(instance)? {
+        if let Some(unit) = self.unit(instance)? {
             let pid = unit.start(instance, &mut |line| say(self.quiet, line))?;
             let mut row = process::status(instance)?;
             row.pid = pid.or(row.pid);
@@ -232,7 +270,7 @@ impl Lifecycle for Ops {
     }
 
     fn given_up(&self, instance: &Instance) -> Option<String> {
-        match systemctl::unit_of(instance) {
+        match self.unit(instance) {
             Ok(Some(unit)) => unit
                 .failing()
                 .map(|why| format!("{}: {why}", instance.name())),
@@ -242,7 +280,7 @@ impl Lifecycle for Ops {
     }
 
     fn still_starting(&self, instance: &Instance) -> bool {
-        match systemctl::unit_of(instance) {
+        match self.unit(instance) {
             Ok(Some(unit)) => unit.starting(),
             Ok(None) => matches!(process::supervisor_pid(instance), Ok(Some(_))),
             Err(_) => false,
@@ -254,7 +292,7 @@ impl Lifecycle for Ops {
     }
 
     fn wants_stopped(&self, instance: &Instance) -> Option<Instance> {
-        let unit = systemctl::unit_of(instance).ok()??;
+        let unit = self.unit(instance).ok()??;
         unit.wants_stopped_relay(instance)
             .filter(|_| instance.role == Role::Forger)
     }
@@ -311,6 +349,7 @@ fn execute(
         passphrases,
         quiet,
         marks,
+        ..Ops::default()
     };
     let done = steps.and_then(|steps| {
         let mut out = |line: String| say(quiet, line);

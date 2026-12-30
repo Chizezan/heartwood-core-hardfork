@@ -628,6 +628,7 @@ impl Run {
             passphrases: self.update.passphrases.clone(),
             quiet: self.update.quiet || self.update.json,
             marks: self.marks.clone(),
+            ..Ops::default()
         };
         for k in &chosen {
             let i = &k.instance;
@@ -732,10 +733,7 @@ impl Run {
                     .line(&i.name()));
             }
             // A forger left stopped after all is named with the command that starts it.
-            let start = |i: &Instance| {
-                let unit = heartwood_cli::systemctl::unit_of(i).ok().flatten();
-                update_run::forger_start_command(i, unit.as_ref(), ops.file(i))
-            };
+            let start = |i: &Instance| ops.forger_start_command(i);
             return lifecycle::execute_checked(&plan, &ops, timeout, say)
                 .map_err(|mut e| {
                     let left = |i: &&Instance| {
@@ -1236,8 +1234,7 @@ impl UpdateOps for UpdateRun<'_> {
     }
 
     fn forger_start_command(&self, instance: &Instance) -> String {
-        let unit = heartwood_cli::systemctl::unit_of(instance).ok().flatten();
-        update_run::forger_start_command(instance, unit.as_ref(), self.ops.file(instance))
+        self.ops.forger_start_command(instance)
     }
 
     fn binary_rollback_safe(&self) -> bool {

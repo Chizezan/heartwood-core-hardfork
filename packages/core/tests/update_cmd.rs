@@ -2357,6 +2357,75 @@ fn a_relay_its_unit_keeps_starting_again_during_the_sync_wait_of_an_update_is_un
     assert_eq!(home.inode(&home.bin()), old);
 }
 
+/// A role that runs under the supervisor starts again there, also when `service install` has
+/// written a unit file for it that is not in use yet: `restart all`, `update --restart` and the
+/// undo of an update start both roles again as they ran before, with no login session (a cron job,
+/// a shell opened with `su`), and with one too no unit is started.
+#[test]
+fn a_role_under_the_supervisor_starts_again_there_beside_a_unit_file_not_in_use() {
+    let (home, synced, pass) = running_pair("unit-not-in-use");
+    synced.store(true, std::sync::atomic::Ordering::SeqCst);
+    let units = unit_stand_in(&home);
+    let _roles = UnitRoles(&home, &units);
+    let net = ["--network", "testnet", "--sync-timeout", "60s"];
+    let file = ["--passphrase-file", &pass];
+    let update = ["--yes", "--restart", "--sync-timeout", "60s"];
+    let restart_all = [&["restart", "all"], &net[..], &file].concat();
+    let no_session = |mut command: Command| {
+        command.env_remove("XDG_RUNTIME_DIR");
+        command.env_remove("DBUS_SESSION_BUS_ADDRESS");
+        command
+    };
+    let both = |what: &str, mut command: Command, code: i32| {
+        let out = command.output().unwrap();
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(out.status.code(), Some(code), "{what}: {stdout}\n{stderr}");
+        for role in ["relay", "forger"] {
+            let started = format!("started heartwood-testnet-{role} (pid ");
+            assert!(stdout.contains(&started), "{what}: {stdout}\n{stderr}");
+            assert_eq!(home.status(role), "online", "{what}: {stdout}\n{stderr}");
+        }
+        assert!(!stdout.contains(", systemd)"), "{what}: {stdout}");
+        stderr
+    };
+    install_relay_unit(&home, &pass);
+    let all = no_session(home.command(&restart_all));
+    both("restart all beside the relay's unit file", all, 0);
+    let install = ["service", "install", "--role", "forger"];
+    ok(&home.run(&[&install[..], &net[..2], &file].concat()));
+    let all = no_session(home.command(&restart_all));
+    both("restart all beside both unit files", all, 0);
+    let all = under_units(home.command(&restart_all), &units);
+    both("restart all with a session", all, 0);
+    // A new binary that cannot run a node: the update is undone, and the undo starts both again.
+    home.publish(&script(TAG, "none"), &home.key);
+    let old = home.inode(&home.bin());
+    let update = [&update[..], &file].concat();
+    let stderr = both("the undo", no_session(home.updater(&update)), 1);
+    assert!(stderr.contains("rolled back to the previous"), "{stderr}");
+    assert_eq!(home.inode(&home.bin()), old);
+    home.publish(&wrapper(TAG), &home.key);
+    both("an update", no_session(home.updater(&update)), 0);
+    // A forger left stopped is named with the command that starts it there too.
+    synced.store(false, std::sync::atomic::Ordering::SeqCst);
+    let restart = ["--restart", "--sync-timeout", "2s"];
+    let mut back = no_session(rollback_command(&home, &[&restart[..], &file].concat()));
+    let out = back.output().unwrap();
+    refused(&out, 1, "left stopped: heartwood-testnet-forger");
+    let start = ["forger", "start", "--token", "heartwood"];
+    let start = [&start[..], &net[..2], &file, &["--supervisor"]].concat();
+    refused(&out, 1, &format!("`heartwood {}`", start.join(" ")));
+    ok(&no_session(home.command(&start)).output().unwrap());
+    assert_eq!(home.status("forger"), "online");
+    // None of these stops was typed, the undo's own included: none left a mark.
+    let run = fs::read_dir(home.dir.join("data/heartwood/testnet/run")).unwrap();
+    let names = run.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let marks: Vec<String> = names.filter(|name| name.contains(".stop.")).collect();
+    assert!(marks.is_empty(), "{marks:?}");
+    let calls = fs::read_to_string(units.join("calls.log")).unwrap_or_default();
+    assert!(!calls.contains(" start "), "{calls}");
+}
+
 #[test]
 fn a_rollback_whose_restart_fails_puts_the_replaced_binary_back_and_the_roles_run_again() {
     let home = Home::new("rollback-undone");
