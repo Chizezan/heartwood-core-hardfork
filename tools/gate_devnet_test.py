@@ -539,7 +539,12 @@ class Units(unittest.TestCase):
         # 3. the follower accepts the seeds again (every second while idle, and when not synced) only while the peers
         #    are fewer than the minimum reach, and ignoreMinimumNetworkReach makes the minimum count as reached.
         actions = read(os.path.join(REPO, "packages/blockchain/src/follower/actions.rs"))
-        self.assertEqual(len(re.findall(r"if !self\.p\.network\.has_minimum_peers\(\) \{\s*self\.p\.network\.refresh\(Refresh::Reseed\)\.await;", actions)), 2)
+        self.assertEqual(len(re.findall(r"if !self\.p\.network\.has_minimum_peers\(\) \{\s*self\.p\.network\.refresh\(Refresh::Reseed\)\.await;", actions)), 1)
+        self.assertEqual(actions.count("Refresh::Reseed"), 1)
+        upkeep = read(os.path.join(REPO, "packages/blockchain/src/follower/upkeep.rs"))
+        self.assertRegex(upkeep, r"if what == Refresh::Discover \{\s*network\.refresh\(what\)\.await;\s*\} else if !network\.has_minimum_peers\(\) \{")
+        self.assertRegex(upkeep, r"if !network\.has_minimum_peers\(\) \{\s*network\.refresh\(what\)\.await;\s*\}\s*drop\(held\);")
+        self.assertEqual(upkeep.count("network.refresh("), 2)
         has_minimum = monitor[monitor.index("pub fn has_minimum_peers"):]
         self.assertRegex(has_minimum[:600], r"(?s)if self\.p\.options\.ignore_minimum_network_reach \{.*?return true;\s*\}\s*self\.p\.repository\.len\(\) >= self\.p\.options\.minimum_network_reach")
         #    The variable that sets the minimum is the one the node's configuration maps (the one that takes effect).
@@ -575,8 +580,8 @@ class Units(unittest.TestCase):
         guard = read(os.path.join(REPO, "packages/p2p/src/devnet.rs"))
         for text in ("is not a devnet", "is not in 127.0.0.0/8", "the server listens on", "remoteAccess must list loopback addresses only, and at least one"):
             self.assertIn(text, guard)
-        self.assertRegex(read(os.path.join(REPO, "packages/kernel/src/network.rs")), r'name == "devnet" \|\| name\.starts_with\("devnet-"\)')
-        self.assertTrue(g.NETWORK == "devnet" or g.NETWORK.startswith("devnet-"))
+        self.assertRegex(read(os.path.join(REPO, "packages/kernel/src/network.rs")), r'name == "devnet"\s*\|\| name\s*\.strip_prefix\("devnet-"\)\s*\.is_some_and\(\|rest\| rest\.bytes\(\)\.all\(\|b\| b\.is_ascii_alphanumeric\(\) \|\| b == b\'-\'\)\)')
+        self.assertRegex(g.NETWORK, r"\Adevnet(-[A-Za-z0-9-]*)?\Z")
         self.assertEqual(env["HEARTWOOD_P2P_HOST"], address)
         self.assertTrue(p2p["remoteAccess"] and all(g.ipaddress.ip_address(a).is_loopback for a in p2p["remoteAccess"]))
         # A candidate is a 127/8 address other than the node's own and the remoteAccess ones (`is_candidate`): node 1 is.

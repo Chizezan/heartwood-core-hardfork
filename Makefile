@@ -143,7 +143,7 @@ need-criteria = $(if $(BASELINE_CRITERIA),,$(error set BASELINE_CRITERIA, the ba
         l1 corpus-import corpus-judge corpus-verify l2 l2-synthetic l2-restart crash-test pool-bench \
         layers licences lines lines-compiled lines-if-tokei l2-processor relay-binary relay-image live live-check api-compare doc \
         test-integration rollback-replay p2p-compare await-report scenario suites live-resources \
-        stubs test-targets fuzz-manifest partition-tool-test testpeer-tool-test release-tool-test l1-long fuzz-long fuzz-pq2 ledger-merge gate-baseline gated
+        stubs test-targets fuzz-manifest gate-tool-test partition-tool-test testpeer-tool-test release-tool-test l1-long fuzz-long fuzz-pq2 ledger-merge gate-baseline gated
 
 help: ## this list
 	@grep -hE '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | awk -F'\t' '{ printf "  make %-15s %s\n", $$1, $$2 }'
@@ -152,7 +152,7 @@ help: ## this list
 # Keep the gates visible as direct prerequisites for CI. Only a check run needs the tools
 # before any gate starts. Standalone targets such as build remain independent.
 CHECK_GATES := build clippy fmt-check test test-integration release-check layers \
-               licences stubs test-targets fuzz-manifest partition-tool-test testpeer-tool-test release-tool-test \
+               licences stubs test-targets fuzz-manifest gate-tool-test partition-tool-test testpeer-tool-test release-tool-test \
                doc lines-if-tokei check-vendor test-memlock test-keystore test-update
 check: check-prereqs $(CHECK_GATES) ## build, clippy, fmt check, tests, release check, layers, licences, stubs, rustdoc, ceilings, vendored copies, fuzz manifest
 ifneq ($(filter check,$(MAKECMDGOALS)),)
@@ -362,6 +362,11 @@ test-targets: ## every tests/*.rs is built by a target or excluded with a reason
 fuzz-manifest: ## every fuzz/fuzz_targets/*.rs has one [[bin]] entry and every entry has its file
 	tools/check-fuzz-manifest.sh
 	tools/check-fuzz-manifest-test.sh
+
+# The gate tools' own tests (plain Python, no build): the devnet launcher and the endpoint stand-in, which
+# start no devnet, no node and no indexer.
+gate-tool-test: ## the tests of the gate tools (tools/gate-devnet-test.sh)
+	tools/gate-devnet-test.sh
 
 # The devnet partition tool's own tests (plain Python, no build).
 partition-tool-test: ## the tests of tools/devnet_partition.py
