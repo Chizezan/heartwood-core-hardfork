@@ -198,6 +198,16 @@ pub fn publish(instance: &Instance, force: bool) -> Result<Published, ConfigErro
             _ => (name, text, mode),
         })
         .chain([("config.json", config.as_str(), 0o644)]);
+    // Every place is looked at before the first is written, so that a refusal changes none.
+    for name in heartwood_kernel::config::env::PUBLISHED {
+        let place = dir.join(name);
+        match fs::symlink_metadata(&place) {
+            Ok(meta) if meta.is_symlink() => return Err(io(&place, "is a symbolic link")),
+            Ok(meta) if !meta.is_file() => return Err(io(&place, "is not a regular file")),
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(io(&place, error)),
+            _ => {}
+        }
+    }
     let _lock = force.then(|| lock_env(dir)).transpose()?;
     let mut written = Vec::new();
     for (name, text, mode) in files {

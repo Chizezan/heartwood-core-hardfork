@@ -345,6 +345,52 @@ fn publish_refuses_a_symbolic_link_in_place_of_a_file_and_leaves_its_target() {
     );
 }
 
+/// A link, a folder or a pipe in the place of any of the four files refuses `--force` before the
+/// first is written: the operator's settings stay as they are.
+#[test]
+fn a_forced_publish_that_is_refused_has_changed_no_file() {
+    let own = [".env", "app.json", "peers.json", "config.json"];
+    for kind in ["link", "dangling link", "folder", "pipe"] {
+        for name in own {
+            let root = scratch(&format!(
+                "publish-refused-{name}-{}",
+                kind.replace(' ', "-")
+            ));
+            let instance = instance(&root);
+            let config = &instance.paths.config;
+            publish(&instance, false).unwrap();
+            let texts = own.map(|own| (own, format!("the operator's {own}\n")));
+            for (own, text) in &texts {
+                fs::write(config.join(own), text).unwrap();
+            }
+            let (place, target) = (config.join(name), root.join("elsewhere"));
+            fs::remove_file(&place).unwrap();
+            match kind {
+                "link" => {
+                    fs::write(&target, "KEPT").unwrap();
+                    symlink(&target, &place).unwrap();
+                }
+                "dangling link" => symlink(&target, &place).unwrap(),
+                "folder" => fs::create_dir(&place).unwrap(),
+                _ => {
+                    let made = std::process::Command::new("mkfifo").arg(&place).status();
+                    assert!(made.unwrap().success());
+                }
+            }
+            let refused = publish(&instance, true).unwrap_err();
+            assert!(
+                matches!(&refused, ConfigError::Io { path, .. } if *path == place),
+                "{name}, {kind}: {refused:?}"
+            );
+            for (own, text) in texts.iter().filter(|(own, _)| *own != name) {
+                let kept = fs::read_to_string(config.join(own)).unwrap();
+                assert_eq!(kept, *text, "{own} with a {kind} at {name}");
+            }
+            assert_eq!(target.exists(), kind == "link");
+        }
+    }
+}
+
 #[test]
 fn every_colon_spelling_of_config_is_its_spaced_form() {
     let args = |words: &[&str]| -> Vec<std::ffi::OsString> {
