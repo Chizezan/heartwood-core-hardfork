@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- When `heartwood update` undoes an update and systemd refuses to start a unit on the earlier binary because its failed starts used up the unit's start limit, the update runs `systemctl reset-failed` for that unit once and starts it once more. Before, the relay and its forger stayed stopped on a binary that works (#290).
+- `heartwood <role> start --no-daemon` run by a program that ignores SIGCHLD no longer ends with exit status 0 when nothing was started: it took the `stopped` record of an earlier run for its own when the supervisor could not write its state file, for example on a full disk (#297).
 - The doctor's `slots.missed` and `clock.vs-chain` say that they come with a later release. Before, they always answered `unknown`, as if the relay's store could not be read on this node, and the hardening guide sent readers to `slots.missed` for missed slots. The help and the guides name the indexer's `/search/missed-slots` for them (#422).
 - `heartwood relay:logs` works as `relay:log` does, and so for the forger, the core and the indexer. Before, only this spelling was an unknown command (#177).
 - `heartwood state clear` and `heartwood pool clear` refuse, with exit status 1, when neither the configuration nor the data directory of the instance exists. Before, a mistyped `--token` or `--network` was reported as done, a temporary directory was made for the wrong name, and the relay that was meant started with its old state or pool (#337).

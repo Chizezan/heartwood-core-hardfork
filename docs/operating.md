@@ -2715,7 +2715,9 @@ the update; when it may run the earlier file, the update says so. A relay that i
 started and that its supervisor gives up on or keeps starting again during that wait (or whose unit
 does) is a failed start: the update is
 undone (the earlier binary is put back and the roles are started on it), as for a relay that does
-not come up on the new binary. Under `left stopped:` the updater prints the command to start each
+not come up on the new binary. A unit that systemd then refuses to start, because its start limit is used
+up, is reset once (`systemctl reset-failed`) and started once more; no other command resets a unit.
+Under `left stopped:` the updater prints the command to start each
 affected forger once its relay is synced. From the first stop to the last start the updater of this
 release holds SIGHUP, SIGINT and SIGTERM, and a closed terminal or reader does not stop its output
 from going on: a terminal that closes does not end it, and Ctrl-C or SIGTERM end only the wait for a
