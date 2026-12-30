@@ -1867,6 +1867,32 @@ fn start_no_daemon_from_a_program_that_ignores_sigchld_restarts_after_a_crash_an
     assert_eq!(home.status("relay"), "errored");
 }
 
+/// `start --no-daemon` from a program that ignores SIGCHLD, whose supervisor cannot write its state
+/// file (a full disk; here a directory holds the file's temporary name) and so starts no node: the
+/// record that an earlier run left says `stopped`, but that is not this run's end, and the command
+/// fails, as it does with no record at all.
+#[test]
+fn start_no_daemon_from_a_program_that_ignores_sigchld_takes_no_earlier_record_for_its_own() {
+    let home = Home::new("no-daemon-old-record", "m35");
+    let foreground = home.command(&["relay", "start", "--no-daemon"]);
+    let Some(mut start) = ignoring_sigchld(&foreground) else {
+        eprintln!("skipped, SIGCHLD ignored by the caller: perl is not installed");
+        return;
+    };
+    ok(&home.run(&["relay", "start", "-q"]));
+    let state = home.run_dir().join("relay.state.json");
+    let blocked = state.with_extension("json.tmp");
+    ok(&home.run(&["relay", "stop", "-q"]));
+    let earlier = fs::read(&state).unwrap();
+    assert_eq!(home.state("relay").unwrap()["status"], "stopped");
+    fs::create_dir(&blocked).unwrap();
+    refused(&start.output().unwrap(), 1, "its record says nothing");
+    assert_eq!(fs::read(&state).unwrap(), earlier);
+    fs::remove_file(&state).unwrap();
+    refused(&start.output().unwrap(), 1, "its record says nothing");
+    fs::remove_dir(&blocked).unwrap();
+}
+
 /// `start --no-daemon` under another manager (supervisord, runit, a script, a container): a
 /// SIGTERM or SIGINT sent to the command alone is passed on to its supervisor, which stops the
 /// node, and the command returns, with exit status 0, only once both have ended. Before, the

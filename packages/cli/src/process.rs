@@ -158,14 +158,21 @@ pub fn start(
     let program = argv.first().ok_or_else(|| failed("no argv".into()))?;
     let args = SuperviseArgs::command_line(instance, argv, daemon);
     let env: Env = env.iter().cloned().chain(path_env(instance)).collect();
+    // A state file left by an earlier supervisor may name a pid the system has since reused.
+    let earlier = SupervisorState::read(&instance.state_path()).ok().flatten();
     if !daemon {
         let exit = foreground(program, &args, &env).map_err(|e| failed(e.to_string()))?;
         return match exit {
             Some(exit) if exit.success() => Ok(()),
             Some(exit) => Err(failed(format!("the supervisor exited: {exit}"))),
             // This command ignores SIGCHLD, so its supervisor's end cannot be asked for: the
-            // supervisor's record says whether it stopped or gave up.
-            None => match SupervisorState::read(&instance.state_path()).ok().flatten() {
+            // supervisor's record says whether it stopped or gave up. One it has not written since
+            // the start is an earlier supervisor's.
+            None => match SupervisorState::read(&instance.state_path())
+                .ok()
+                .flatten()
+                .filter(|state| Some(state) != earlier.as_ref())
+            {
                 Some(state) if state.status == SupervisedStatus::Stopped => Ok(()),
                 state => {
                     let status = state.map_or("nothing", |s| s.status.name());
@@ -176,8 +183,6 @@ pub fn start(
             },
         };
     }
-    // A state file left by an earlier supervisor may name a pid the system has since reused.
-    let earlier = SupervisorState::read(&instance.state_path()).ok().flatten();
     let (pid, mut pipe) = spawn_daemon(program, &args, &env).map_err(|e| failed(e.to_string()))?;
     let id = pid.as_raw().unsigned_abs();
     let lock = instance.supervisor_lock_path();
