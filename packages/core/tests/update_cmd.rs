@@ -2285,7 +2285,7 @@ fn a_relay_its_unit_keeps_starting_again_during_the_sync_wait_of_an_update_is_un
         "--yes",
         "--restart",
         "--sync-timeout",
-        "60s",
+        "600s",
         "--passphrase-file",
         &pass,
     ];
@@ -2304,7 +2304,8 @@ fn a_relay_its_unit_keeps_starting_again_during_the_sync_wait_of_an_update_is_un
     refused(&out, 1, &format!("journalctl --user -u {unit} -n 50"));
     refused(&out, 1, "rolled back to the previous binary");
     let took = SystemClock.now_ms() - began;
-    assert!(took < 50_000, "{took} ms");
+    // Far from the timeout, also where hashing the test build's binaries takes most of a minute.
+    assert!(took < 300_000, "{took} ms");
     assert_eq!(home.inode(&home.bin()), old);
 }
 
