@@ -216,6 +216,11 @@ impl Shared {
         (RECONNECT_PAUSE.checked_sub(since)).filter(|wait| !wait.is_zero())
     }
 
+    /// What the dial of the session to `ip` failed with, if it did.
+    fn failure(&self, ip: IpAddr) -> Option<String> {
+        lock(&self.sessions).get(&ip)?.1.failure()
+    }
+
     /// Terminate and forget the session to `ip`, only if it is the one numbered `serial` when
     /// given, failing its pending requests with `error` when given; creation times older than the
     /// pause are forgotten for IPs without a session.
@@ -255,6 +260,20 @@ fn hook(shared: Weak<Shared>, ip: IpAddr, serial: u64) -> ErrorHook {
     })
 }
 
+/// `error` in words for the operator, of a request whose session had `opened` or not. A server's
+/// own text is not repeated.
+fn reason(error: &SessionError, opened: bool) -> String {
+    match error {
+        SessionError::Timeout if opened => "it did not answer in time".to_owned(),
+        SessionError::Timeout => "the connection did not open in time".to_owned(),
+        SessionError::Disconnect => "the connection closed".to_owned(),
+        SessionError::Server { status, .. } => format!("it answered with the status {status}"),
+        SessionError::Protocol(error) => error.to_string(),
+        SessionError::Ws(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
 impl PeerTransport for Connector {
     async fn emit(
         &self,
@@ -269,8 +288,18 @@ impl PeerTransport for Connector {
         } else {
             &self.dial
         };
-        let session = self.connect(peer.address(), dial).await?;
-        session.request(route, payload, timeout, max_payload).await
+        let session = self.connect(peer.address(), dial).await;
+        let opened = session.is_ok();
+        let answer = match session {
+            Ok(session) => session.request(route, payload, timeout, max_payload).await,
+            Err(error) => Err(error),
+        };
+        let failure = answer.as_ref().err().map(|error| {
+            let dial = self.shared.failure(peer.ip());
+            dial.unwrap_or_else(|| reason(error, opened))
+        });
+        peer.with(|peer| peer.failure = failure);
+        answer
     }
 
     fn disconnect(&self, ip: IpAddr) {

@@ -583,7 +583,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The address a configured seed is held under, read as the acceptance reads it.
-fn seed_ip(seed: &PeerAddress) -> Option<IpAddr> {
+pub(crate) fn seed_ip(seed: &PeerAddress) -> Option<IpAddr> {
     is_valid_peer::process(&seed.ip).and_then(|text| text.parse().ok())
 }
 

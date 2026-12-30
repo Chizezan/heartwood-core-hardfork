@@ -1151,6 +1151,11 @@ const CALLS: &[(&str, &str, Class)] = &[
         Class::Carrier("DownloadFailed"),
     ),
     (
+        "p2p/src/processor.rs",
+        "The seed {} did not become a peer: {why} :bangbang:",
+        Class::Untyped,
+    ),
+    (
         "p2p/src/server/wire.rs",
         "Refused a connection from {ip}: its node id {peer} {why}",
         Class::Untyped,

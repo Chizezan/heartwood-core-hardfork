@@ -140,6 +140,8 @@ pub struct Peer {
     pub fast_verification: Option<FastVerification>,
     /// The last hello refused at this address, until a request to the peer is answered.
     pub hello_refused: Option<HelloRefused>,
+    /// Why the last request to the peer had no answer, in this node's own words, for the operator.
+    pub failure: Option<String>,
     /// The height the peer named in the reply to a block posted to it, bounded by the posted
     /// block's height plus one: a hint the download order may use, which no median counts and no
     /// ping proved.
@@ -168,6 +170,7 @@ impl Peer {
             verified_tip: None,
             fast_verification: None,
             hello_refused: None,
+            failure: None,
             dialled: false,
             height_hint: None,
         }
