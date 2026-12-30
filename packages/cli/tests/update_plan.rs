@@ -929,7 +929,7 @@ fn a_drop_in_exec_start_is_the_one_read_and_an_empty_one_clears_the_lines_before
     let unit = "[Service]\nType=exec\nExecStart=/srv/bin/heartwood relay run\n";
     fs::write(&file, unit).unwrap();
     assert_eq!(
-        unit_exec_start(&file, &[]).unwrap(),
+        unit_exec_start(&file, &[], Scope::User).unwrap(),
         ["/srv/bin/heartwood", "relay", "run"]
     );
     // `systemctl edit` writes its drop-in beside the unit file: systemd runs its line.
@@ -938,7 +938,7 @@ fn a_drop_in_exec_start_is_the_one_read_and_an_empty_one_clears_the_lines_before
     let reset = "[Service]\nExecStart=\nExecStart=/opt/old/heartwood relay run\n";
     fs::write(beside.join("override.conf"), reset).unwrap();
     assert_eq!(
-        unit_exec_start(&file, &[]).unwrap(),
+        unit_exec_start(&file, &[], Scope::User).unwrap(),
         ["/opt/old/heartwood", "relay", "run"]
     );
     // A drop-in systemd lists from another directory is read in the order of the names.
@@ -948,17 +948,17 @@ fn a_drop_in_exec_start_is_the_one_read_and_an_empty_one_clears_the_lines_before
     fs::write(other.join("zz.conf"), later).unwrap();
     let listed = [other.join("zz.conf"), beside.join("override.conf")];
     assert_eq!(
-        unit_exec_start(&file, &listed).unwrap()[0],
+        unit_exec_start(&file, &listed, Scope::User).unwrap()[0],
         "/run/bin/heartwood"
     );
     // A second line without the empty one first is not one command: refused.
     let added = "[Service]\nExecStart=/opt/old/heartwood relay run\n";
     fs::write(beside.join("override.conf"), added).unwrap();
-    let error = unit_exec_start(&file, &[]).unwrap_err();
+    let error = unit_exec_start(&file, &[], Scope::User).unwrap_err();
     assert!(error.contains("more than one ExecStart"), "{error}");
     // Only an empty line left: no command.
     fs::write(beside.join("override.conf"), "[Service]\nExecStart=\n").unwrap();
-    let error = unit_exec_start(&file, &[]).unwrap_err();
+    let error = unit_exec_start(&file, &[], Scope::User).unwrap_err();
     assert!(error.contains("no ExecStart"), "{error}");
 }
 
@@ -1010,7 +1010,7 @@ fn a_unit_folded_with_tab_indented_lines_reads_as_the_same_unit_folded_with_spac
         "ExecStart=/srv/bin/heartwood\trelay run\t\t--token t --network devnet".to_owned(),
     ] {
         fs::write(&file, format!("[Service]\n{spelling}\n")).unwrap();
-        let read = unit_exec_start(&file, &[]);
+        let read = unit_exec_start(&file, &[], Scope::User);
         assert_eq!(read, Ok(run.map(String::from).to_vec()), "{spelling:?}");
     }
 }
@@ -1032,7 +1032,7 @@ fn unit_lines_are_read_as_systemd_reads_them_spaces_around_the_equals_and_folded
     ];
     for spelling in spellings {
         fs::write(&file, format!("[Service]\nType=exec\n{spelling}\n")).unwrap();
-        let read = unit_exec_start(&file, &[]);
+        let read = unit_exec_start(&file, &[], Scope::User);
         assert_eq!(read, Ok(run.map(String::from).to_vec()), "{spelling:?}");
     }
     // A drop-in with spaces around the `=` replaces the command: the old file is seen.
@@ -1041,14 +1041,14 @@ fn unit_lines_are_read_as_systemd_reads_them_spaces_around_the_equals_and_folded
     fs::create_dir(&beside).unwrap();
     let reset = "[Service]\nExecStart =\nExecStart = /opt/old/heartwood relay run\n";
     fs::write(beside.join("override.conf"), reset).unwrap();
-    let read = unit_exec_start(&file, &[]).unwrap();
+    let read = unit_exec_start(&file, &[], Scope::User).unwrap();
     assert_eq!(read, ["/opt/old/heartwood", "relay", "run"]);
     // `ExecStartPre` is another key, spaced or not.
     let pre =
         "[Service]\nExecStartPre = /bin/true\nExecStart=\nExecStart=/srv/bin/heartwood relay run\n";
     fs::write(beside.join("override.conf"), pre).unwrap();
     assert_eq!(
-        unit_exec_start(&file, &[]).unwrap()[0],
+        unit_exec_start(&file, &[], Scope::User).unwrap()[0],
         "/srv/bin/heartwood"
     );
     // `Wants=` folded over two lines names both units.
@@ -1059,6 +1059,139 @@ fn unit_lines_are_read_as_systemd_reads_them_spaces_around_the_equals_and_folded
         unit_wants(&forger, &[]),
         ["a-devnet-relay.service", "b-devnet-relay.service"]
     );
+}
+
+/// The home folder of this account, which its user manager reads for `%h`.
+fn account_home() -> String {
+    let user = nix::unistd::User::from_uid(nix::unistd::geteuid());
+    let home = user.unwrap().unwrap().dir;
+    home.to_str().unwrap().to_owned()
+}
+
+/// Each spelling of a program that systemd runs is read as the file it runs: with one of its signs
+/// before the path, or several, quoted in either way, whole or in part, and with `%h`, the home
+/// of the account in a user unit and `/root` in a system unit, whatever its `User=` says. The name
+/// after an `@` is shown only and is no argument of the role. Behind the program a word is read as
+/// before.
+#[test]
+fn a_units_program_is_read_with_its_signs_its_quotes_and_the_home_folder_as_systemd_reads_it() {
+    let dir = Scratch::new("unit-program");
+    let file = dir.0.join("heartwood-devnet-relay.service");
+    for scope in [Scope::User, Scope::System] {
+        let read = |line: &str| {
+            let unit = format!("[Service]\nUser=nobody\nExecStart={line}\n");
+            fs::write(&file, unit).unwrap();
+            unit_exec_start(&file, &[], scope)
+        };
+        let home = match scope {
+            Scope::User => account_home(),
+            Scope::System => "/root".to_owned(),
+        };
+        let run = |program: &str| Ok([program, "relay", "run"].map(str::to_owned).to_vec());
+        for sign in [
+            "-", "@", ":", "+", "!", "!!", "-@", "@-:+", ":!-!", "!!@", "",
+        ] {
+            let shown = if sign.contains('@') { " shown" } else { "" };
+            for (spelled, program) in [
+                (format!("{sign}/opt/bin/heartwood"), "/opt/bin/heartwood"),
+                (
+                    format!("{sign}\"/opt/my bin/heartwood\""),
+                    "/opt/my bin/heartwood",
+                ),
+                (
+                    format!("'{sign}/opt/my bin/heartwood'"),
+                    "/opt/my bin/heartwood",
+                ),
+                (
+                    format!("{sign}/opt/'my bin'/heart\"wood\""),
+                    "/opt/my bin/heartwood",
+                ),
+                (format!("{sign}/opt/100%%/heartwood"), "/opt/100%/heartwood"),
+            ] {
+                let line = format!("{spelled}{shown} relay run");
+                assert_eq!(read(&line), run(program), "{scope:?}: {line}");
+            }
+            let line = format!("{sign}'%h/bin/heartwood'{shown} relay run");
+            let program = format!("{home}/bin/heartwood");
+            assert_eq!(read(&line), run(&program), "{scope:?}: {line}");
+        }
+        // `%%h` is a percent sign and an `h`, and a `$$` in the path is two characters of it.
+        assert_eq!(read("/opt/%%h/x relay run"), run("/opt/%h/x"), "{scope:?}");
+        assert_eq!(read("/opt/a$$b/x relay run"), run("/opt/a$$b/x"));
+        // Behind the program: quotes of either kind, `%%` and `$$` undone, a specifier left as it is.
+        let words =
+            r#"/opt/x relay run '--token=a b' --x='c d'"e" 'it\'s' "\"q\"" 50%% $$5 %h/pass"#;
+        let words = read(words).unwrap();
+        assert_eq!(
+            words[3..],
+            [
+                "--token=a b",
+                "--x=c de",
+                "it's",
+                "\"q\"",
+                "50%",
+                "$5",
+                "%h/pass"
+            ]
+        );
+        // A `:` keeps every `$` behind the program.
+        assert_eq!(read(":/opt/x relay $$5 50%%").unwrap()[2..], ["$$5", "50%"]);
+    }
+}
+
+/// What systemd would not run, or what is not read here, is refused with its own reason and the
+/// cure, and never read as another file.
+#[test]
+fn a_units_program_that_is_not_read_is_refused_by_what_is_in_its_way() {
+    let dir = Scratch::new("unit-program-refused");
+    let file = dir.0.join("heartwood-devnet-relay.service");
+    for scope in [Scope::User, Scope::System] {
+        for (program, why) in [
+            // A specifier other than `%h` and `%%`, by its name.
+            ("%t/heartwood", "%t"),
+            ("-/opt/%i/heartwood", "%i"),
+            ("'/opt/%H/heartwood'", "%H"),
+            // A sign systemd takes once only, and two of `+`, `!` and `!!`: it reads a path then.
+            ("--/opt/heartwood", "-/opt/heartwood"),
+            ("@@/opt/heartwood", "@/opt/heartwood"),
+            ("!!!/opt/heartwood", "!/opt/heartwood"),
+            ("!+/opt/heartwood", "+/opt/heartwood"),
+            ("+!/opt/heartwood", "!/opt/heartwood"),
+            // No full path: systemd looks in folders of its own, or refuses it.
+            ("heartwood", "write the full path"),
+            ("-bin/heartwood", "write the full path"),
+            ("-", "write the full path"),
+            ("\"\"", "write the full path"),
+            // An escape, and the characters systemd refuses in a program's path.
+            (r"/opt/my\x20bin/heartwood", r"`\`"),
+            (r#""/opt/a\"b/heartwood""#, r"`\`"),
+            (r#"'/opt/a"b/heartwood'"#, "a quote"),
+            ("\"/opt/a'b/heartwood\"", "a quote"),
+        ] {
+            let line = format!("{program} relay run");
+            fs::write(&file, format!("[Service]\nExecStart={line}\n")).unwrap();
+            let refused = unit_exec_start(&file, &[], scope);
+            let error = refused.expect_err(&line);
+            assert!(error.contains(why), "{line}: {error}");
+            assert!(error.contains(&file.display().to_string()), "{error}");
+        }
+        for line in [
+            "\"/opt/heartwood relay run",
+            "/opt/heartwood relay 'run",
+            "/opt/heartwood relay run \"--token=a",
+            // The name behind an `@` is missing.
+            "@/opt/heartwood",
+        ] {
+            fs::write(&file, format!("[Service]\nExecStart={line}\n")).unwrap();
+            let error = unit_exec_start(&file, &[], scope).expect_err(line);
+            let why = if line.starts_with('@') {
+                "`@`"
+            } else {
+                "not closed"
+            };
+            assert!(error.contains(why), "{line}: {error}");
+        }
+    }
 }
 
 /// A scratch directory in the target directory, removed when dropped.

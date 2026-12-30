@@ -42,6 +42,7 @@ use crate::lifecycle::{self, Begun, Known, Lifecycle, RunError, Step, serves_cha
 use crate::process::{self, Stopped};
 use crate::process_table;
 use crate::seams::{Instance, Role, StatusRow};
+use crate::supervisor::manager::Scope;
 
 /// Which roles `update` restarts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -490,7 +491,7 @@ pub fn restart_argv(
                 unit.unit
             )));
         }
-        let argv = unit_exec_start(file, &unit.drop_in_paths()).map_err(refused)?;
+        let argv = unit_exec_start(file, &unit.drop_in_paths(), unit.scope).map_err(refused)?;
         return Ok(argv.into_iter().map(Into::into).collect());
     }
     lifecycle::start_argv(instance, file)
@@ -522,8 +523,13 @@ pub fn check_program(instance: &Instance, target: &Path) -> Result<(), ProcessEr
 /// The words of the `ExecStart=` line systemd runs for the unit whose file is `file`: the file,
 /// then its drop-ins (those systemd lists, `listed`, and the `<file>.d/*.conf` beside the file, in
 /// the order of their names), each `ExecStart=` line in turn, an empty one clearing the lines
-/// before it. Refused when no line is left, or more than one (not one command).
-pub fn unit_exec_start(file: &Path, listed: &[PathBuf]) -> Result<Vec<String>, String> {
+/// before it. Refused when no line is left, or more than one (not one command), and for a program
+/// that is not read ([`program`]) in a unit of `scope`.
+pub fn unit_exec_start(
+    file: &Path,
+    listed: &[PathBuf],
+    scope: Scope,
+) -> Result<Vec<String>, String> {
     let mut lines: Vec<(PathBuf, String)> = Vec::new();
     for (path, value) in crate::systemctl::unit_lines(file, listed, "ExecStart")? {
         match value.trim().is_empty() {
@@ -536,7 +542,8 @@ pub fn unit_exec_start(file: &Path, listed: &[PathBuf]) -> Result<Vec<String>, S
             "{} has no ExecStart line, its drop-ins included",
             file.display()
         )),
-        [(_, line)] => Ok(words(line)),
+        [(path, line)] => words(line, scope)
+            .map_err(|why| format!("the ExecStart line of {}: {why}", path.display())),
         _ => {
             let files = lines.iter().map(|(path, _)| path.display().to_string());
             let files: Vec<_> = files.collect();
@@ -550,42 +557,140 @@ pub fn unit_exec_start(file: &Path, listed: &[PathBuf]) -> Result<Vec<String>, S
 }
 
 /// The words of the `ExecStart=` line of the unit text `unit`, unquoted as `service install` quotes
-/// them (`"…"` with `\\` and `\"`, and `%%` and `$$` for `%` and `$`).
+/// them (`"…"` with `\\` and `\"`, and `%%` and `$$` for `%` and `$`), read as a user unit's.
 pub fn exec_start(unit: &str) -> Option<Vec<String>> {
     unit.lines()
         .find_map(|l| l.strip_prefix("ExecStart="))
-        .map(words)
+        .and_then(|line| words(line, Scope::User).ok())
 }
 
-/// The words of an `ExecStart=` value, unquoted as [`exec_start`] says, a space or a tab between
-/// two words, as systemd splits them.
-fn words(line: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut chars = line.trim().chars().peekable();
-    while chars.peek().is_some() {
-        let mut word = String::new();
-        let quoted = chars.peek() == Some(&'"');
-        if quoted {
-            chars.next();
-        }
-        while let Some(c) = chars.next() {
-            match c {
-                '"' if quoted => break,
-                ' ' | '\t' if !quoted => break,
-                '\\' if quoted => word.extend(chars.next()),
-                '%' | '$' if chars.peek() == Some(&c) => {
-                    chars.next();
-                    word.push(c);
-                }
-                c => word.push(c),
-            }
-        }
-        if quoted || !word.is_empty() {
-            words.push(word);
-        }
-        while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+/// The words of an `ExecStart=` value in a unit of `scope`, unquoted as [`exec_start`] says, a space
+/// or a tab between two words, as systemd splits them: the program's path first ([`program`]), then
+/// its arguments, without the name an `@` before the program gives it. A specifier in an argument is
+/// left as it is written.
+fn words(line: &str, scope: Scope) -> Result<Vec<String>, String> {
+    let line = line.trim();
+    let Some((first, mut rest)) = next_word(line)? else {
+        return Ok(Vec::new());
+    };
+    if line.strip_suffix(rest).is_none_or(|raw| raw.contains('\\')) {
+        return Err(format!(
+            "its program {first} is written with a `\\`, which is not read here: write the full path without it, in quotes if it has a space"
+        ));
     }
-    words
+    let (program, signs) = program(&first, scope)?;
+    if signs.contains('@') {
+        rest = match next_word(rest)? {
+            Some((_, behind)) => behind,
+            None => {
+                return Err(format!(
+                    "no name is behind the `@` program {program}: systemd does not run it"
+                ));
+            }
+        };
+    }
+    let mut words = vec![program];
+    while let Some((word, behind)) = next_word(rest)? {
+        let word = word.replace("%%", "%");
+        // With a `:` before the program systemd leaves every `$` as it is.
+        words.push(if signs.contains(':') {
+            word
+        } else {
+            word.replace("$$", "$")
+        });
+        rest = behind;
+    }
+    Ok(words)
+}
+
+/// The first word of `text` and what is behind it, as systemd splits a command line: a part in
+/// `"…"` or `'…'`, anywhere in the word, belongs to it. `None` when no word is left; a quote that is
+/// not closed is refused, as systemd refuses the line.
+fn next_word(text: &str) -> Result<Option<(String, &str)>, String> {
+    let text = text.trim_start_matches([' ', '\t']);
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let (mut word, mut quote, mut chars) = (String::new(), None, text.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' if quote.is_none() => break,
+            '"' | '\'' if quote.is_none() => quote = Some(c),
+            c if quote == Some(c) => quote = None,
+            '\\' if quote.is_some() || chars.as_str().starts_with(['\\', '"', '\'']) => {
+                word.extend(chars.next());
+            }
+            c => word.push(c),
+        }
+    }
+    match quote {
+        Some(_) => Err("a quote in it is not closed: systemd does not run it".to_owned()),
+        None => Ok(Some((word, chars.as_str()))),
+    }
+}
+
+/// The file systemd runs for `word`, the unquoted first word of an `ExecStart=` line in a unit of
+/// `scope`, and the signs before its path: `-`, `@` (the next word is only the name it is shown
+/// under), `:` and one of `+`, `!` and `!!`, in any order. They change how the file is run, not
+/// which one; `%h` is the home folder ([`unit_home`]) and `%%` a `%`. A `$$` is no `$` here.
+/// Refused: any other specifier, a path that is not a full one, and a character systemd refuses in it.
+fn program(word: &str, scope: Scope) -> Result<(String, String), String> {
+    let (mut signs, mut written) = (String::new(), word);
+    while let Some(sign) = written.chars().next() {
+        let raised = signs.matches(['+', '!']).count();
+        let taken = match sign {
+            '-' | '@' | ':' => !signs.contains(sign),
+            '+' => raised == 0,
+            '!' => raised < 2 && !signs.contains('+'),
+            _ => false,
+        };
+        if !taken {
+            break;
+        }
+        signs.push(sign);
+        written = written.strip_prefix(sign).unwrap_or_default();
+    }
+    let (mut path, mut chars) = (String::new(), written.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '%' => match chars.next() {
+                Some('%') | None => path.push('%'),
+                Some('h') => path.push_str(&unit_home(scope)?),
+                Some(other) => {
+                    return Err(format!(
+                        "its program {written} has the specifier %{other}, which is not read here: write the full path"
+                    ));
+                }
+            },
+            c => path.push(c),
+        }
+    }
+    if !path.starts_with('/') {
+        return Err(format!(
+            "its program {path:?} is not a full path: write the full path"
+        ));
+    }
+    if path.contains(|c: char| matches!(c, '"' | '\'') || c.is_ascii_control()) {
+        return Err(format!(
+            "its program {path:?} has a quote or a control character in its path: systemd does not run it"
+        ));
+    }
+    Ok((path, signs))
+}
+
+/// What `%h` says in a unit of `scope`: the home folder of the account that runs the manager, which
+/// is this one for a user unit and root for a system unit, whatever its `User=` says. The account's
+/// own entry is read, not `HOME`, which this command may have been given.
+fn unit_home(scope: Scope) -> Result<String, String> {
+    if scope == Scope::System {
+        return Ok("/root".to_owned());
+    }
+    let user = nix::unistd::User::from_uid(nix::unistd::geteuid());
+    let home = user.ok().flatten().map(|user| user.dir);
+    home.and_then(|home| home.into_os_string().into_string().ok())
+        .ok_or_else(|| {
+            "its program has the specifier %h, and the home folder of this account is not found: write the full path".to_owned()
+        })
 }
 
 /// The processes of this user whose program is the file at `target` (each process's

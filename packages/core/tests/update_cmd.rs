@@ -4681,3 +4681,71 @@ fn a_drop_in_argument_the_new_binary_refuses_and_a_unit_to_reload_are_refused_be
     assert_eq!(fs::read_to_string(home.bin()).unwrap(), release);
     assert_ne!(home.pid("relay"), pid);
 }
+
+/// A drop-in that names the same program in another of systemd's spellings (its signs, single quotes,
+/// `%h`) is let through and the relay runs on the new binary; one that runs another file is refused
+/// with that file's own path, and one with a specifier that is not read by the specifier, both
+/// before anything stops.
+#[test]
+fn a_units_program_with_signs_quotes_and_the_home_folder_is_the_file_systemd_runs() {
+    let home = Home::new("unit-program-spelling");
+    home.channel(TAG, -86_400, 180);
+    let release = script(TAG, "none").replace(
+        "*) echo \"new heartwood $*\" ;;",
+        &format!("*) exec '{BIN}' \"$@\" ;;"),
+    );
+    assert!(release.contains("exec"), "{release}");
+    home.publish(&release, &home.key);
+    let pass = home.sealed_node_key();
+    install_relay_unit(&home, &pass);
+    let units = unit_stand_in(&home);
+    let _roles = UnitRoles(&home, &units);
+    let start = home.command(&["relay", "start", "--network", "testnet"]);
+    ok(&under_units(start, &units).output().unwrap());
+    let unit = home
+        .dir
+        .join("config/systemd/user/heartwood-testnet-relay.service");
+    let words = fs::read_to_string(&unit).unwrap();
+    let words = words.lines().find_map(|l| l.strip_prefix("ExecStart="));
+    let (_, args) = words.unwrap().split_once(" relay run ").unwrap();
+    let drop_ins = unit.with_extension("service.d");
+    fs::create_dir_all(&drop_ins).unwrap();
+    let spelled = |program: &str| {
+        let text = format!("[Service]\nExecStart=\nExecStart={program} relay run {args}\n");
+        fs::write(drop_ins.join("override.conf"), text).unwrap();
+        let out = under_units(home.updater(&["--yes", "--restart"]), &units).output();
+        out.unwrap()
+    };
+    // From the account's home, wherever it is, up to the root folder and down to this test's.
+    let up = "%h/../../../../../../../../../../../..";
+    let (pid, old) = (home.pid("relay"), home.inode(&home.bin()));
+    let other = home.dir.join("bin/other");
+    fs::copy(home.bin(), &other).unwrap();
+    let runs = format!("/../../..{}, not {}", other.display(), home.bin().display());
+    for (program, why) in [
+        (format!("-'{up}{}'", other.display()), runs.as_str()),
+        (
+            format!("@{} shown", other.display()),
+            "restart would start the old file",
+        ),
+        (format!("%S{}", home.bin().display()), "%S"),
+        (
+            format!("-!!%t{}", home.bin().display()),
+            "write the full path",
+        ),
+    ] {
+        let out = spelled(&program);
+        refused(&out, 1, why);
+        refused(&out, 1, "heartwood-testnet-relay: ");
+        assert!(!text(&out.stdout).contains("stopped"), "{program}");
+        let now = (home.pid("relay"), home.inode(&home.bin()));
+        assert_eq!(now, (pid, old), "{program}");
+    }
+    let stdout = ok(&spelled(&format!("-@'{up}{}' shown", home.bin().display())));
+    assert!(
+        stdout.contains("started heartwood-testnet-relay"),
+        "{stdout}"
+    );
+    assert_eq!(fs::read_to_string(home.bin()).unwrap(), release);
+    assert_ne!(home.pid("relay"), pid);
+}
