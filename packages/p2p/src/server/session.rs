@@ -34,7 +34,8 @@
 //!   come in its turn, when all sockets together hold too many received bytes
 //!   ([`super::received`]); one the node keeps waiting is neither idle nor without a request, and
 //!   the pings that came meanwhile are read one right after the other: as many are excused for it
-//!   as the node sent heartbeats, for as long after the wait as it took.
+//!   as the node sent heartbeats, for as long after the wait as it took. So long a request over the
+//!   rate limit is held back until the limit has room, not refused, and nothing is read meanwhile.
 //!   The reference keeps such sockets,
 //!   and their unwritten messages, without a bound.
 //! - A message over the payload limit of its route is answered as such as soon as its first bytes
@@ -57,7 +58,7 @@ use heartwood_kernel::debug;
 use heartwood_p2p_wire::RouteId;
 use heartwood_p2p_wire::nes::{Heartbeat, Kind, Message};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 use tokio::time::{Instant, sleep_until, timeout};
 
 use super::hello::{FIRST_MESSAGE, HelloGate};
@@ -250,8 +251,10 @@ pub struct ServerSession {
     /// The heartbeats sent while the node kept the socket waiting, and the first one after: so many
     /// pings, less those excused already, may come within [`PING_LIMIT`] of the one before.
     excused: u32,
-    /// Until when they are excused.
+    /// Until when they are excused, and a request over the rate limit is held back.
     excused_until: Option<Instant>,
+    /// Held by a request that may be held back: no frame is read meanwhile.
+    reading: Arc<Mutex<()>>,
     /// When the messages after the hello of the last second came.
     recent: VecDeque<Instant>,
     /// The busy answers of the pool since it last served the socket.
@@ -273,6 +276,7 @@ impl ServerSession {
             waited: false,
             excused: 0,
             excused_until: None,
+            reading: Arc::default(),
             recent: VecDeque::new(),
             busy_pool: None,
         }
@@ -287,6 +291,7 @@ impl ServerSession {
         let plugins = Arc::clone(&self.parts.plugins);
         reader.judge_heads(Box::new(move |head| plugins.longest_message(head)));
         let received = reader.received();
+        let reading = Arc::clone(&self.reading);
         let hello_by =
             (self.parts.hello.as_ref()).and_then(|gate| Instant::now().checked_add(gate.within));
         let (answers, mut answered) = mpsc::unbounded_channel::<(u32, Answer)>();
@@ -368,6 +373,7 @@ impl ServerSession {
                 }
                 frame = async {
                     writer.room_for_requests().await;
+                    drop(reading.lock().await);
                     reader.next().await
                 } => {
                     if let Some(stop) = self.frame(frame, &writer, &answers, &closed, &received) {
@@ -568,9 +574,12 @@ impl ServerSession {
                 let (id, payload, closed) = (message.id, message.payload, closed.clone());
                 let missing = length.saturating_sub(bytes.len());
                 let waiting = received.waiting(payload.len());
+                let until = self.excused_until.filter(|until| now < *until);
+                let reading = Arc::clone(&self.reading).try_lock_owned().ok();
+                let pace = until.zip(reading);
                 tokio::spawn(async move {
                     let payload = (payload, missing);
-                    let answer = plugins.answer(route, payload, ip, session, closed).await;
+                    let answer = (plugins.answer(route, payload, ip, session, closed, pace)).await;
                     drop(waiting);
                     let _ = answers.send((id, answer));
                 });

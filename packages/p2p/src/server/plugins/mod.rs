@@ -10,17 +10,22 @@
 //! connection"; an error of the node itself, a 500, bans nobody) and `connection: close` on a
 //! refusal to a caller that is not the forger.
 //!
+//! A request that may have come while the node kept its socket waiting is held back at the rate
+//! limit until there is room, for as long as that wait took, and refused only after.
+//!
 //! A request whose body the route's codec cannot decode is also a transport violation of its
 //! caller (no honest client sends one); the forger's addresses are never recorded.
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use heartwood_kernel::Clock;
 use heartwood_p2p_wire::RouteId;
 use heartwood_p2p_wire::limits::BlockParams;
 use heartwood_p2p_wire::nes::{Kind, Message};
-use tokio::time::Instant;
+use tokio::sync::OwnedMutexGuard;
+use tokio::time::{Instant, sleep};
 
 use super::ServerOptions;
 use super::await_block::await_block;
@@ -65,6 +70,14 @@ pub struct PluginParts {
     pub clock: Arc<dyn Clock>,
 }
 
+/// The pace of a request that may have come while the node kept its socket waiting: until then it is
+/// held back while it is over the rate limit, not refused, and with it the reading of the socket. So
+/// what came in a longer time and is read at once is held to the limit and not punished.
+pub(super) type Pace = (Instant, OwnedMutexGuard<()>);
+
+/// How often a request held back asks the limit again.
+const PACE: Duration = Duration::from_secs(1);
+
 /// The plugin chain around the handlers.
 pub struct Plugins {
     parts: PluginParts,
@@ -105,7 +118,7 @@ impl Plugins {
         session: SessionId,
         closed: SocketClosed,
     ) -> Answer {
-        (self.answer(route, (payload, 0), ip, session, closed)).await
+        (self.answer(route, (payload, 0), ip, session, closed, None)).await
     }
 
     /// The longest message that may begin with `head`: its frame and the payload its route takes.
@@ -135,7 +148,7 @@ impl Plugins {
     }
 
     /// [`Plugins::handle`] of a payload of which so many bytes were not read: none, but for one over
-    /// its route's limit.
+    /// its route's limit; `pace` when the node kept its socket waiting.
     pub(super) async fn answer(
         &self,
         route: Option<RouteId>,
@@ -143,12 +156,13 @@ impl Plugins {
         ip: IpAddr,
         session: SessionId,
         closed: SocketClosed,
+        pace: Option<Pace>,
     ) -> Answer {
         let from_forger = self.is_forger(ip);
         let pool = PoolNote::default();
         let note = pool.clone();
         let result = match route {
-            Some(route) => (self.chain(route, payload, ip, session, closed, note)).await,
+            Some(route) => (self.chain(route, payload, ip, session, closed, (note, pace))).await,
             None => Err(ServerRefusal::new(404, "Not Found")),
         };
         if let Err(refusal) = &result
@@ -195,7 +209,7 @@ impl Plugins {
         ip: IpAddr,
         session: SessionId,
         closed: SocketClosed,
-        pool: PoolNote,
+        (pool, pace): (PoolNote, Option<Pace>),
     ) -> Result<Vec<u8>, ServerRefusal> {
         let from_forger = self.is_forger(ip);
         let parts = &self.parts;
@@ -203,9 +217,13 @@ impl Plugins {
         if !public && !from_forger {
             return Err(ServerRefusal::new(403, "IP unauthorised on internal route"));
         }
-        if !from_forger && !self.limiter.consume(ip, route, Instant::now()) {
-            return Err(ServerRefusal::new(429, "Rate limit exceeded"));
+        while !from_forger && !self.limiter.consume(ip, route, Instant::now()) {
+            if (pace.as_ref()).is_none_or(|(until, _)| Instant::now() >= *until) {
+                return Err(ServerRefusal::new(429, "Rate limit exceeded"));
+            }
+            sleep(PACE).await;
         }
+        drop(pace);
         // The payload's limits first: the route's, then the one the block parameters give
         // postBlock and postTransactions (the largest over every milestone, so the tip does not
         // change it). A payload over either is refused at once, and not held through the wait for

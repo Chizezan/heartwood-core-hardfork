@@ -17,6 +17,7 @@ use std::time::Duration;
 use heartwood_p2p::connector::Connector;
 use heartwood_p2p::errors::SessionError;
 use heartwood_p2p::node_services::QueueState;
+use heartwood_p2p::scoring::Scoring;
 use heartwood_p2p::server::ServerOptions;
 use heartwood_p2p::server::session::SessionEnd;
 use heartwood_p2p::testing::server::StubAnswer;
@@ -706,6 +707,66 @@ async fn pings_that_come_too_fast_end_the_socket_without_a_wait_and_long_after_o
     raw.bytes(&two).await;
     sleep(ms(10)).await;
     assert_eq!(bench.server.ban_reason(peer(2)), limit);
+}
+
+/// The blocks of a peer, one every 8 s, of which the node does not read the first, of 1 MiB, before
+/// `until`: each post's result, and the peer's score.
+async fn blocks_behind(until: u64, wait: Duration) -> (Vec<Result<(), SessionError>>, u32) {
+    let scoring = Arc::new(Scoring::default());
+    let bench = Bench::scored(options(), Arc::clone(&scoring)).await;
+    full_until(&bench, ms(until)).await;
+    let client = Connector::with_dial(bench.dial(peer(2)));
+    let mut posts = Vec::new();
+    for at in (0..until).step_by(8_000) {
+        let (client, size) = (client.clone(), if at == 0 { MIB } else { 10 * 1024 });
+        posts.push(tokio::spawn(async move {
+            sleep(ms(at)).await;
+            posted(&client, size, wait).await
+        }));
+    }
+    let mut answers = Vec::new();
+    for post in posts {
+        answers.push(post.await.unwrap());
+    }
+    sleep(ms(until)).await;
+    blameless(&bench, [peer(2)]);
+    (answers, scoring.score(peer(2), START_MS))
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_blocks_a_peer_posts_while_kept_waiting_are_not_over_the_rate_limit() {
+    // As a relay posts, which has given up the first ones by then.
+    for until in [12_000, 17_000, 25_000] {
+        assert_eq!(blocks_behind(until, ms(10_000)).await.1, 0, "{until}");
+    }
+    for until in [12_000, 17_000, 25_000, 50_000, 200_000] {
+        let (answers, score) = blocks_behind(until, NEVER).await;
+        assert_eq!(answers, vec![Ok(()); answers.len()], "{until}");
+        assert_eq!(score, 0, "{until}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_kept_waiting_is_held_to_the_rate_limit_and_refused_after_as_long() {
+    let bench = Bench::new().await;
+    full_until(&bench, ms(20_000)).await;
+    let mut raw = helloed_over(&bench, peer(2), 4 * MIB).await;
+    let mut sent = block_post(2, MIB);
+    (3..103).for_each(|id| sent.extend(block_post(id, 1024)));
+    raw.bytes(&sent).await;
+    sleep(ms(20_000)).await;
+    // Two posts in 2 s, as the limit allows, for the 20 s that the wait took.
+    let handled = || bench.fakes.handlers.requests().len() - 8;
+    for seconds in 1..20 {
+        sleep(ms(1_000)).await;
+        assert!(handled() <= 2 * (seconds / 2 + 1), "after {seconds} s");
+        assert!(!closed(&bench, peer(2)), "after {seconds} s");
+    }
+    sleep(ms(3_000)).await;
+    assert!(closed(&bench, peer(2)));
+    assert!(handled() <= 24, "{}", handled());
+    let refused = Some("Rate limit exceeded".to_owned());
+    assert_eq!(bench.server.ban_reason(peer(2)), refused);
 }
 
 #[tokio::test(start_paused = true)]
