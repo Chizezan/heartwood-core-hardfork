@@ -1691,6 +1691,57 @@
         }
       }
     },
+    "/validator/sharing/voters": {
+      "post": {
+        "summary": "Served by the indexer",
+        "tags": [
+          "Indexer"
+        ],
+        "description": "Served by the indexer. The voters of one ended interval of a validator, ordered by the bytes of their addresses: every account with an expected share, also one that has left since. Every route is an HTTP POST of a JSON object (`docs/spec/api.md`).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IndexerValidatorSharingVotersRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexerValidatorSharingVotersResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "The error (Mesh `Error`; the HTTP status follows the code)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "On the relay: `not_supported` with `details.served_by` `indexer`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/validator/declarations": {
       "post": {
         "summary": "Served by the indexer",
@@ -5957,6 +6008,232 @@
         "required": [
           "network_identifier",
           "validator_identifier"
+        ]
+      },
+      "IndexerValidatorSharingVotersRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "network_identifier": {
+            "$ref": "#/components/schemas/NetworkIdentifier"
+          },
+          "validator_identifier": {
+            "$ref": "#/components/schemas/ValidatorIdentifier"
+          },
+          "block_identifier": {
+            "$ref": "#/components/schemas/PartialBlockIdentifier"
+          },
+          "start_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "description": "The start of an ended interval, as `/validator/sharing` answers it. The newest one when absent."
+          },
+          "only_owed": {
+            "type": "boolean",
+            "description": "Only the voters with a shortfall above 0."
+          },
+          "min_shortfall": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "description": "Only the voters with at least this shortfall, in base units."
+          },
+          "after": {
+            "type": "string",
+            "description": "The voters behind this address: `next_after` of the page before."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "network_identifier",
+          "validator_identifier"
+        ]
+      },
+      "IndexerValidatorSharingVotersResponse": {
+        "type": "object",
+        "properties": {
+          "block_identifier": {
+            "$ref": "#/components/schemas/BlockIdentifier"
+          },
+          "timestamp": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "interval": {
+            "type": "object",
+            "description": "The interval as `/validator/sharing` answers it: `expected`, `credited` and `shortfall` are the sums over all its voters. Absent when no interval has ended.",
+            "properties": {
+              "start_seconds": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "end_seconds": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "start_ms": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "end_ms": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "settling",
+                  "closed"
+                ]
+              },
+              "terms": {
+                "type": "object",
+                "properties": {
+                  "share_basis_points": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "interval_days": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "payout_address": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "share_basis_points",
+                  "interval_days",
+                  "payout_address"
+                ]
+              },
+              "pool": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "owed": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "expected": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "credited": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "shortfall": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "paid_total": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "ratio_ppm": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "shows_shortfall": {
+                "type": "boolean",
+                "description": "Only in a closed interval."
+              },
+              "snapshots": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "start_seconds",
+              "end_seconds",
+              "start_ms",
+              "end_ms",
+              "state",
+              "terms",
+              "pool",
+              "owed",
+              "expected",
+              "credited",
+              "shortfall",
+              "paid_total",
+              "ratio_ppm",
+              "snapshots"
+            ]
+          },
+          "voters": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "properties": {
+                "address": {
+                  "type": "string"
+                },
+                "expected": {
+                  "type": "string",
+                  "pattern": "^(0|[1-9][0-9]*)$"
+                },
+                "credited": {
+                  "type": "string",
+                  "pattern": "^(0|[1-9][0-9]*)$"
+                },
+                "shortfall": {
+                  "type": "string",
+                  "pattern": "^(0|[1-9][0-9]*)$"
+                }
+              },
+              "required": [
+                "address",
+                "expected",
+                "credited",
+                "shortfall"
+              ]
+            }
+          },
+          "voter_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "All voters of the interval."
+          },
+          "total_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The voters the request asks for, on all pages."
+          },
+          "below_min": {
+            "type": "object",
+            "description": "Only with `min_shortfall`: the voters with a shortfall above 0 and below it, and the sum of their shortfalls.",
+            "properties": {
+              "voters": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "shortfall": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              }
+            },
+            "required": [
+              "voters",
+              "shortfall"
+            ]
+          },
+          "next_after": {
+            "type": "string",
+            "description": "The last address of the page. Present only when more voters remain."
+          }
+        },
+        "required": [
+          "block_identifier",
+          "timestamp",
+          "voters",
+          "voter_count",
+          "total_count"
         ]
       },
       "IndexerValidatorDeclarationsRequest": {

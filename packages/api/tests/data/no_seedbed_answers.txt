@@ -61,7 +61,7 @@ plain /asset {"asset_id":"000000000000000000000000000000000000000000000000000000
 plain /asset {"asset_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","network_identifier":{"blockchain":"iceroot","network":"iceroot-devnet"}}
   -> 404 {"code":2004,"message":"asset_not_found","retriable":false}
 plain /api.json {}
-  -> 200 text 196406 6b74cbc00766202fb2f45c65ee24222c7c81fd648c829a883efa8280fe957baf
+  -> 200 text 205006 3bea4c7643f3d36fbdee9668a709c0594f87b13d8163c3db62e0592ab9e63a35
 plain /account/coins {}
   -> 501 {"code":5003,"message":"not_supported","retriable":false}
 plain /search/blocks {}
@@ -129,7 +129,7 @@ finality /asset {"asset_id":"000000000000000000000000000000000000000000000000000
 finality /asset {"asset_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","network_identifier":{"blockchain":"iceroot","network":"iceroot-devnet"}}
   -> 404 {"code":2004,"message":"asset_not_found","retriable":false}
 finality /api.json {}
-  -> 200 text 196406 6b74cbc00766202fb2f45c65ee24222c7c81fd648c829a883efa8280fe957baf
+  -> 200 text 205006 3bea4c7643f3d36fbdee9668a709c0594f87b13d8163c3db62e0592ab9e63a35
 finality /account/coins {}
   -> 501 {"code":5003,"message":"not_supported","retriable":false}
 finality /search/blocks {}
@@ -197,7 +197,7 @@ fees /asset {"asset_id":"0000000000000000000000000000000000000000000000000000000
 fees /asset {"asset_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","network_identifier":{"blockchain":"iceroot","network":"iceroot-devnet"}}
   -> 404 {"code":2004,"message":"asset_not_found","retriable":false}
 fees /api.json {}
-  -> 200 text 196406 6b74cbc00766202fb2f45c65ee24222c7c81fd648c829a883efa8280fe957baf
+  -> 200 text 205006 3bea4c7643f3d36fbdee9668a709c0594f87b13d8163c3db62e0592ab9e63a35
 fees /account/coins {}
   -> 501 {"code":5003,"message":"not_supported","retriable":false}
 fees /search/blocks {}

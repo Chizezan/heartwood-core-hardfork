@@ -1,12 +1,13 @@
 //! `/validator/sharing`, `/validator/funding` and `/validator/reliability` (`indexer.md`
 //! sections 2.11, 2.13 and 2.14): the measurements of sections 6 to 8, computed from the index at
 //! the block the answer is stamped with ([`crate::source`], [`crate::measure`],
-//! [`crate::reliability`]). The helpers at the top are the ones the other measurement routes
-//! share.
+//! [`crate::reliability`]). `/validator/sharing/voters` lists all voters of an interval of the
+//! first. The helpers at the top are the ones the other measurement routes share.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use heartwood_primitives::Amount;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value, json};
 
@@ -378,6 +379,93 @@ pub fn sharing(context: &Context, fields: &Fields) -> Answer {
             returned,
             u64::try_from(selected.len()).unwrap_or(u64::MAX),
         );
+        Ok(answer)
+    })
+}
+
+/// The least shortfall a voter must have to be listed, in base units.
+fn min_shortfall(fields: &Fields) -> Result<Option<u128>, ApiError> {
+    let name = "min_shortfall";
+    match fields.text(name)? {
+        None => Ok(None),
+        Some(value) => match Amount::parse(value) {
+            Ok(amount) => Ok(Some(amount.units())),
+            Err(error) => Err(ApiError::invalid(error.code(), Some(&fields.path_of(name)))),
+        },
+    }
+}
+
+/// `/validator/sharing/voters`: the line of every voter of one ended interval (the newest, or the
+/// one that starts at `start_seconds`), ordered by address, a page at a time. The lines are the
+/// ones [`sharing`] answers for one voter, from the same measurement.
+pub fn sharing_voters(context: &Context, fields: &Fields) -> Answer {
+    let start = fields.number("start_seconds", 0, u64::from(u32::MAX))?;
+    let only_owed = fields.flag("only_owed", false)?;
+    let least = min_shortfall(fields)?;
+    let after = address_field(context, fields, "after")?;
+    let limit = usize::try_from(fields.paging()?.limit).unwrap_or(usize::MAX);
+    context.read_tip(|connection, tip| {
+        let at = read_block(connection, tip, fields)?;
+        let validator = validator_at(context, connection, fields, at.height)?;
+        let settled = measure_at(context, connection, &validator, at)?;
+        let item = match start {
+            None => settled.measured().last(),
+            Some(start) => {
+                let mut ended = settled.measured().iter();
+                let named = ended.find(|item| u64::from(time32(item.interval.start)) == start);
+                let path = fields.path_of("start_seconds");
+                Some(named.ok_or_else(|| ApiError::invalid("bad_number", Some(&path)))?)
+            }
+        };
+        let (mut rows, mut last) = (Vec::new(), None);
+        let (mut count, mut total, mut more) = (0_usize, 0_u64, false);
+        let (mut below, mut below_shortfall) = (0_u64, 0_u128);
+        let lines = item.into_iter().flat_map(|item| {
+            let voters = item.expected.keys();
+            voters.map(move |voter| (voter, item.line(voter)))
+        });
+        for (voter, (expected, credited, shortfall)) in lines {
+            count = count.saturating_add(1);
+            if least.is_some_and(|least| shortfall < least) {
+                below = below.saturating_add(u64::from(shortfall > 0));
+                below_shortfall = below_shortfall.saturating_add(shortfall);
+                continue;
+            }
+            if only_owed && shortfall == 0 {
+                continue;
+            }
+            total = total.saturating_add(1);
+            if after.is_some_and(|after| *voter <= after) {
+                continue;
+            }
+            if rows.len() == limit {
+                more = true;
+                continue;
+            }
+            let address = super::render::address(context, voter);
+            rows.push(json!({
+                "address": address,
+                "expected": text::amount_text(expected),
+                "credited": text::amount_text(credited),
+                "shortfall": text::amount_text(shortfall),
+            }));
+            last = Some(address);
+        }
+        let mut answer = stamp(context, at);
+        if let Some(item) = item {
+            answer.insert("interval".into(), interval_json(context, item, None)?);
+        }
+        answer.insert("voters".into(), Value::Array(rows));
+        answer.insert("voter_count".into(), Value::from(count));
+        answer.insert("total_count".into(), Value::from(total));
+        if least.is_some() {
+            let shortfall = text::amount_text(below_shortfall);
+            let below = json!({ "voters": below, "shortfall": shortfall });
+            answer.insert("below_min".into(), below);
+        }
+        if let Some(last) = last.filter(|_| more) {
+            answer.insert("next_after".into(), Value::from(last));
+        }
         Ok(answer)
     })
 }

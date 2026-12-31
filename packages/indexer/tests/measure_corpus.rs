@@ -121,6 +121,75 @@ fn intervals_of(node: &Node, name: &str, extra: Value) -> Vec<Value> {
     all
 }
 
+/// The answers of `/validator/sharing/voters` for one interval of the validator, page after page
+/// of `limit` voters, with the options `extra`.
+fn voter_pages(node: &Node, name: &str, start: &Value, limit: u32, extra: &Value) -> Vec<Value> {
+    let mut pages: Vec<Value> = Vec::new();
+    let mut request = json!({
+        "validator_identifier": { "name": name }, "start_seconds": start, "limit": limit,
+    });
+    request
+        .as_object_mut()
+        .expect("an object")
+        .extend(extra.as_object().expect("an object").clone());
+    loop {
+        let answer = node.ask("/validator/sharing/voters", request.clone());
+        let next = answer.get("next_after").cloned();
+        pages.push(answer);
+        match next {
+            Some(address) => request["after"] = address,
+            None => return pages,
+        }
+    }
+}
+
+/// The rows of `pages` by the label of their voter; every page but the last holds `limit` rows, and
+/// the addresses ascend.
+fn rows_of(names: &Names, pages: &[Value], limit: usize) -> Value {
+    let mut rows = serde_json::Map::new();
+    let mut before: Option<Address> = None;
+    for (at, page) in pages.iter().enumerate() {
+        let list = page["voters"].as_array().expect("voters");
+        assert!(list.len() == limit || at + 1 == pages.len(), "{page}");
+        for row in list {
+            let address = row["address"].as_str().expect("an address");
+            let parsed = Address::parse(address, HRP).expect("an address");
+            assert!(before.is_none_or(|before| before < parsed), "{page}");
+            before = Some(parsed);
+            let line = trimmed(row, &["address"]);
+            let label = names.label(address).as_str().expect("a label").to_owned();
+            assert!(rows.insert(label, line).is_none(), "a voter twice");
+        }
+    }
+    Value::Object(rows)
+}
+
+/// Every interval's voters as `/validator/sharing/voters` lists them, two on a page, against the
+/// reference's lines and the interval `/validator/sharing` answers.
+fn compare_voters(
+    (node, names): (&Node, &Names),
+    label: &str,
+    name: &str,
+    wanted: &[Value],
+    diffs: &mut Differences,
+    place: &Place<'_>,
+) {
+    let shown = intervals_of(node, name, at_block(json!({}), place.block));
+    for (at_index, (interval, want)) in shown.iter().zip(wanted).enumerate() {
+        let extra = at_block(json!({}), place.block);
+        let pages = voter_pages(node, name, &interval["start_seconds"], 2, &extra);
+        let what = format!("{} {label} interval {at_index} voter list", place.text);
+        diffs.same(&what, &rows_of(names, &pages, 2), &want["voters"]);
+        let count = Value::from(want["voters"].as_object().expect("voters").len());
+        for page in &pages {
+            diffs.same(&what, &page["interval"], interval);
+            diffs.same(&what, &page["voter_count"], &count);
+            diffs.same(&what, &page["total_count"], &count);
+            diffs.same(&what, &json!(page.get("below_min")), &Value::Null);
+        }
+    }
+}
+
 /// Where a comparison reads: the words that describe it, and the block it names (none: the tip).
 struct Place<'a> {
     text: &'a str,
@@ -475,6 +544,8 @@ fn check_asof(
         compare_terms(node, names, label, name, want, diffs, &place);
         compare_declarations(node, label, name, want, diffs, &place);
         compare_sharing(&Cx { node, world, names }, label, name, want, diffs, &at);
+        let wanted = want["intervals"].as_array().expect("intervals");
+        compare_voters((node, names), label, name, wanted, diffs, &place);
         compare_block_reads(node, label, name, want, None, diffs, &at);
     }
 }
@@ -524,6 +595,8 @@ fn replay(name: &str, diffs: &mut Differences) -> (Node, World, Value, Vec<Value
             economics.forger_payout.units()
         ));
         if let Some(record) = wanted.get(&u64::from(run.state.height())) {
+            // The script adds accounts on the way.
+            let names = Names::of(&world);
             check_asof(&node, &world, &names, &meta, record, diffs);
         }
     }
@@ -568,6 +641,8 @@ fn run(name: &str) {
             compare_terms(&node, &names, label, name, want, &mut diffs, &place);
             compare_declarations(&node, label, name, want, &mut diffs, &place);
             compare_sharing_at(&cx, label, name, want, &mut diffs, &at, height);
+            let wanted = want["intervals"].as_array().expect("intervals");
+            compare_voters((&node, &names), label, name, wanted, &mut diffs, &place);
             compare_block_reads(&node, label, name, want, Some(height), &mut diffs, &at);
         }
     }
@@ -631,6 +706,125 @@ chains! {
     weights_move => "weights-move",
     window_edges => "window-edges",
     window_thirty_days => "window-thirty-days",
+}
+
+#[test]
+fn the_voter_list_of_an_interval_leaves_out_what_a_request_does_not_ask_for_and_counts_it() {
+    let mut diffs = Differences::default();
+    let (node, world, meta, _) = replay("partial-payouts", &mut diffs);
+    let names = Names::of(&world);
+    let name = meta["validators"]["v0"].as_str().expect("a name");
+    let start = json!(2 * 86_400);
+    // The payout address paid voter a in full, voter b in part, and c, d and e nothing.
+    let all = voter_pages(&node, name, &start, 100, &json!({}));
+    let rows = rows_of(&names, &all, 100);
+    let short = |voter: &str| -> u128 {
+        let text = rows[voter]["shortfall"].as_str().expect("an amount");
+        text.parse().expect("units")
+    };
+    // The labels of the voters listed, in the order of the alphabet.
+    let keys = |rows: &Value| -> std::collections::BTreeSet<String> {
+        rows.as_object().expect("rows").keys().cloned().collect()
+    };
+    let set = |labels: &[&str]| -> std::collections::BTreeSet<String> {
+        labels.iter().map(|label| (*label).to_owned()).collect()
+    };
+    assert_eq!(keys(&rows), set(&["a", "b", "c", "d", "e"]));
+    assert_eq!(short("a"), 0);
+    assert!(short("e") < short("b") && short("b") < short("d") && short("d") < short("c"));
+    let owed: u128 = ["b", "c", "d", "e"].into_iter().map(short).sum();
+    assert_eq!(all[0]["interval"]["shortfall"], owed.to_string());
+
+    // Only those who are still owed something.
+    for limit in [1, 3, 100] {
+        let pages = voter_pages(&node, name, &start, limit, &json!({ "only_owed": true }));
+        let limit = usize::try_from(limit).expect("a limit");
+        let some = rows_of(&names, &pages, limit);
+        assert_eq!(keys(&some), set(&["b", "c", "d", "e"]));
+        for page in &pages {
+            assert_eq!(page["interval"], all[0]["interval"]);
+            assert_eq!(
+                (&page["voter_count"], &page["total_count"]),
+                (&json!(5), &json!(4))
+            );
+        }
+    }
+
+    // A least amount: the voters below it are counted, and what they are still owed is added up.
+    for (least, listed, below) in [
+        (0, vec!["a", "b", "c", "d", "e"], vec![]),
+        (1, vec!["b", "c", "d", "e"], vec![]),
+        (short("d"), vec!["c", "d"], vec!["b", "e"]),
+        (short("d") + 1, vec!["c"], vec!["b", "d", "e"]),
+        (u128::MAX, vec![], vec!["b", "c", "d", "e"]),
+    ] {
+        for only_owed in [false, true] {
+            let extra = json!({ "min_shortfall": least.to_string(), "only_owed": only_owed });
+            let pages = voter_pages(&node, name, &start, 1, &extra);
+            let mut listed = listed.clone();
+            if only_owed {
+                listed.retain(|voter| *voter != "a");
+            }
+            if listed.is_empty() {
+                assert_eq!(pages.len(), 1);
+                assert_eq!(pages[0]["voters"], json!([]));
+            } else {
+                assert_eq!(keys(&rows_of(&names, &pages, 1)), set(&listed));
+            }
+            let sum: u128 = below.iter().map(|voter| short(voter)).sum();
+            for page in &pages {
+                assert_eq!(page["total_count"], json!(listed.len()));
+                assert_eq!(page["voter_count"], 5);
+                let wanted = json!({ "voters": below.len(), "shortfall": sum.to_string() });
+                assert_eq!(page["below_min"], wanted);
+            }
+        }
+    }
+
+    // The newest interval that has ended is the one of a request that names none.
+    let named = json!({ "validator_identifier": { "name": name } });
+    let newest = node.ask("/validator/sharing", named.clone())["intervals"][0].clone();
+    let answer = node.ask("/validator/sharing/voters", named.clone());
+    assert_eq!(answer["interval"], newest);
+    // An address that is no voter is a place in the list like any other.
+    let first = all[0]["voters"][0]["address"].as_str().expect("an address");
+    let mut bytes = *Address::parse(first, HRP).expect("parsed").as_bytes();
+    bytes[31] ^= 1;
+    let near = Address::from_bytes(bytes);
+    let mut request = named;
+    request["start_seconds"] = start;
+    request["after"] = Value::from(near.to_text(HRP));
+    let answer = node.ask("/validator/sharing/voters", request);
+    let left = if near < Address::parse(first, HRP).expect("parsed") {
+        5
+    } else {
+        4
+    };
+    assert_eq!(answer["voters"].as_array().map(Vec::len), Some(left));
+    assert_eq!(answer["total_count"], 5);
+}
+
+#[test]
+fn the_voter_list_of_an_interval_holds_the_voters_that_have_left_since() {
+    let mut diffs = Differences::default();
+    let (node, world, meta, _) = replay("weights-move", &mut diffs);
+    let names = Names::of(&world);
+    let name = meta["validators"]["v0"].as_str().expect("a name");
+    let voters_of = |interval: &Value| {
+        let pages = voter_pages(&node, name, &interval["start_seconds"], 100, &json!({}));
+        rows_of(&names, &pages, 100)
+    };
+    let intervals = intervals_of(&node, name, json!({}));
+    let newest = voters_of(intervals.last().expect("an interval"));
+    assert!(
+        newest.get("a").is_none() && newest.get("b").is_none(),
+        "{newest}"
+    );
+    let earlier = voters_of(&intervals[1]);
+    assert!(
+        earlier.get("a").is_some() && earlier.get("b").is_some(),
+        "{earlier}"
+    );
 }
 
 #[test]
