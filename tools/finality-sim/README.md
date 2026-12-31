@@ -103,7 +103,7 @@ In every run finality advanced and the expected prevoted height never decreased 
 
 ## Validation results
 
-77 unit tests pass, including the u32 limits, the tail rows, the 71- and 135-block best cases, hand-counted votes, sticky expected height, branch-floor exclusion, reversible pruning and membership, pruning of every validator's own-block list, evidence, fork choice and one invariant run per configuration.
+78 unit tests pass, including the u32 limits, the tail rows, the 71- and 135-block best cases, hand-counted votes, sticky expected height, branch-floor exclusion, reversible pruning and membership, pruning of every validator's own-block list, evidence, fork choice and one invariant run per configuration.
 
 The final vector check returned exit status 0:
 

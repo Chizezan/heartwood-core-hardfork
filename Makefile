@@ -367,14 +367,18 @@ fuzz-manifest: ## every fuzz/fuzz_targets/*.rs has one [[bin]] entry and every e
 	tools/check-fuzz-manifest-test.sh
 
 # The gate tools' own tests (plain Python, no build): the devnet launcher and the endpoint stand-in, which
-# start no devnet, no node and no indexer, the check of the removed names, the paths of a gate record, and the
-# verdicts of the model suite and of the two readings of the asset rules.
-gate-tool-test: ## the tests of the gate tools (tools/gate-devnet-test.sh, tools/id-clean-check.sh, GATE_TESTED, the verdicts of the model checks)
+# start no devnet, no node and no indexer, the check of the removed names, the paths of a gate record, the texts of the
+# deliberate breaks, and the verdicts of the model suite and of the two readings of the asset rules. The finality
+# simulator answers the stored vectors of the rounds, the codec, the evidence, the sets and the recovery (seconds).
+gate-tool-test: ## the tests of the gate tools (tools/gate-devnet-test.sh, tools/id-clean-check.sh, GATE_TESTED, the texts of the deliberate breaks, the verdicts of the model checks) and the finality simulator against its stored vectors
 	tools/gate-devnet-test.sh
 	python3 -W error -B tools/id_clean_check_test.py
 	python3 -W error -B tools/gate_tested_test.py
+	python3 -W error -B tools/mutant_texts_test.py
 	python3 -W error -B tools/finality-model/run_suite_test.py
 	cd $(SEEDBED_MODEL_DIR) && $(PYTHON) -W error -B -m unittest tests.test_indep_checks
+	cd tools/finality-sim && $(PYTHON) -W error -B -m unittest tests.test_more
+	cd tools/finality-sim && $(PYTHON) -W error -B check_vectors_more.py ../finality-ref/vectors
 
 # The devnet partition tool's own tests (plain Python, no build).
 partition-tool-test: ## the tests of tools/devnet_partition.py
