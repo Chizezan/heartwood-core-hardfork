@@ -1147,6 +1147,99 @@ fn a_rollback_refuses_a_binary_put_in_place_after_the_update_and_keeps_it() {
     assert_eq!(home.inode(&prev), kept);
 }
 
+/// The end of a temporary file's name that no running process has as its pid.
+const GONE: &str = "4000000001";
+
+/// An update broken off after it had set `heartwood.prev` aside and put the binary in place there,
+/// and before it wrote its record: `--rollback` puts the file set aside back first, and then does
+/// what the record says.
+#[test]
+fn a_rollback_after_a_broken_off_update_finds_the_previous_binary_set_aside() {
+    let home = Home::new("rollback-set-aside");
+    home.good_release();
+    let old = home.inode(&home.bin());
+    ok(&home.update(&["--yes"]));
+    let prev = home.dir.join("bin/heartwood.prev");
+    let saved = home.dir.join(format!("bin/.heartwood.saved.{GONE}"));
+    fs::rename(&prev, &saved).unwrap();
+    fs::hard_link(home.bin(), &prev).unwrap();
+    ok(&rollback(&home));
+    assert_eq!(home.inode(&home.bin()), old);
+    assert!(!saved.exists() && !prev.exists());
+}
+
+/// What an update that was broken off left, the temporary files beside the binary and the folder of
+/// its download, is removed by the next update also when that finds nothing to do. What is not
+/// named exactly so stays, a link too, and so does everything while `--check` or an update that
+/// another one keeps out runs.
+#[test]
+fn an_update_with_nothing_to_do_removes_what_a_broken_off_one_left_and_nothing_else() {
+    let home = Home::new("swept-up-to-date");
+    home.good_release();
+    ok(&home.update(&["--yes"]));
+    let (bin, dir) = (home.dir.join("bin"), home.update_dir());
+    let mut left = Vec::new();
+    for what in ["new", "prev", "saved", "undo", "probe", "prev.prev"] {
+        left.push(bin.join(format!(".heartwood.{what}.{GONE}")));
+    }
+    left.push(dir.join(format!(".installed.json.saved.{GONE}")));
+    let staged = [dir.join(TAG), dir.join("v0.1.9-testnet.3")];
+    for folder in &staged {
+        fs::create_dir_all(folder.join("release")).unwrap();
+        left.push(folder.join("release/heartwood"));
+    }
+    let foreign = home.dir.join("foreign");
+    fs::create_dir_all(foreign.join("release")).unwrap();
+    let mut stays = vec![foreign.join("release/heartwood")];
+    for name in [
+        format!(".heartwood.new.{GONE}.txt"),
+        format!(".heartwood.other.{GONE}"),
+        format!(".heartwood2.new.{GONE}"),
+        format!("heartwood.new.{GONE}"),
+        ".heartwood.new.mine".to_owned(),
+        ".heartwood.new.".to_owned(),
+    ] {
+        stays.push(bin.join(name));
+    }
+    for folder in ["v0.1.9-testnet.3.kept", "0.1.9-testnet.3", "v0.1.9-rc.1"] {
+        fs::create_dir(dir.join(folder)).unwrap();
+        stays.push(dir.join(folder).join("notes"));
+    }
+    stays.push(dir.join("v0.1.8-testnet.1"));
+    for file in left.iter().chain(&stays) {
+        fs::write(file, "left").unwrap();
+    }
+    let link = dir.join("v0.1.7-testnet.1");
+    std::os::unix::fs::symlink(&foreign, &link).unwrap();
+    let there = |files: &[PathBuf]| files.iter().filter(|f| f.exists()).count();
+
+    let up_to_date = |args: &[&str]| {
+        let mut update = built_updater(&home, args);
+        update.env("HEARTWOOD_TEST_INSTALLED_TAG", TAG);
+        update.output().unwrap()
+    };
+    ok(&up_to_date(&["--check"]));
+    let held = heartwood_update::lock::acquire(&dir).unwrap();
+    refused(&up_to_date(&[]), 1, "another update is running");
+    drop(held);
+    assert_eq!(there(&left), left.len());
+
+    let stdout = ok(&up_to_date(&[]));
+    assert!(
+        stdout.contains(&format!("up to date: {TAG}")) && !stdout.contains("installed"),
+        "{stdout}"
+    );
+    let kept: Vec<_> = left.iter().chain(&staged).filter(|f| f.exists()).collect();
+    assert!(kept.is_empty(), "{kept:?}");
+    assert_eq!(there(&stays), stays.len());
+    assert!(link.is_symlink());
+    for name in ["installed.json", "lock"] {
+        assert!(dir.join(name).is_file(), "{name}");
+    }
+    // The previous binary is still there for a rollback.
+    ok(&rollback(&home));
+}
+
 #[test]
 fn a_release_not_signed_by_the_key_or_not_matching_its_hash_is_refused_and_nothing_changes() {
     let home = Home::new("signed");

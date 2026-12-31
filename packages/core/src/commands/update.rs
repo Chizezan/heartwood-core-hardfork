@@ -322,6 +322,10 @@ impl Run {
             }
         }
         let _lock = heartwood_update::lock::acquire(&self.update_dir()).map_err(message)?;
+        // What an update broken off left, also before a run that installs nothing, and before a
+        // rollback looks at `heartwood.prev`, which may have been set aside.
+        swap::sweep(&self.target, &self.update_dir());
+        staging::sweep(&self.data_root);
         if self.update.rollback {
             return self.rollback(say);
         }

@@ -27,6 +27,24 @@ pub fn update_dir(data_root: &Path) -> PathBuf {
     data_root.join("update")
 }
 
+/// Remove the staging directories an update stopped before its end left under `data_root`: the
+/// directories in `<data-root>/update` named exactly as a release that `update` installs. A link, a
+/// file and every other name are left. The caller holds the update lock, so no other update is using
+/// them.
+pub fn sweep(data_root: &Path) {
+    for entry in fs::read_dir(update_dir(data_root))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let tag = entry.file_name().to_str().map(ReleaseTag::parse);
+        let release = tag.is_some_and(|tag| tag.is_ok_and(|tag| tag.track().is_some()));
+        if release && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = Staging { dir: entry.path() }.remove();
+        }
+    }
+}
+
 /// Where the files of a release are read from.
 pub trait Source {
     /// The file `name`, with its length when the source knows it (a download's `Content-Length`).
