@@ -109,6 +109,9 @@
 - An indexer that cannot read a block id at its start, or cannot take its own copy of the chain back, ends with the error. Before, a failed read counted as another block, and the indexer went back and fetched blocks again that it already had.
 - An indexer answers a relay that asks it for transactions or offers it some: it holds none and takes none. Before, it answered with an internal error and ended the connection, again and again.
 - A validator that signed a block while its host's clock was ahead can forge again after `heartwood forger confirm-record`, once that block's slot has passed. Before, the forger could refuse for days after the confirmation. The command now says when the slot is still ahead, and until when.
+- A node no longer leaves a peer alone for ten times the time of its good pages when one request fails: that time counts once, so the only peer with a better branch is followed again soon.
+- A peer whose branch held a block the node could not judge yet is asked again after about the time the branch took, not after ten times that.
+- A peer whose last branch failed is asked for a branch after the other peers that name a better tip.
 
 ## v0.2.3-testnet.1
 

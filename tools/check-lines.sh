@@ -872,7 +872,9 @@ CHECKS=(
     # 13,345, nothing trimmed.
     # heartwood-blockchain goes from 13,400 to 13,450 for the follower's wait for a page (announcements meanwhile), the
     # peers left alone and the parked branch; it measures 13,425, nothing trimmed.
-    "heartwood-blockchain:packages/blockchain/src !packages/blockchain/src/difftest.rs:13450"
+    # heartwood-blockchain goes from 13,450 to 13,550 for the time a peer is left alone counted by its good part and the
+    # order that puts a peer whose last branch failed after the others; it measures 13,499, nothing trimmed.
+    "heartwood-blockchain:packages/blockchain/src !packages/blockchain/src/difftest.rs:13550"
     "heartwood-blockchain storage and restart:packages/blockchain/src/commit.rs packages/blockchain/src/rows.rs packages/blockchain/src/restore.rs packages/blockchain/src/milestones.rs packages/blockchain/src/online.rs:"
     # The processor goes from 1,200 to 1,350 for the same judgement; it measures 1,306, nothing trimmed.
     "heartwood-blockchain processor:packages/blockchain/src/processor:1350"
