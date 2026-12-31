@@ -58,7 +58,7 @@ pub enum StartError {
     #[error("the store belongs to another chain: {0}")]
     Identity(String),
     /// The store's own checks found problems.
-    #[error("the store failed its checks: {}", .0.join("; "))]
+    #[error("the store failed its checks: {}: {}", .0.join("; "), heartwood_database::errors::DAMAGED)]
     Integrity(Vec<String>),
     /// A recovery record the node decided (applied or void) is not the release's: the release no
     /// longer holds it, or holds it with another hash (`docs/finality.md` section 14.2).

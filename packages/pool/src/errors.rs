@@ -165,9 +165,3 @@ pub enum StorageError {
     #[error("pool storage: a stored row cannot be read: {0}")]
     CorruptRow(String),
 }
-
-impl From<rusqlite::Error> for StorageError {
-    fn from(error: rusqlite::Error) -> StorageError {
-        StorageError::Sqlite(error.to_string())
-    }
-}

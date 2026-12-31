@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use heartwood_crypto::transactions::TransactionId;
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 
 use crate::errors::StorageError;
 
@@ -120,9 +120,11 @@ impl Storage {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let connection = Self::connect(path, flags).map_err(|error| StorageError::File {
-            path: path.to_path_buf(),
-            detail: format!("SQLite does not accept it: {error}; {}", remedy()),
+        let connection = Self::connect(path, flags).map_err(|error| {
+            damaged(path, &error).unwrap_or_else(|| StorageError::File {
+                path: path.to_path_buf(),
+                detail: format!("SQLite does not accept it: {error}; {}", remedy()),
+            })
         })?;
         Ok(Storage {
             connection,
@@ -152,20 +154,29 @@ impl Storage {
         }
     }
 
+    /// The error of a statement. SQLite reads a page when a statement needs it, so each statement
+    /// can be the one that meets damage in the file.
+    fn failed(&self, error: rusqlite::Error) -> StorageError {
+        damaged(&self.path, &error).unwrap_or_else(|| StorageError::Sqlite(error.to_string()))
+    }
+
     /// Store an admitted transaction.
     pub fn add(&mut self, row: &StoredTransaction) -> Result<(), StorageError> {
         self.connection
             .prepare_cached(
                 "INSERT INTO pool_transactions (height, id, recipientId, senderId, serialised) \
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?
-            .execute(params![
-                row.height,
-                row.id.to_hex(),
-                row.recipient_id,
-                row.sender_id,
-                row.serialised
-            ])?;
+            )
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    row.height,
+                    row.id.to_hex(),
+                    row.recipient_id,
+                    row.sender_id,
+                    row.serialised
+                ])
+            })
+            .map_err(|error| self.failed(error))?;
         Ok(())
     }
 
@@ -173,8 +184,9 @@ impl Storage {
     pub fn has(&self, id: &TransactionId) -> Result<bool, StorageError> {
         let count: i64 = self
             .connection
-            .prepare_cached("SELECT COUNT(*) FROM pool_transactions WHERE id = ?1")?
-            .query_row([id.to_hex()], |row| row.get(0))?;
+            .prepare_cached("SELECT COUNT(*) FROM pool_transactions WHERE id = ?1")
+            .and_then(|mut statement| statement.query_row([id.to_hex()], |row| row.get(0)))
+            .map_err(|error| self.failed(error))?;
         Ok(count > 0)
     }
 
@@ -191,10 +203,12 @@ impl Storage {
         after: StoredAt,
         limit: i64,
     ) -> Result<Vec<(StoredAt, StoredTransaction)>, StorageError> {
-        let mut statement = self.connection.prepare_cached(
+        let failed = |error| self.failed(error);
+        let mut statement = (self.connection.prepare_cached(
             "SELECT n, height, id, recipientId, senderId, serialised FROM pool_transactions \
              WHERE n > ?1 ORDER BY n LIMIT ?2",
-        )?;
+        ))
+        .map_err(failed)?;
         let rows = statement.query_map([after.0, limit], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -204,10 +218,10 @@ impl Storage {
                 row.get::<_, String>(4)?,
                 row.get::<_, Vec<u8>>(5)?,
             ))
-        })?;
+        });
         let mut stored = Vec::new();
-        for row in rows {
-            let (n, height, id, recipient_id, sender_id, serialised) = row?;
+        for row in rows.map_err(failed)? {
+            let (n, height, id, recipient_id, sender_id, serialised) = row.map_err(failed)?;
             let row = StoredTransaction {
                 height: u32::try_from(height).map_err(|_| {
                     self.named(StorageError::CorruptRow(format!("height {height} of {id}")))
@@ -224,15 +238,17 @@ impl Storage {
 
     /// The id and sender of every row whose height is at most `height`, the newest first.
     pub fn old(&self, height: i64) -> Result<Vec<(TransactionId, String)>, StorageError> {
-        let mut statement = self.connection.prepare_cached(
+        let failed = |error| self.failed(error);
+        let mut statement = (self.connection.prepare_cached(
             "SELECT id, senderId FROM pool_transactions WHERE height <= ?1 ORDER BY n DESC",
-        )?;
+        ))
+        .map_err(failed)?;
         let rows = statement.query_map([height], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
+        });
         let mut old = Vec::new();
-        for row in rows {
-            let (id, sender) = row?;
+        for row in rows.map_err(failed)? {
+            let (id, sender) = row.map_err(failed)?;
             old.push((parse_id(&id).map_err(|error| self.named(error))?, sender));
         }
         Ok(old)
@@ -241,36 +257,44 @@ impl Storage {
     /// Remove the row of transaction `id`, if there is one.
     pub fn remove(&mut self, id: &TransactionId) -> Result<(), StorageError> {
         self.connection
-            .prepare_cached("DELETE FROM pool_transactions WHERE id = ?1")?
-            .execute([id.to_hex()])?;
+            .prepare_cached("DELETE FROM pool_transactions WHERE id = ?1")
+            .and_then(|mut statement| statement.execute([id.to_hex()]))
+            .map_err(|error| self.failed(error))?;
         Ok(())
     }
 
     /// Remove every row.
     pub fn flush(&mut self) -> Result<(), StorageError> {
         self.connection
-            .execute("DELETE FROM pool_transactions", [])?;
+            .execute("DELETE FROM pool_transactions", [])
+            .map_err(|error| self.failed(error))?;
         Ok(())
     }
 
     /// Hold the changes from here in one transaction, which [`Storage::commit`] writes and
     /// [`Storage::roll_back`] discards.
     pub fn begin(&mut self) -> Result<(), StorageError> {
-        self.connection.execute_batch("BEGIN")?;
-        Ok(())
+        (self.connection.execute_batch("BEGIN")).map_err(|error| self.failed(error))
     }
 
     /// Write the changes held since [`Storage::begin`].
     pub fn commit(&mut self) -> Result<(), StorageError> {
-        self.connection.execute_batch("COMMIT")?;
-        Ok(())
+        (self.connection.execute_batch("COMMIT")).map_err(|error| self.failed(error))
     }
 
     /// Discard the changes held since [`Storage::begin`].
     pub fn roll_back(&mut self) -> Result<(), StorageError> {
-        self.connection.execute_batch("ROLLBACK")?;
-        Ok(())
+        (self.connection.execute_batch("ROLLBACK")).map_err(|error| self.failed(error))
     }
+}
+
+/// The error of a pool file at `path` in which SQLite found damage: it names the file and what to
+/// do. `None` for every other error.
+fn damaged(path: &Path, error: &rusqlite::Error) -> Option<StorageError> {
+    (error.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt)).then(|| StorageError::File {
+        path: path.to_path_buf(),
+        detail: format!("SQLite: {error}: check the disk first; {}", remedy()),
+    })
 }
 
 /// What to do about a pool file that cannot be used: it only mirrors the pool, so it may be
@@ -440,6 +464,67 @@ mod tests {
         assert!(text.contains(&path.display().to_string()), "{text}");
         assert!(text.contains(CLEAR_MARKER), "{text}");
         assert!(text.contains("pool clear"), "{text}");
+    }
+
+    /// SQLite reads a page when a statement needs it, so damage behind the first page is met by a
+    /// statement and not at the open: each statement of the storage names the file and the remedy.
+    #[test]
+    fn every_statement_that_meets_a_damaged_page_names_the_file_and_the_remedy() {
+        let dir = tempdir("damaged-pages");
+        let path = dir.join("pool.sqlite");
+        let mut storage = Storage::open(&path, None).unwrap();
+        for n in 0..=255 {
+            storage.add(&row(n, u32::from(n))).unwrap();
+        }
+        drop(storage);
+        let whole = fs::read(&path).unwrap();
+        let mut met = std::collections::BTreeSet::new();
+        for page in 1..whole.len() / 4096 {
+            for byte in [0x00, 0x5a] {
+                let mut damaged = whole.clone();
+                damaged[page * 4096..(page + 1) * 4096].fill(byte);
+                let id = row(200, 0).id;
+                type Statement = fn(&mut Storage, &TransactionId) -> Result<(), StorageError>;
+                let statements: [(&str, Statement); 6] = [
+                    ("add", |storage, _| {
+                        let mut new = row(7, 7);
+                        new.id = TransactionId([0xab; 32]);
+                        new.id.0[0] = 1;
+                        storage.add(&new)
+                    }),
+                    ("has", |storage, id| storage.has(id).map(drop)),
+                    ("all", |storage, _| storage.all().map(drop)),
+                    ("old", |storage, _| storage.old(255).map(drop)),
+                    ("remove", |storage, id| storage.remove(id)),
+                    ("flush", |storage, _| storage.flush()),
+                ];
+                for (name, statement) in statements {
+                    fs::write(&path, &damaged).unwrap();
+                    let outcome = Storage::open(&path, None)
+                        .and_then(|mut storage| statement(&mut storage, &id));
+                    for suffix in ["-shm", "-wal"] {
+                        let _ = fs::remove_file(suffixed(&path, suffix));
+                    }
+                    let Err(error) = outcome else { continue };
+                    let text = error.to_string();
+                    assert!(text.contains("malformed"), "{name}: {text}");
+                    for part in [
+                        path.display().to_string().as_str(),
+                        "check the disk first",
+                        "`heartwood pool clear`",
+                    ] {
+                        assert!(text.contains(part), "{name}, page {page}: {part}: {text}");
+                    }
+                    met.insert(name);
+                }
+            }
+        }
+        assert_eq!(met.len(), 6, "{met:?}");
+        // The remedy: the marker of `pool clear`, and the next open starts empty.
+        let marker = dir.join(CLEAR_MARKER);
+        fs::write(&marker, b"").unwrap();
+        let storage = Storage::open(&path, Some(&marker)).unwrap();
+        assert!(storage.all().unwrap().is_empty());
     }
 
     #[test]

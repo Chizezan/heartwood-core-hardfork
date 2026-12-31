@@ -469,6 +469,57 @@ fn a_rollback_that_cannot_land_or_is_not_asked_for_is_refused_with_the_reference
     );
 }
 
+/// Every page of a store overwritten in turn, as a disk fault does: a start that stops on it says
+/// what an operator does, whether SQLite or the store's own checks found the damage.
+#[test]
+fn a_start_that_stops_on_a_damaged_store_says_what_to_do() {
+    let net = Net::new(3, 4, Limits::default());
+    let scratch = Scratch::new("damaged-start");
+    let (mut store, first) = start(&net, &scratch);
+    let mut state = first.state;
+    for n in 0..9 {
+        step(&net, &mut store, &mut state, n, 0);
+    }
+    drop(store);
+    let path = scratch.settings().path;
+    let whole = std::fs::read(&path).expect("the store");
+    let (mut by_sqlite, mut by_checks) = (0, 0);
+    // The first page holds SQLite's own header: without it the file is no database at all.
+    for page in 1..whole.len() / 4096 {
+        let mut damaged = whole.clone();
+        damaged[page * 4096..(page + 1) * 4096].fill(0x5a);
+        std::fs::write(&path, damaged).expect("written");
+        let started = heartwood_blockchain::restore::open_for_restore(
+            &scratch.settings(),
+            &net,
+            &net.pinned,
+            &net.genesis.bytes,
+        )
+        .and_then(|mut store| restore(&mut store, &net, &net.pinned, &net.genesis.bytes));
+        for beside in ["blockchain.db-wal", "blockchain.db-shm"] {
+            let _ = std::fs::remove_file(path.with_file_name(beside));
+        }
+        let Err(error) = started else { continue };
+        let text = error.to_string();
+        if matches!(error, StartError::Integrity(_)) {
+            by_checks += 1;
+        } else if text.contains("malformed") {
+            by_sqlite += 1;
+        } else {
+            continue;
+        }
+        for part in [
+            "check the disk first",
+            "stop the node",
+            "delete the `database` directory of the node's data directory",
+            "nothing else there (the forger's signing record is kept",
+        ] {
+            assert!(text.contains(part), "page {page}: {part}: {text}");
+        }
+    }
+    assert!(by_sqlite > 0 && by_checks > 0, "{by_sqlite} {by_checks}");
+}
+
 /// The same network under another milestone file or another chain id.
 struct Otherwise<'a> {
     net: &'a Net,

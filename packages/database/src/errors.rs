@@ -13,6 +13,9 @@ pub enum DatabaseError {
     /// SQLite could not open the file or refused a statement.
     #[error("SQLite: {0}")]
     Sqlite(String),
+    /// SQLite found the file damaged. The text says what the operator does.
+    #[error("SQLite: {}: {}", .0, DAMAGED)]
+    Damaged(String),
     /// The directory of the database file could not be created.
     #[error("cannot create {}: {detail}", path.display())]
     Directory {
@@ -81,6 +84,11 @@ macro_rules! remedy {
 /// The text of `remedy!`, for the store that misses a table.
 const REMEDY: &str = remedy!();
 
+/// What an operator does with a damaged store, whether SQLite or the store's own checks
+/// ([`crate::ChainRead::integrity`]) found the damage: a store synced again onto a failing disk
+/// would be damaged again, so the disk comes first.
+pub const DAMAGED: &str = concat!("check the disk first, then stop the node, ", remedy!());
+
 /// What an operator does with a store of another schema version. A store of version 3 is changed
 /// to version 4 in place by the node's own open at its next start (`Database::open`), so a reader
 /// that opens it first (such as `checkpoint verify`) tells the operator to keep it and start the
@@ -113,6 +121,9 @@ impl From<rusqlite::Error> for DatabaseError {
             && failure.code == rusqlite::ErrorCode::OperationInterrupted
         {
             return DatabaseError::Busy;
+        }
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt) {
+            return DatabaseError::Damaged(error.to_string());
         }
         DatabaseError::Sqlite(error.to_string())
     }
