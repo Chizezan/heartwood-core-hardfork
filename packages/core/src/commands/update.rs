@@ -41,6 +41,7 @@ use heartwood_cli::process::StopMarks;
 use heartwood_cli::recovery::Confirm;
 use heartwood_cli::seams::{Instance, Role};
 use heartwood_cli::update_run::{self, Mark, Restart, UpdateOps};
+use heartwood_cli::{errln, outln};
 use heartwood_crypto::managers::config::SEALING_HEIGHT;
 use heartwood_database::{Reader, Settings};
 use heartwood_kernel::{Clock, SystemClock};
@@ -161,12 +162,12 @@ pub fn run_internal(command: Internal) -> ExitCode {
         Ok(command) => match app_refusal(&command).or_else(|| new_refusal(&command)) {
             None => ExitCode::SUCCESS,
             Some(why) => {
-                eprintln!("{why}");
+                errln!("{why}");
                 ExitCode::from(2)
             }
         },
         Err(error) => {
-            eprintln!("{}", error.render().to_string().trim_end());
+            errln!("{}", error.render().to_string().trim_end());
             ExitCode::from(2)
         }
     }
@@ -325,7 +326,12 @@ enum Done {
 pub fn run(update: Update) -> ExitCode {
     let quiet = update.quiet || update.json;
     let told = update.exit_code;
-    let mut say = |line: String| super::say(quiet, line);
+    // The line of `--check` is its answer; the others tell of what was done.
+    let answers = update.check && !quiet;
+    let mut say = |line: String| match answers {
+        true => outln!("{line}"),
+        false => super::say(quiet, line),
+    };
     match Run::new(update).and_then(|run| run.go(&mut say)) {
         // Only with `--exit-code`: a script or a timer that takes every other status for a failure
         // runs on as before.
@@ -515,7 +521,7 @@ impl Run {
                 held => {
                     let why =
                         held.map_or_else(message, |_| format!("{file}: another run holds it"));
-                    eprintln!("warning: {why}: the newest channel file accepted is not remembered");
+                    errln!("warning: {why}: the newest channel file accepted is not remembered");
                     false
                 }
             };
@@ -527,7 +533,7 @@ impl Run {
         } else {
             ""
         };
-        eprintln!("warning: {file} cannot be read ({e}): {NOT_COMPARED}{anew}");
+        errln!("warning: {file} cannot be read ({e}): {NOT_COMPARED}{anew}");
         Ok((channel, format!(" ({NOT_COMPARED})")))
     }
 
@@ -555,7 +561,7 @@ impl Run {
 
     fn print_json(&self, text: &str) {
         if self.update.json {
-            super::say(false, text.to_owned());
+            outln!("{text}");
         }
     }
 

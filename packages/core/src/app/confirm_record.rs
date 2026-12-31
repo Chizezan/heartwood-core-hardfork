@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use heartwood_cli::Role;
 use heartwood_cli::config_forger;
+use heartwood_cli::{doneln, outln};
 use heartwood_crypto::Milestones;
 use heartwood_forger::chain_read::{
     ASK_WITHIN, ChainRead, ReadError, height_ceiling, read_chain_at,
@@ -105,7 +106,7 @@ pub fn run(args: &ForgerConfirmRecord) -> Result<(), ForgerError> {
     let confirmed = if let Some(latest) = latest {
         let bound = merge_bound(confirmed, latest)?;
         if current.is_some_and(|held| held.last.slot < bound.last.slot) {
-            println!(
+            outln!(
                 "A newer authenticated header raises the slot bound to {}. This header cannot be resent.",
                 bound.last.slot
             );
@@ -114,7 +115,7 @@ pub fn run(args: &ForgerConfirmRecord) -> Result<(), ForgerError> {
     } else {
         confirmed
     };
-    println!(
+    outln!(
         "{}",
         confirmation_text(&args.validator, current, facts, &confirmed)
     );
@@ -124,14 +125,14 @@ pub fn run(args: &ForgerConfirmRecord) -> Result<(), ForgerError> {
     let epoch_ms = i64::from(forger.crypto.network.epoch_seconds).saturating_mul(1000);
     let ahead = |time| slot_ahead_text(&confirmed, now_ms, epoch_ms, u64::from(time));
     if let Some(ahead) = block_time.and_then(ahead) {
-        println!("\n{ahead}");
+        outln!("\n{ahead}");
     }
     if !args.yes {
-        println!("Nothing was written. Run the command again with --yes to write the record.");
+        outln!("Nothing was written. Run the command again with --yes to write the record.");
         return Ok(());
     }
     records.record(confirmed).map_err(component)?;
-    println!("The record was written.");
+    doneln!("The record was written.");
     Ok(())
 }
 

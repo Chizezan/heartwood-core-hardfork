@@ -30,6 +30,7 @@ use std::process::ExitCode;
 use clap::{Args, Subcommand};
 use heartwood_blockchain::{BlockchainOptions, ChainStore};
 use heartwood_blockchain::{milestones, rollback};
+use heartwood_cli::doneln;
 use heartwood_cli::instance::{InstanceFlags, resolve};
 use heartwood_cli::recovery::Confirm;
 use heartwood_cli::supervisor::{run_dir, signals::take_lock};
@@ -91,7 +92,7 @@ fn roll_back(flags: &RollbackFlags, offer: Option<&mut dyn Confirm>) -> Result<b
     if !settings.path.is_file() {
         return Err(format!("there is no store in {}", settings.path.display()));
     }
-    println!("instance: {}-{}", instance.token, instance.network);
+    doneln!("instance: {}-{}", instance.token, instance.network);
     run_dir(&instance).map_err(text)?;
     let running = format!("The \"{}\" process is already running", instance.name());
     let _locks = if offer.is_some() {

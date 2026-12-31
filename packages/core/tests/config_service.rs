@@ -8,7 +8,7 @@ mod common;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// A scratch home and its five directories.
 struct Node {
@@ -1208,7 +1208,6 @@ const UNWRITTEN: &str = "the output cannot be written: No space left on device (
 #[test]
 fn log_tells_its_output_from_the_log_file() {
     use std::io::{BufRead, BufReader, Write};
-    use std::process::Stdio;
 
     let node = Node::new("log-output");
     let log = node.root.join("log/heartwood-devnet-relay-out.log");
@@ -1255,4 +1254,198 @@ fn log_tells_its_output_from_the_log_file() {
     assert_eq!(unread.status.code(), Some(1));
     let named = format!("{} cannot be read or written: ", log.display());
     assert!(text(&unread.stderr).starts_with(&named), "{unread:?}");
+}
+
+/// The commands of a node in turn, each with the exit status it has when its output is full: 0 when
+/// it had something to do and did it, another when its answer is lost. `INSTANCE` stands for the
+/// instance's flags and `ROOT` for the node's root; with an output, or a closed one, each ends with 0.
+const COMMANDS: [(&str, i32); 28] = [
+    ("config publish INSTANCE", 0),
+    ("config node-key INSTANCE", 0),
+    ("config node-key --show-node-id INSTANCE", 1),
+    ("config forger --address VALIDATOR INSTANCE", 0),
+    (
+        "config forger --address VALIDATOR INSTANCE --next-consensus-seed",
+        0,
+    ),
+    (
+        "config forger --address VALIDATOR INSTANCE --promote-consensus-seed",
+        0,
+    ),
+    (
+        "key new ROOT/a.key --passphrase-file ROOT/pass --memory-mib 19 --iterations 2",
+        0,
+    ),
+    ("key inspect ROOT/a.key", 1),
+    (
+        "service install --role relay --out ROOT/units --dry-run INSTANCE",
+        1,
+    ),
+    ("service install --role relay --out ROOT/units INSTANCE", 0),
+    (
+        "service uninstall --role relay --out ROOT/units INSTANCE",
+        0,
+    ),
+    ("pool clear --yes INSTANCE", 0),
+    ("env set --key HEARTWOOD_LOG_LEVEL --value info INSTANCE", 0),
+    ("env get --key HEARTWOOD_LOG_LEVEL INSTANCE", 1),
+    ("env list INSTANCE", 1),
+    ("env paths INSTANCE", 1),
+    ("status INSTANCE", 1),
+    ("status --json INSTANCE", 1),
+    ("relay status INSTANCE", 1),
+    ("relay stop INSTANCE", 0),
+    ("checkpoint show INSTANCE", 1),
+    ("checkpoint show --json INSTANCE", 1),
+    // 3 is the doctor's own status of a run that gave no verdict.
+    ("doctor --json --check process.roles INSTANCE", 3),
+    ("doctor checks", 3),
+    ("doctor --help", 3),
+    ("version", 1),
+    ("--help", 1),
+    ("relay run --help", 1),
+];
+
+/// Run [`COMMANDS`] on a new node, each with the output `output` gives, and hand each command, what
+/// came of it and the status it has when its output is full to `check`; then look at what the
+/// commands that write files left.
+fn run_commands(test: &str, output: fn() -> Stdio, check: fn(&str, &Output, i32)) {
+    use heartwood_primitives::{Address, Hrp};
+
+    let node = Node::new(test);
+    fs::set_permissions(&node.root, fs::Permissions::from_mode(0o700)).unwrap();
+    let pass = node.root.join("pass");
+    fs::write(&pass, "a scratch passphrase").unwrap();
+    fs::set_permissions(&pass, fs::Permissions::from_mode(0o600)).unwrap();
+    let validator = Address::from_bytes([4; 32]).to_text(Hrp::Tice);
+    let consensus = || {
+        let keys = fs::read(node.root.join("config/validators.json")).unwrap();
+        let keys: serde_json::Value = serde_json::from_slice(&keys).unwrap();
+        keys["validators"][0]["consensus"].clone()
+    };
+    let mut first = serde_json::Value::Null;
+    for (command, unwritten) in COMMANDS {
+        let line = command
+            .replace("INSTANCE", "--token out --network devnet")
+            .replace("VALIDATOR", &validator)
+            .replace("ROOT", node.root.to_str().unwrap());
+        let args: Vec<&str> = line.split_whitespace().collect();
+        let out = node.command(&args).stdout(output()).output().unwrap();
+        check(command, &out, unwritten);
+        let unit = node.root.join("units/out-devnet-relay.service");
+        match args[..] {
+            ["config", "forger", ..] if first.is_null() => first = consensus(),
+            ["service", "install", ..] => assert_eq!(unit.exists(), unwritten == 0, "{command}"),
+            ["service", "uninstall", ..] => assert!(!unit.exists()),
+            _ => {}
+        }
+    }
+    for file in ["config/node-key.json", "a.key", "temp/clear-pool.lock"] {
+        assert!(node.root.join(file).is_file(), "{file}");
+    }
+    // The seed that was added is the enacted one.
+    assert!(!first.is_null() && consensus() != first);
+}
+
+/// No command aborts when the reader of its output is gone: it does what it does with a reader, and
+/// says nothing of it.
+#[test]
+fn a_closed_output_ends_every_command_as_an_open_one_does() {
+    run_commands(
+        "closed-output",
+        || closed().into(),
+        |command, out, _| {
+            let said = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(0), "{command}: {out:?}");
+            assert!(!said.contains("output"), "{command}: {said}");
+        },
+    );
+}
+
+/// A command whose answer could not be written fails and names the output; one that did its work
+/// keeps its exit status, and says that the output is missing.
+#[test]
+fn a_full_output_fails_the_commands_whose_answer_it_was() {
+    run_commands(
+        "full-output",
+        || full().into(),
+        |command, out, unwritten| {
+            let said = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(unwritten), "{command}: {out:?}");
+            let ends = match (unwritten, command) {
+                (0, "env set --key HEARTWOOD_LOG_LEVEL --value info INSTANCE") => String::new(),
+                (0, _) => format!("warning: {UNWRITTEN}; what the command had to do is done\n"),
+                _ => format!("{UNWRITTEN}\n"),
+            };
+            assert!(said.ends_with(&ends), "{command}: {said}");
+            assert_eq!(
+                said.contains("output"),
+                !ends.is_empty(),
+                "{command}: {said}"
+            );
+        },
+    );
+}
+
+/// A command that fails, or a role or a supervisor that cannot start, ends with its own exit status
+/// also when nothing takes its error.
+#[test]
+fn a_closed_or_full_console_changes_no_exit_status_of_a_failure() {
+    let node = Node::new("failures-unheard");
+    // The supervisor's run directory cannot be made.
+    fs::write(node.root.join("data"), "").unwrap();
+    for (line, status) in [
+        ("relay run --network devnet", 1),
+        ("forger run --network devnet", 1),
+        (
+            "supervise --role relay --token out --network devnet -- true",
+            1,
+        ),
+        ("checkpoint verify --network devnet", 2),
+        ("top", 1),
+        ("top --json", 1),
+        ("top --token ../elsewhere", 2),
+        ("log all", 2),
+        ("env get --key absent --network devnet", 1),
+        ("key inspect absent.key", 1),
+        ("internal parse-argv -- heartwood absent", 2),
+        ("absent", 2),
+    ] {
+        let args: Vec<&str> = line.split_whitespace().collect();
+        let open = node.run(&args);
+        assert_eq!(open.status.code(), Some(status), "{line}: {open:?}");
+        assert!(!open.stderr.is_empty(), "{line}");
+        for (what, out, err) in [
+            ("closed", Stdio::from(closed()), Stdio::from(closed())),
+            ("full", full().into(), full().into()),
+        ] {
+            let ended = node.command(&args).stdout(out).stderr(err).status();
+            assert_eq!(ended.unwrap().code(), Some(status), "{line}: {what}");
+        }
+    }
+}
+
+/// The doctor's server ends with the client that no longer reads it, as it ends with its input.
+#[test]
+fn the_doctors_server_ends_quietly_with_its_client() {
+    use std::io::Write;
+
+    let node = Node::new("mcp-output");
+    for (output, status) in [(Stdio::from(closed()), 0), (full().into(), 3)] {
+        let mut server = node
+            .command(&["doctor", "mcp", "--network", "devnet"])
+            .stdin(Stdio::piped())
+            .stdout(output)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        // Held open: the server ends for its output.
+        let mut input = server.stdin.take().unwrap();
+        writeln!(input, "{request}").unwrap();
+        let ended = server.wait_with_output().unwrap();
+        assert_eq!(ended.status.code(), Some(status), "{ended:?}");
+        assert_eq!(ended.stderr.is_empty(), status == 0, "{ended:?}");
+        drop(input);
+    }
 }

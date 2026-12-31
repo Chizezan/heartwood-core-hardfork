@@ -33,6 +33,7 @@ use thiserror::Error;
 use crate::errors::InstanceError;
 use crate::instance::{InstanceFlags, resolve};
 use crate::seams::{Instance, Role};
+use crate::{doneln, errln};
 
 /// A marker of the reference, which the relay acts on at its next start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -393,7 +394,7 @@ pub fn request(
 /// ignored, and the end of the line before either is a no; no answer when nothing can be read.
 impl Confirm for io::Stdin {
     fn confirm(&mut self, question: &str) -> Option<bool> {
-        print!("{question} (y/N) ");
+        write!(io::stdout(), "{question} (y/N) ").ok()?;
         io::stdout().flush().ok()?;
         let mut line = String::new();
         let read = self.read_line(&mut line).ok()?;
@@ -429,9 +430,9 @@ pub fn clear(flags: &InstanceFlags, marker: Marker, force: bool) -> ExitCode {
     let done = resolve(Role::Relay, flags, &env, &home, &cwd)
         .map_err(RecoveryError::from)
         .and_then(existing)
-        .inspect(|i| println!("instance: {}-{}", i.token, i.network))
+        .inspect(|i| doneln!("instance: {}-{}", i.token, i.network))
         .and_then(|instance| request(&instance, marker, force, &mut io::stdin()))
-        .inspect(|path| println!("wrote {}: {}", path.display(), marker.effect()))
-        .inspect_err(|error| eprintln!("{error}"));
+        .inspect(|path| doneln!("wrote {}: {}", path.display(), marker.effect()))
+        .inspect_err(|error| errln!("{error}"));
     ExitCode::from(u8::from(done.is_err()))
 }

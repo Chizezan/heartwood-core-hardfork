@@ -12,7 +12,7 @@ use heartwood_cli::devnet::{StartOptions, Tools};
 use heartwood_cli::http::LoopbackApi;
 use heartwood_cli::network::NetworkGenerator;
 use heartwood_cli::process::Supervisors;
-use heartwood_cli::{DevnetError, ProcessError, Role, process_table};
+use heartwood_cli::{DevnetError, ProcessError, Role, doneln, out, outln, process_table};
 use heartwood_crypto::genesis::devnet::check_donation_validators;
 use heartwood_crypto::genesis::devnet::{EntrySetting, MAX_FIXTURE_VALIDATORS, NodeOption};
 use heartwood_kernel::SystemClock;
@@ -377,7 +377,7 @@ fn reset(dir: &Path, reset: &Reset, tools: &Tools) -> Result<(), DevnetError> {
             return Err(DevnetError::Guard(text.to_owned()));
         }
         let made = devnet::regenerate(dir, reset.seed.as_deref(), tools)?;
-        println!(
+        doneln!(
             "Made the devnet again in {}, genesis hash {}",
             dir.display(),
             made.genesis_hash
@@ -429,7 +429,7 @@ fn devnet_command(dir: &Path, command: DevnetCommand, tools: &Tools) -> Result<(
             let options = init.options();
             let made = devnet::init(dir, &options, &NetworkGenerator, tools)?;
             let (dir, count) = (dir.display(), made.nodes.len());
-            println!(
+            doneln!(
                 "Created a devnet of {count} nodes in {dir}, genesis hash {}",
                 made.genesis_hash
             );
@@ -453,24 +453,24 @@ fn devnet_command(dir: &Path, command: DevnetCommand, tools: &Tools) -> Result<(
             if let (true, Some(fields)) = (resources, status.as_object_mut()) {
                 fields.insert("resources".to_owned(), trees_json(dir, tools)?);
             }
-            println!("{status:#}");
+            outln!("{status:#}");
         }
         DevnetCommand::Status(Status { resources, .. }) => {
             let status = devnet::status(dir, tools)?;
             let rows =
                 (status.nodes.iter()).flat_map(|n| std::iter::once(&n.relay).chain(&n.forger));
-            print!(
+            out!(
                 "{}",
                 process_table::render(&rows.cloned().collect::<Vec<_>>())
             );
             for node in &status.nodes {
                 let height = node.api.as_ref().map(|api| api.last_block.height);
-                println!("{}", height_line(node.node, height));
+                outln!("{}", height_line(node.node, height));
             }
-            println!("{status}");
+            outln!("{status}");
             if resources {
                 for (name, used) in devnet::resources(dir, tools)? {
-                    println!("{name}: {used}");
+                    outln!("{name}: {used}");
                 }
             }
         }
@@ -496,20 +496,20 @@ fn devnet_command(dir: &Path, command: DevnetCommand, tools: &Tools) -> Result<(
         DevnetCommand::Reset(r) => reset(dir, &r, tools)?,
         DevnetCommand::Wait(w) => {
             let timeout = Duration::from_secs(w.timeout);
-            println!(
+            outln!(
                 "height {}",
                 devnet::wait(dir, w.height, w.node, timeout, tools)?
             );
         }
         DevnetCommand::Env(n) => {
             for (name, value) in devnet::env(dir, n.node)? {
-                println!("{}={}", name.to_string_lossy(), value.to_string_lossy());
+                outln!("{}={}", name.to_string_lossy(), value.to_string_lossy());
             }
         }
         DevnetCommand::Run(r) => return run_scenario(dir, &r).map(|_| ()),
         DevnetCommand::MilestoneAppend(a) => {
             let reached = devnet::milestone_append(dir, &a.nodes, &a.entry)?;
-            println!("Added the entry to the milestones of {reached} nodes");
+            doneln!("Added the entry to the milestones of {reached} nodes");
         }
     }
     Ok(())

@@ -157,7 +157,7 @@ fn serve(instance: Instance, argv: Vec<OsString>, daemon: bool) -> ! {
             supervisor.run()
         }
         Err(e) => {
-            eprintln!("supervisor: {e}");
+            crate::errln!("supervisor: {e}");
             1
         }
     };

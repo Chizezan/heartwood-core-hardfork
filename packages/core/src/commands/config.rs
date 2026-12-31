@@ -13,6 +13,7 @@ use clap::{Args, Subcommand};
 use heartwood_cli::Role;
 use heartwood_cli::config::ConfigError;
 use heartwood_cli::instance::InstanceFlags;
+use heartwood_cli::{done, doneln, outln};
 use zeroize::{Zeroize, Zeroizing};
 
 /// A `config` command.
@@ -103,7 +104,7 @@ pub fn run(command: ConfigCommand) -> ExitCode {
     use heartwood_cli::config as c;
     match command {
         ConfigCommand::Publish(p) => super::on_instance(Role::Relay, &p.instance, |i| {
-            c::publish(i, p.force).map(|done| print!("{done}"))
+            c::publish(i, p.force).map(|done| done!("{done}"))
         }),
         ConfigCommand::NodeKey(n) if n.show_node_id => {
             super::on_instance(Role::Relay, &n.instance, |i| {
@@ -132,12 +133,12 @@ pub fn run(command: ConfigCommand) -> ExitCode {
                     let existed = file.exists();
                     let id =
                         heartwood_cli::node_key::name_key_file(&i.paths.config, name, n.force)?;
-                    println!(
+                    doneln!(
                         "Wrote the node key file {} naming the key file {name}",
                         file.display()
                     );
                     if existed {
-                        println!(
+                        doneln!(
                             "The node key file it replaced may leave its bytes on the disk: delete any copy of a plain seed you keep"
                         );
                     }
@@ -145,18 +146,18 @@ pub fn run(command: ConfigCommand) -> ExitCode {
                 }
                 None => {
                     let written = heartwood_cli::node_key::generate(&i.paths.config, n.force)?;
-                    println!("Wrote the node key to {}", file.display());
+                    doneln!("Wrote the node key to {}", file.display());
                     (written.key_id, Some(written.public))
                 }
             };
-            println!("key id: {}", heartwood_primitives::hex::encode(&id.0));
+            doneln!("key id: {}", heartwood_primitives::hex::encode(&id.0));
             if let Some(public) = public {
-                println!(
+                doneln!(
                     "public key: {}",
                     heartwood_primitives::hex::encode(public.as_bytes())
                 );
                 // The id other nodes pin this node by (`pinnedPeers`), as the node's own log shows it.
-                println!("node id: {}", heartwood_p2p::tls::NodeId::of(&public));
+                doneln!("node id: {}", heartwood_p2p::tls::NodeId::of(&public));
             }
             Ok::<(), c::ConfigError>(())
         }),
@@ -181,7 +182,7 @@ fn show_node_id(
 ) -> Result<(), crate::app::relay::RelayError> {
     let unlock = crate::unlock::Unlocker::new(passphrase_file);
     let key = crate::app::relay::open_node_key(config_dir, network, token, &unlock)?;
-    println!("{}", key.node_id());
+    outln!("{}", key.node_id());
     Ok(())
 }
 
@@ -251,8 +252,8 @@ fn forger(f: &Forger, config_dir: &std::path::Path, network: &str) -> Result<(),
             return refuse("--next-consensus-keystore stands alone beside --address");
         }
         let id = v2::add_next_consensus_keystore(config_dir, address, name)?;
-        println!("Added the pending consensus seed of {address} from the key file {name}");
-        println!("key id: {}", heartwood_primitives::hex::encode(&id.0));
+        doneln!("Added the pending consensus seed of {address} from the key file {name}");
+        doneln!("key id: {}", heartwood_primitives::hex::encode(&id.0));
         return Ok(());
     }
     if let Some(seed) = &f.next_consensus_seed {
@@ -273,8 +274,8 @@ fn forger(f: &Forger, config_dir: &std::path::Path, network: &str) -> Result<(),
             return Err(plaintext_refusal(network, given.is_some(), flag));
         }
         let id = v2::add_next_consensus_seed_for(config_dir, address, given, None)?;
-        println!("Added the pending consensus seed of {address}");
-        println!("key id: {}", heartwood_primitives::hex::encode(&id.0));
+        doneln!("Added the pending consensus seed of {address}");
+        doneln!("key id: {}", heartwood_primitives::hex::encode(&id.0));
         return Ok(());
     }
     if f.promote_consensus_seed {
@@ -289,7 +290,7 @@ fn forger(f: &Forger, config_dir: &std::path::Path, network: &str) -> Result<(),
             return refuse("--promote-consensus-seed stands alone beside --address");
         }
         let id = v2::promote_pending_consensus_seed(config_dir, address)?;
-        println!(
+        doneln!(
             "The consensus key {} of {address} is now the enacted seed",
             heartwood_primitives::hex::encode(&id.0)
         );
@@ -341,15 +342,15 @@ fn forger(f: &Forger, config_dir: &std::path::Path, network: &str) -> Result<(),
         return Err(forced_write_refusal(config_dir, addresses));
     }
     written?;
-    println!("Wrote the key file to {}", v2::path(config_dir).display());
+    doneln!("Wrote the key file to {}", v2::path(config_dir).display());
     for shown in v2::describe(config_dir)? {
-        println!("validator {}", shown.address);
+        doneln!("validator {}", shown.address);
         if let Some((id, public)) = shown.enacted {
-            println!(
+            doneln!(
                 "  consensus key id: {}",
                 heartwood_primitives::hex::encode(&id.0)
             );
-            println!("  consensus public key: {public}");
+            doneln!("  consensus public key: {public}");
         }
     }
     Ok(())

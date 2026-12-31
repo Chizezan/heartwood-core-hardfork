@@ -20,7 +20,7 @@ use heartwood_cli::process::{self, StopMarks, Stopped};
 use heartwood_cli::seams::{NodeApi, StatusRow, SupervisedStatus};
 use heartwood_cli::supervisor::signals::is_locked;
 use heartwood_cli::systemctl::UnitNode;
-use heartwood_cli::{Instance, Role, systemctl, update_run};
+use heartwood_cli::{Instance, Role, errln, systemctl, update_run};
 
 use super::say;
 
@@ -432,7 +432,7 @@ fn execute(
 pub fn run(command: AllCommand) -> ExitCode {
     match command {
         AllCommand::Log(_) => {
-            eprintln!("error: {}", PlanError::OneRoleOnly);
+            errln!("error: {}", PlanError::OneRoleOnly);
             ExitCode::from(2)
         }
         AllCommand::Status(status) => crate::exit(print_status(&status)),

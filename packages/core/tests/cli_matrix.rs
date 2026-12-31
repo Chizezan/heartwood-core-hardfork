@@ -1947,6 +1947,67 @@ fn the_sync_wait_ends_for_a_relay_its_unit_keeps_starting_again_but_not_for_one_
     );
 }
 
+/// A console that is gone: a pipe whose reader ended, or, `full`, an output that takes nothing.
+fn console(full: bool) -> Stdio {
+    if full {
+        let full = fs::File::options().write(true).open("/dev/full");
+        return full.unwrap().into();
+    }
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
+/// A supervisor in the foreground whose console is gone goes on: its node is started again after a
+/// crash, and a stop ends the command with exit status 0. The commands that look at the running role
+/// end with 0 when their reader is gone and with 1 when their answer could not be written, those
+/// that start, restart or stop it with 0 either way, and a node that cannot start with 1.
+#[test]
+fn a_role_and_its_supervisor_outlive_their_console() {
+    let home = Home::new("closed-console", "m36");
+    for full in [false, true] {
+        let ended = |args: &[&str]| {
+            let out = home.command(args).stdout(console(full)).output().unwrap();
+            assert!(!text(&out.stderr).contains("panicked"), "{args:?}: {out:?}");
+            out.status.code()
+        };
+        let mut foreground = home.command(&["relay", "start", "--no-daemon"]);
+        foreground.stdout(console(full)).stderr(console(full));
+        let mut child = foreground.spawn().unwrap();
+        home.online("relay");
+        let pid = home.pid("relay");
+        let killed = Command::new("kill").args(["-9", &pid.to_string()]).status();
+        assert!(killed.unwrap().success());
+        let again = (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            let state = home.state("relay").unwrap();
+            state["status"] == "online" && state["pid"].as_u64().is_some_and(|p| p != pid)
+        });
+        assert!(again, "full {full}: {:?}", home.state("relay"));
+        let answer = Some(i32::from(full));
+        for args in [
+            &["relay", "status"][..],
+            &["relay", "status", "--json"],
+            &["status", "all"],
+            &["top"],
+            &["top", "--json"],
+        ] {
+            assert_eq!(ended(args), answer, "full {full}: {args:?}");
+        }
+        assert_eq!(ended(&["relay", "stop"]), Some(0), "full {full}");
+        assert_eq!(child.wait().unwrap().code(), Some(0), "full {full}");
+        for verb in ["start", "restart", "stop"] {
+            assert_eq!(ended(&["relay", verb]), Some(0), "full {full}: {verb}");
+        }
+        assert_eq!(home.status("relay"), "stopped", "full {full}");
+
+        let mut dies = home.command(&["relay", "run"]);
+        dies.env("HEARTWOOD_TEST_STUB_NODE", "die");
+        dies.stdout(console(full)).stderr(console(full));
+        assert_eq!(dies.status().unwrap().code(), Some(1), "full {full}");
+    }
+}
+
 /// `command` run through a Perl program that first sets SIGCHLD to be ignored, as a job runner
 /// that never waits for its children does (an ignored signal stays ignored across `exec`); `None`
 /// where there is no Perl.

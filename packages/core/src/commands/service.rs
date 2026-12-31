@@ -13,6 +13,7 @@ use heartwood_cli::process::started_by_hand;
 use heartwood_cli::service::{
     Manager, RunOptions, ServiceError, install_text_with, shell_word, uninstall_text,
 };
+use heartwood_cli::{done, errln, out};
 use heartwood_forger::first_start::NEVER_SIGNED_RISK;
 use heartwood_forger::forger_service::uses_records_by_validator;
 use heartwood_forger::signing_record_by_validator::record_path;
@@ -73,7 +74,7 @@ pub fn run(command: ServiceCommand) -> ExitCode {
             let f = &install.service;
             super::on_instance(f.role, &f.instance, |instance| {
                 for running in started_by_hand(instance).unwrap_or_default() {
-                    eprintln!(
+                    errln!(
                         "{} was started by hand. Run `heartwood {} stop --network {}{}` before enabling or starting the service.",
                         running.name(),
                         running.role,
@@ -85,16 +86,16 @@ pub fn run(command: ServiceCommand) -> ExitCode {
                 if f.role == Role::Forger || f.role == Role::Core && super::core_forges(instance) {
                     if let Some(named) = &install.never_signed {
                         if let Some(warning) = check_never_signed(instance, named)? {
-                            eprintln!(
+                            errln!(
                                 "Warning: could not check the --never-signed addresses: {warning}"
                             );
                         }
-                        eprintln!("Warning: {NEVER_SIGNED_RISK}");
+                        errln!("Warning: {NEVER_SIGNED_RISK}");
                     } else {
                         match first_start_warning(instance, &install) {
-                            Ok(Some(warning)) => eprintln!("{warning}"),
+                            Ok(Some(warning)) => errln!("{warning}"),
                             Ok(None) => {}
-                            Err(error) => eprintln!(
+                            Err(error) => errln!(
                                 "Warning: could not check for missing signing records: {error}"
                             ),
                         }
@@ -115,13 +116,16 @@ pub fn run(command: ServiceCommand) -> ExitCode {
                     install.dry_run,
                 )
                 .map_err(|error| error.to_string())?;
-                print!("{text}");
+                match install.dry_run {
+                    true => out!("{text}"),
+                    false => done!("{text}"),
+                }
                 Ok::<(), String>(())
             })
         }
         ServiceCommand::Uninstall(f) => super::on_instance(f.role, &f.instance, |instance| {
             uninstall_text(instance, f.role, manager(&f), f.out.as_deref())
-                .map(|text| print!("{text}"))
+                .map(|text| done!("{text}"))
         }),
     }
 }

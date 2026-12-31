@@ -1,6 +1,8 @@
 //! The `heartwood` binary: the command tree of [`heartwood_core::commands`], with the reference's
 //! colon spellings (`relay:run`) rewritten first.
 
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -12,8 +14,8 @@ fn main() -> ExitCode {
         Err(error) => {
             // clap writes its own help and error text, with its exit status.
             let status = u8::try_from(error.exit_code()).unwrap_or(2);
-            let _ = error.print();
-            ExitCode::from(status)
+            heartwood_cli::output::keep(error.print());
+            heartwood_cli::output::ended(ExitCode::from(status), 1)
         }
     }
 }

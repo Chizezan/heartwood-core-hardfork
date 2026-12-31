@@ -14,6 +14,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
 use heartwood_cli::instance::{InstanceFlags, resolve};
+use heartwood_cli::{errln, outln};
 use heartwood_crypto::Checkpoint;
 use heartwood_crypto::blocks::BlockId;
 use heartwood_crypto::managers::CHECKPOINT_FILE;
@@ -180,11 +181,11 @@ pub fn run(command: CheckpointCommand) -> ExitCode {
     });
     match answer {
         Ok((text, status)) => {
-            println!("{text}");
+            outln!("{text}");
             ExitCode::from(status)
         }
         Err(error) => {
-            eprintln!("{error}");
+            errln!("{error}");
             ExitCode::from(match command {
                 CheckpointCommand::Show(_) => 1,
                 CheckpointCommand::Verify(_) => 2,

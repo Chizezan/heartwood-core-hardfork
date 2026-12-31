@@ -3,8 +3,8 @@
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
-use heartwood_cli::Role;
 use heartwood_cli::instance::{InstanceFlags, resolve};
+use heartwood_cli::{Role, out};
 
 /// An `env` command.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -78,6 +78,6 @@ pub fn run(command: EnvCommand) -> ExitCode {
     crate::exit(
         instance
             .and_then(|i| act(&i).map_err(|e| e.to_string()))
-            .map(|text| print!("{text}")),
+            .map(|text| out!("{text}")),
     )
 }

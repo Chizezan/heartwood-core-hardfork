@@ -36,7 +36,6 @@ pub mod top;
 pub mod update;
 
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -47,6 +46,7 @@ use heartwood_cli::lifecycle::{already_stopped, restarted, started, stopped};
 use heartwood_cli::process::{RunningForger, Stopped};
 use heartwood_cli::seams::StatusRow;
 use heartwood_cli::{Instance, ProcessError, Role, process, process_table, systemctl};
+use heartwood_cli::{doneln, errln, out, outln};
 
 /// What `heartwood --help` says after the command list.
 const AFTER_HELP: &str = "\
@@ -372,14 +372,14 @@ fn verb_help(verb: &str) -> clap::Error {
 /// Say `line` on standard output unless `quiet`.
 pub(crate) fn say(quiet: bool, line: String) {
     if !quiet {
-        let _ = writeln!(std::io::stdout(), "{line}");
+        doneln!("{line}");
     }
 }
 
 /// `line` on standard error. As in [`say`], a terminal that closed (a lost connection) or a reader
 /// that ended is no error: a run that has stopped a role goes on to start it again.
 pub(crate) fn tell(line: String) {
-    let _ = writeln!(std::io::stderr(), "{line}");
+    errln!("{line}");
 }
 
 /// This program, which a supervisor runs as the node.
@@ -573,12 +573,12 @@ pub(crate) fn print_rows(rows: &[StatusRow], instances: &[Instance], json: bool)
     let given_up = instances.iter().filter_map(systemctl::given_up);
     match json {
         true => {
-            print!("{}", process_table::render_json(rows));
+            out!("{}", process_table::render_json(rows));
             given_up.for_each(tell);
         }
         false => {
-            print!("{}", process_table::render(rows));
-            given_up.for_each(|line| println!("{line}"));
+            out!("{}", process_table::render(rows));
+            given_up.for_each(|line| outln!("{line}"));
         }
     }
 }
@@ -700,7 +700,7 @@ pub(crate) fn manage(role: Role, command: Manage) -> ExitCode {
             refuse_held(role, i, "log")?;
             let follow = !log.no_follow;
             if !log.node {
-                let mut out = |line| println!("{line}");
+                let mut out = |line| outln!("{line}");
                 systemctl::log_through_unit(i, log.lines, log.error, follow, &mut out)?;
             }
             Ok(match log.node {
@@ -721,7 +721,7 @@ pub(crate) fn manage(role: Role, command: Manage) -> ExitCode {
 pub(crate) fn stub_node(role: Role, flags: &InstanceFlags) -> Option<ExitCode> {
     let stub = std::env::var_os("HEARTWOOD_TEST_STUB_NODE")?;
     if stub == "die" {
-        eprintln!("error: the stub node has no profile to run");
+        errln!("error: the stub node has no profile to run");
         return Some(ExitCode::FAILURE);
     }
     heartwood_cli::key::harden_process();
@@ -776,6 +776,16 @@ pub(crate) fn verbose_version() -> String {
 
 /// Run `command`; the process's exit status.
 pub fn run(command: Command) -> ExitCode {
+    // The status that says of these two that they gave no verdict.
+    let unwritten = match &command {
+        Command::Doctor(_) => doctor::CANNOT_RUN,
+        Command::Checkpoint(checkpoint::CheckpointCommand::Verify(_)) => 2,
+        _ => 1,
+    };
+    heartwood_cli::output::ended(run_command(command), unwritten)
+}
+
+fn run_command(command: Command) -> ExitCode {
     match command {
         Command::Relay(command) => relay::run(command),
         Command::All(command) => all::run(command),
@@ -800,10 +810,9 @@ pub fn run(command: Command) -> ExitCode {
         Command::Update(command) => update::run(*command),
         Command::Internal(command) => update::run_internal(command),
         Command::Version { verbose } => {
-            use std::io::Write;
             let details = verbose.then(verbose_version);
             let version = details.as_deref().unwrap_or(crate::VERSION);
-            let _ = writeln!(std::io::stdout().lock(), "{version}");
+            outln!("{version}");
             ExitCode::SUCCESS
         }
     }

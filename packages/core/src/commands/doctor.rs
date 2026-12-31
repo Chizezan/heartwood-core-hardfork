@@ -15,7 +15,7 @@
 //! fail). `--show-addresses` changes the text only: the JSON report always redacts addresses.
 
 use std::ffi::OsString;
-use std::io::{IsTerminal, Write};
+use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -223,7 +223,7 @@ pub fn run(line: DoctorLine) -> ExitCode {
     let doctor = match parse(&line.args) {
         Ok(doctor) => doctor,
         Err(error) => {
-            let _ = error.print();
+            heartwood_cli::output::keep(error.print());
             let code = if error.use_stderr() { CANNOT_RUN } else { 0 };
             return ExitCode::from(code);
         }
@@ -239,7 +239,7 @@ pub fn run(line: DoctorLine) -> ExitCode {
 /// Write `text` to standard output; a closed output (a pipe whose reader left) is not an error of
 /// the doctor's.
 fn out(text: &str) {
-    let _ = std::io::stdout().lock().write_all(text.as_bytes());
+    heartwood_cli::out!("{text}");
 }
 
 /// The message of `error` on standard error, and exit code 3.
@@ -380,7 +380,8 @@ fn serve(flags: &InstanceFlags) -> ExitCode {
     let world = HostWorld::new(&scope, &node);
     let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
     match mcp::serve(input, output, &world, &scope) {
-        Ok(()) => ExitCode::SUCCESS,
+        // A client that no longer reads has ended the session, as one that ends the input.
+        Ok(()) | Err(mcp::McpError::Io(ErrorKind::BrokenPipe)) => ExitCode::SUCCESS,
         Err(error) => cannot_run(error),
     }
 }
