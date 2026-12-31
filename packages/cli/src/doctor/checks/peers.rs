@@ -15,9 +15,10 @@ use crate::doctor::view::{Reason, Source, Unknown, View};
 /// How many blocks off the peers' median a relay may be and still pass.
 const TOLERANCE: i64 = 2;
 /// How old the peers' heights in a relay's answer may be, in seconds: the relay lists each peer
-/// at the height of its last answer to the relay's ping, and the answer carries no time. A
-/// healthy relay is ahead of their median by the blocks made since then.
-const PEER_HEIGHT_AGE_S: u32 = 60;
+/// at the height of its last answer to the relay's ping, and the answer carries no time. The relay
+/// looks every 30 s and passes over a peer that answered less than 120 s ago, so a height can be
+/// 150 s old. A healthy relay is ahead of their median by the blocks made since then.
+const PEER_HEIGHT_AGE_S: u32 = 150;
 /// The fewest public peers the diversity rule judges.
 const DIVERSITY_MIN: usize = 4;
 

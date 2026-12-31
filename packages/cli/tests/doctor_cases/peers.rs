@@ -191,28 +191,30 @@ pub fn cases() -> Vec<Case> {
         height("height: 2 behind", at(102, 100), Status::Pass, "close"),
         height("height: 2 ahead", at(98, 100), Status::Pass, "close"),
         height("height: 3 behind", at(103, 100), Status::Warn, "behind"),
-        // The peers' heights are up to a minute old: a relay ahead of their median by 2 blocks
-        // and a minute of blocks (8 blocks of 8 s, the configuration's block time) is level.
+        // The peers' heights are up to 150 s old: a relay ahead of their median by 2 blocks and
+        // 150 s of blocks (19 blocks of 8 s, the configuration's block time) is level.
         height("height: 3 ahead", at(97, 100), Status::Pass, "close"),
         height("height: 7 ahead", at(93, 100), Status::Pass, "close"),
         height("height: 10 ahead", at(90, 100), Status::Pass, "close"),
-        height("height: 11 ahead", at(89, 100), Status::Warn, "ahead"),
+        height("height: 14 ahead", at(86, 100), Status::Pass, "close"),
+        height("height: 21 ahead", at(79, 100), Status::Pass, "close"),
+        height("height: 22 ahead", at(78, 100), Status::Warn, "ahead"),
         height(
-            "height: 3 behind, a minute old",
+            "height: 3 behind, 150 s old",
             at(103, 100),
             Status::Warn,
             "behind",
         ),
-        // The API's block time in force at the tip wins: a minute of 20 s blocks is 3 blocks.
+        // The API's block time in force at the tip wins: 150 s of 20 s blocks is 8 blocks.
         height(
-            "height: 5 ahead, 20 s",
-            at_timed(95, 100, 20),
+            "height: 10 ahead, 20 s",
+            at_timed(90, 100, 20),
             Status::Pass,
             "close",
         ),
         height(
-            "height: 6 ahead, 20 s",
-            at_timed(94, 100, 20),
+            "height: 11 ahead, 20 s",
+            at_timed(89, 100, 20),
             Status::Warn,
             "ahead",
         ),
