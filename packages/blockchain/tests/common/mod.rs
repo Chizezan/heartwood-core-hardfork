@@ -32,15 +32,18 @@ use heartwood_crypto::transactions::{
     MemberKey, Transaction, TxRules, UnsignedTransaction, public_key_of,
 };
 use heartwood_crypto::{Milestones, Params};
-use heartwood_database::Settings;
+use heartwood_database::{ChainRead, ChainWrite, Settings, UndoRow};
 use heartwood_primitives::mldsa::{AfterAccept, CrossCheckPolicy, MlDsaSeed, Sampling, selftest};
 use heartwood_primitives::signing::sign;
 use heartwood_primitives::{
     Address, Amount, AnySecretKey, ChainIdentity, Hrp, KeyRole, SigningContext, SigningScope,
     SigningTag,
 };
+use heartwood_state::accounts::AccountRepository;
 use heartwood_state::economics::{EconomicsRules, block_economics};
+use heartwood_state::persist::{StoreForms, decode_block_undo, encode_block_undo};
 use heartwood_state::round_state::{RewardRules, reward_for};
+use heartwood_state::undo::UndoLog;
 use heartwood_state::{ApplyContext, State};
 use heartwood_transactions::handlers::transaction::fee_floor;
 use heartwood_transactions::pool_query::tx_rules;
@@ -619,6 +622,33 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Make the stored undo record of the block at `height` weigh about `weight` bytes more: images of
+/// accounts that do not exist, which the block did not touch, so that a revert with the record gives
+/// the same state as before.
+pub fn swell_undo(store: &mut ChainStore, net: &Net, height: u32, weight: usize) {
+    let row = store.database().undo(height).expect("a read");
+    let forms = StoreForms::of(&net.milestones).expect("the forms");
+    let mut undo = decode_block_undo(&row.expect("a record").record, height, &forms).expect("read");
+    let mut log = UndoLog::new();
+    for n in 0..1_024_u32 {
+        let mut address = [0xEE; 32];
+        address[..4].copy_from_slice(&n.to_be_bytes());
+        log.capture_account(&AccountRepository::new(), &Address::from_bytes(address));
+    }
+    let logs = weight.div_ceil(log.approx_bytes());
+    undo.transactions.extend(vec![log; logs]);
+    let record = encode_block_undo(&undo).expect("a record");
+    put_undo(store, height, record);
+}
+
+/// Replace the stored undo record of the block at `height` by `record`.
+pub fn put_undo(store: &mut ChainStore, height: u32, record: Vec<u8>) {
+    let mut chunk = store.database_mut().begin().expect("a chunk");
+    let row = UndoRow { height, record };
+    chunk.put_undo(&row).expect("the record's row");
+    chunk.commit().expect("the chunk");
 }
 
 /// The validators that produced a block in the state's current round, as a set.

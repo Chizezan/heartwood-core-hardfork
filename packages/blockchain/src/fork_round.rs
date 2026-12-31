@@ -167,6 +167,18 @@ impl Records for Database {
     }
 }
 
+/// The stored undo record of the block at `height`, whose round is `round`, when there is one that
+/// reads.
+pub(crate) fn stored_undo(
+    database: &Database,
+    milestones: &Milestones,
+    height: u32,
+    round: u32,
+) -> Option<BlockUndo> {
+    let forms = database.store_forms(milestones).ok()?;
+    database.undo_of(height, round, &forms).ok()?
+}
+
 /// The answers kept, when a copy was last made and how long the next one is held back.
 #[derive(Debug)]
 pub struct RoundsKept {

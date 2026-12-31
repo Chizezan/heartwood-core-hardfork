@@ -344,7 +344,7 @@ fn restore_as(
     let steps = Steps::start(every, |step, seconds| {
         heartwood_kernel::info!("Restoring the stored chain: {step}, {seconds} s so far");
     });
-    let restored = restore_state(store, rules, pinned, genesis_bytes, &steps)?;
+    let restored = restore_state(store, rules, pinned, genesis_bytes, read, &steps)?;
     steps.at(Some("checking the recovery records"));
     recovery_start::check_install(store.database(), rules, &restored.state)?;
     drop(steps);
@@ -467,6 +467,7 @@ fn restore_state(
     rules: &impl ChainRules,
     pinned: &PinnedGenesis,
     genesis_bytes: &[u8],
+    read: Read,
     steps: &Steps,
 ) -> Result<Restored, StartError> {
     check_pin(rules, pinned, genesis_bytes)?;
@@ -554,7 +555,7 @@ fn restore_state(
             genesis_tip_book(tip, state.rules().map(|part| part.penalties()))
                 .map_err(|error| StartError::Store(StoreError::Records(error)))?;
             steps.at(Some("putting back the undo records"));
-            match put_back_undo(store.database(), &mut state, tip, &forms) {
+            match put_back_undo(store.database(), &mut state, tip, &forms, read) {
                 Ok(()) => Ok(Restored {
                     state,
                     path: RestorePath::FromRecords,
@@ -668,12 +669,16 @@ fn genesis_tip_book(tip: u32, book: Option<&PenaltyBook>) -> Result<(), PersistE
 /// contiguous and names the stored blocks, each read with the lift of its own height. A record
 /// that is missing or names another block ends the run: a revert that needs an older one is then
 /// refused until the state is replayed. A record of a stored block that does not read is the
-/// reason to replay: the replay writes every undo record again.
+/// reason to replay: the replay writes every undo record again. Only the newest records that take
+/// no more than the journal's bytes together stay in memory, the newest whatever its size, as
+/// [`heartwood_state::journal::Journal::push`] keeps it. The older ones are read one at a time for
+/// that check alone (the node's own read, a moment later, leaves them out) and stay in the store.
 fn put_back_undo(
     database: &Database,
     state: &mut State,
     tip: u32,
     forms: &StoreForms,
+    read: Read,
 ) -> Result<(), ReplayReason> {
     let forms = &layered(database, forms)?;
     let Ok(Some((low, high))) = database.undo_window() else {
@@ -685,6 +690,7 @@ fn put_back_undo(
     let limit = u32::try_from(state.journal().limit()).unwrap_or(u32::MAX);
     let from = low.max(tip.saturating_sub(limit.saturating_sub(1))).max(2);
     let mut loaded = Vec::new();
+    let (mut held, mut left) = (0_usize, 0_u32);
     // The round of the block whose record is read: the state's at the tip, then the round each
     // record holds, the one before its block.
     let mut block_round = state.round().number();
@@ -702,7 +708,26 @@ fn put_back_undo(
         if database.block_id_at(height).ok().flatten() != Some(*undo.block.as_bytes()) {
             break;
         }
-        loaded.push((height, undo));
+        // The bytes a record read back takes: twice its stored length, for its keys and votes, and
+        // one and a half times the weight the journal gives it, for the maps they lie in. That
+        // weight alone leaves out the keys, which a running node's records share with the state.
+        let weight = undo.approx_bytes();
+        held = held
+            .saturating_add(row.record.len().saturating_mul(2))
+            .saturating_add(weight.saturating_add(weight / 2));
+        if held <= state.journal().budget() || loaded.is_empty() {
+            loaded.push((height, undo));
+        } else if read == Read::Start {
+            left = left.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    if left > 0 {
+        heartwood_kernel::info!(
+            "Restoring the stored chain: the undo records of the newest {} blocks are in memory; the {left} older ones stay in the store and are read when they are needed",
+            loaded.len()
+        );
     }
     for (height, undo) in loaded.into_iter().rev() {
         if state.push_undo(height, undo).is_err() {

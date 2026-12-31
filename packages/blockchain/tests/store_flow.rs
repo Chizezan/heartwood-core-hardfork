@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{Knobs, LATE, Limits, Net, Scratch};
+use common::{Knobs, LATE, Limits, Net, Scratch, put_undo, swell_undo};
 use heartwood_blockchain::{
     ChainRules, ChainStore, PinnedGenesis, Processed, ReplayReason, RestorePath, Restored,
     RollbackRefusal, StartError, StoreError, restore, rollback,
@@ -16,7 +16,8 @@ use heartwood_blockchain::{
 use heartwood_database::{ChainRead, ChainWrite};
 use heartwood_kernel::log::__private::tracing;
 use heartwood_state::State;
-use heartwood_state::persist::export_records;
+use heartwood_state::journal::JOURNAL_BYTES;
+use heartwood_state::persist::{encode_block_undo, export_records};
 
 fn start(net: &Net, scratch: &Scratch) -> (ChainStore, Restored) {
     let mut store = scratch.open();
@@ -313,6 +314,94 @@ fn a_start_says_that_it_restores_the_stored_chain_and_how_it_got_the_state() {
         lines[1].starts_with("Restored the stored chain (height 9) from its saved state in "),
         "{lines:?}"
     );
+}
+
+/// A store of ordinary records: the start puts every record back in memory, each the one stored.
+#[test]
+fn a_start_puts_back_every_undo_record_of_ordinary_blocks_and_says_nothing_of_it() {
+    let net = Net::new(3, 4, Limits::default());
+    let scratch = Scratch::new("undo-ordinary");
+    let (mut store, first) = start(&net, &scratch);
+    let mut state = first.state;
+    for n in 0..9 {
+        step(&net, &mut store, &mut state, n, 0);
+    }
+    drop(store);
+    assert_eq!(start_lines(&net, &scratch).len(), 2);
+    let (store, restored) = start(&net, &scratch);
+    assert_eq!(restored.state.journal().len(), 9);
+    for height in 2..=10 {
+        let held = restored.state.undo_at(height).expect("a record in memory");
+        let stored = store.database().undo(height).unwrap().expect("a record");
+        assert_eq!(encode_block_undo(held).unwrap(), stored.record, "{height}");
+    }
+}
+
+/// The start keeps undo records in memory, the newest first, only as far as the journal's bytes go,
+/// and says so in one line. A record below that is read all the same: one that does not read is a
+/// reason to replay, as ever.
+#[test]
+fn a_start_keeps_undo_records_only_as_far_as_the_journals_bytes_go_and_checks_the_older_ones() {
+    let net = Net::new(3, 4, Limits::default());
+    let scratch = Scratch::new("undo-cut");
+    let (mut store, first) = start(&net, &scratch);
+    let mut state = first.state;
+    for n in 0..9 {
+        step(&net, &mut store, &mut state, n, 0);
+    }
+    for height in [5, 7] {
+        swell_undo(&mut store, &net, height, JOURNAL_BYTES / 2);
+    }
+    drop(store);
+
+    let lines = start_lines(&net, &scratch);
+    let (mut store, restored) = start(&net, &scratch);
+    assert_eq!(restored.path, RestorePath::FromRecords);
+    assert_eq!(restored.reason, None);
+    assert_eq!(restored.state, state);
+    let held: Vec<u32> = (2..=10)
+        .filter(|height| restored.state.undo_at(*height).is_some())
+        .collect();
+    assert_eq!(held, [6, 7, 8, 9, 10]);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(
+        lines[1],
+        "Restoring the stored chain: the undo records of the newest 5 blocks are in memory; the 4 \
+         older ones stay in the store and are read when they are needed"
+    );
+
+    put_undo(&mut store, 3, vec![0xFF; 40]);
+    drop(store);
+    let (_store, replayed) = start(&net, &scratch);
+    assert_eq!(replayed.path, RestorePath::Replayed);
+    assert!(
+        matches!(&replayed.reason, Some(ReplayReason::RecordsRejected(text)) if text.contains("the undo record of height 3 does not read")),
+        "{:?}",
+        replayed.reason
+    );
+    assert_eq!(replayed.state, state);
+    assert_eq!(replayed.state.journal().len(), 9);
+}
+
+/// The newest record is put back whatever its size, as a running node keeps it.
+#[test]
+fn a_start_puts_the_newest_undo_record_back_when_it_alone_is_above_the_journals_bytes() {
+    let net = Net::new(3, 4, Limits::default());
+    let scratch = Scratch::new("undo-newest");
+    let (mut store, first) = start(&net, &scratch);
+    let mut state = first.state;
+    for n in 0..3 {
+        step(&net, &mut store, &mut state, n, 0);
+    }
+    state.revert_last_block().expect("a revert");
+    swell_undo(&mut store, &net, 4, JOURNAL_BYTES * 11 / 10);
+    drop(store);
+    let (_store, restored) = start(&net, &scratch);
+    let mut restored = restored.state;
+    assert_eq!(restored.newest_undo().map(|(height, _)| height), Some(4));
+    assert_eq!(restored.journal().len(), 1);
+    restored.revert_last_block().expect("a revert");
+    assert_eq!(restored, state);
 }
 
 #[test]

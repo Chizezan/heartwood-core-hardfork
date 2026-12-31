@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Waker};
 use std::time::Duration;
 
-use common::{Knobs, Limits, Net, Scratch};
+use common::{Knobs, Limits, Net, Scratch, swell_undo};
 use heartwood_blockchain::{
     BlockProcess, BlockProcessor, BlockSink, ChainRules, ChainStore, ConservationStop,
     IncomingBlock, Node, NodeConfig, NodeError, NodeEvent, NodeFatal, NodeHandle, NodeListener,
@@ -32,6 +32,7 @@ use heartwood_pool::{
 };
 use heartwood_primitives::mldsa::MlDsaSeed;
 use heartwood_primitives::{AnySecretKey, KeyRole};
+use heartwood_state::journal::JOURNAL_BYTES;
 use heartwood_state::{ApplyContext, State};
 
 /// The rules of a network, shared between the test (which builds blocks) and the node thread.
@@ -564,6 +565,47 @@ fn removing_blocks_takes_them_back_in_the_state_the_store_and_the_view() {
     )
     .expect("a start");
     assert_eq!(restored.state, states[3]);
+}
+
+/// The state a start reads back from the fixture's store.
+fn read_back(fixture: &Fixture, store: &mut ChainStore) -> State {
+    let net = &fixture.net;
+    let restored = restore(store, &**net, &net.pinned, &net.genesis.bytes).expect("a start");
+    assert_eq!(restored.path, RestorePath::FromRecords);
+    restored.state
+}
+
+/// A start that left older undo records in the store: a removal that goes below the ones in memory
+/// reads them there and lands on the same state as ever, in memory and in the store.
+#[test]
+fn a_removal_below_the_undo_records_a_start_put_back_reads_the_older_ones_from_the_store() {
+    let fixture = Fixture::new("remove-past-cut");
+    let (blocks, states) = fixture.chain(7);
+    let node = fixture.spawn();
+    feed(&node.handle(), &blocks);
+    wait_height(&node.handle(), 8);
+    node.stop().expect("a clean stop");
+    let mut store = fixture.scratch.open();
+    swell_undo(&mut store, &fixture.net, 5, JOURNAL_BYTES * 11 / 10);
+    let cut = read_back(&fixture, &mut store);
+    assert!(cut.undo_at(6).is_some() && cut.undo_at(5).is_none() && cut.undo_at(4).is_none());
+    drop(store);
+
+    let node = fixture.spawn();
+    assert_eq!(node.restore_path(), RestorePath::FromRecords);
+    let handle = node.handle();
+    assert_eq!(handle.remove_blocks_blocking(5), Ok(5));
+    let status = handle.status().expect("a status");
+    assert_eq!((status.height, status.id), (3, states[2].tip().id));
+    node.stop().expect("a clean stop");
+    let mut store = fixture.scratch.open();
+    let back = read_back(&fixture, &mut store);
+    assert_eq!(back, states[2]);
+    let digest = |state: &State| heartwood_state::digest::csd2(state).expect("a digest");
+    assert_eq!(
+        digest(&back).height_digest,
+        digest(&states[2]).height_digest
+    );
 }
 
 #[test]

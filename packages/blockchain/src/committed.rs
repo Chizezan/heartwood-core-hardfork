@@ -47,6 +47,7 @@ use heartwood_state::refusal::Refusal;
 use heartwood_state::round_keys::{RoundKeyTable, SeatedKey};
 use heartwood_state::round_state::{RoundState, plan_round, round_of, starts_round};
 use heartwood_state::slot_rounds::RoundRules;
+use heartwood_state::undo::BlockUndo;
 use heartwood_state::validators::{ValidatorSet, ValidatorStatus};
 use heartwood_state::{State, StateError};
 use heartwood_transactions::pool_query::VoteProduction;
@@ -217,6 +218,15 @@ fn no_ids(_: u32) -> Result<Option<[u8; 32]>, String> {
     Err("the caller gave no ids of the chain".to_owned())
 }
 
+/// A reader of the stored undo record of the block at a height, whose round is the second number,
+/// for the records the state's journal does not hold (`None`: there is none that reads).
+pub(crate) type UndoReader<'a> = &'a dyn Fn(u32, u32) -> Option<BlockUndo>;
+
+/// The reader of a caller that has only the records of the state's journal.
+pub(crate) fn no_undo(_: u32, _: u32) -> Option<BlockUndo> {
+    None
+}
+
 /// An `EVIDENCE` the node's evidence observer offered and its pool took: its number, its id and its
 /// bytes.
 pub type EvidenceNews = (u64, [u8; 32], Arc<Vec<u8>>);
@@ -363,15 +373,25 @@ impl Committed {
         blocks: Vec<Arc<StoredBlock>>,
         ids: IdReader<'_>,
     ) -> Result<Committed, StateError> {
+        Committed::from_state_with(state, milestones, blocks, (ids, &no_undo))
+    }
+
+    /// [`Committed::from_state_at`] with the reader of the stored undo records.
+    pub(crate) fn from_state_with(
+        state: &State,
+        milestones: &Milestones,
+        blocks: Vec<Arc<StoredBlock>>,
+        (ids, stored): (IdReader<'_>, UndoReader<'_>),
+    ) -> Result<Committed, StateError> {
         let validators = Arc::new(state.ledger().validators().clone());
         let mut committed = Committed::started(state, validators, None);
         committed.plan(state, milestones, ids)?;
         committed.record_key_table(state, milestones, false);
-        if let Some((round, table, keys)) = previous_key_table(state, milestones) {
+        if let Some((round, table, keys)) = previous_key_table(state, milestones, stored) {
             committed.key_tables.insert(0, (round, Arc::new(table)));
             committed.registered_keys.insert(0, (round, keys));
         }
-        committed.record_ranking(state, milestones);
+        committed.record_ranking(state, milestones, stored);
         committed.push_blocks(blocks);
         Ok(committed)
     }
@@ -408,12 +428,12 @@ impl Committed {
             blocks,
             validators_changed,
             taken,
-            &mut no_ids,
+            (&mut no_ids, &no_undo),
         )
     }
 
-    /// As [`Committed::advance_with`], each table taken with its round-start ranking, with `ids`
-    /// as for [`Committed::from_state_at`].
+    /// As [`Committed::advance_with`], each table taken with its round-start ranking, with the
+    /// readers of [`Committed::from_state_with`].
     pub(crate) fn advance_taken(
         &self,
         state: &State,
@@ -421,7 +441,7 @@ impl Committed {
         blocks: Vec<Arc<StoredBlock>>,
         validators_changed: bool,
         taken: Vec<Snapshot>,
-        ids: IdReader<'_>,
+        (ids, stored): (IdReader<'_>, UndoReader<'_>),
     ) -> Result<Committed, StateError> {
         let validators = if validators_changed {
             Arc::new(state.ledger().validators().clone())
@@ -434,7 +454,7 @@ impl Committed {
         let extends =
             (blocks.first()).is_some_and(|b| b.block.previous_block == *self.tip.id.as_bytes());
         next.record_key_table(state, milestones, extends);
-        next.record_rankings(state, milestones, taken);
+        next.record_rankings(state, milestones, taken, stored);
         next.plan(state, milestones, ids)?;
         next.drop_above(state.tip().height);
         next.push_blocks(blocks);
@@ -655,7 +675,13 @@ impl Committed {
 
     /// Keep the tables of the rounds up to the state's, the ones just `taken` replacing those of
     /// their rounds, and make one from the state when the state's round has none.
-    fn record_rankings(&mut self, state: &State, milestones: &Milestones, taken: Vec<Snapshot>) {
+    fn record_rankings(
+        &mut self,
+        state: &State,
+        milestones: &Milestones,
+        taken: Vec<Snapshot>,
+        stored: UndoReader<'_>,
+    ) {
         let current = state.round().number();
         // A revert can bring an earlier round back: tables of later rounds are dropped, the
         // earlier round's own table stays (its snapshot did not change).
@@ -673,7 +699,7 @@ impl Committed {
         self.start_rankings.drain(..excess);
         let whole = self.start_ranking().is_some() || state.rules().is_none();
         if (self.ranking().is_none() || !whole) && self.ranking_tried != current {
-            self.record_ranking(state, milestones);
+            self.record_ranking(state, milestones, stored);
         }
     }
 
@@ -681,10 +707,10 @@ impl Committed {
     /// snapshot. A state that cannot be ranked (the milestone sets no seats, the ledger fails its
     /// own invariants) or whose records do not reach that block leaves the view with no table for
     /// the round.
-    fn record_ranking(&mut self, state: &State, milestones: &Milestones) {
+    fn record_ranking(&mut self, state: &State, milestones: &Milestones, stored: UndoReader<'_>) {
         let number = state.round().number();
         self.ranking_tried = number;
-        if let Some(snapshot) = snapshot_table(state, milestones) {
+        if let Some(snapshot) = snapshot_table(state, milestones, stored) {
             self.put_ranking(number, snapshot, true);
         }
     }
@@ -812,17 +838,35 @@ fn order_of(round: &RoundState) -> (u32, Arc<[[u8; 32]]>) {
     (round.number(), Arc::from(order))
 }
 
+/// Give `back`, a copy of `state` without its journal on its way down, the undo record of its tip:
+/// the journal's of `state`, else the one `stored` reads. A copy holds one record at a time so.
+fn put_back(back: &mut State, state: &State, stored: UndoReader<'_>) -> Option<()> {
+    let height = back.height();
+    if height <= 1 {
+        return Some(());
+    }
+    let undo = match state.undo_at(height) {
+        Some(held) => held.clone(),
+        None => stored(height, back.round().number())?,
+    };
+    back.push_undo(height, undo).ok()
+}
+
 /// The ranking table of the round `state` is in, taken at the block that took the round's
 /// snapshot: the last block of the round before it, or the genesis block for the first round.
 /// A state that stands at that block is ranked as it is; any other is copied and taken back
 /// through its undo records to that block, and `None` when they do not reach it. Under rounds by
 /// slot the round-start ranking is made from the same state.
-pub(crate) fn snapshot_table(state: &State, milestones: &Milestones) -> Option<Snapshot> {
+pub(crate) fn snapshot_table(
+    state: &State,
+    milestones: &Milestones,
+    stored: UndoReader<'_>,
+) -> Option<Snapshot> {
     let number = state.round().number();
     if let Ok(rules) = round_rules(milestones, state.height().saturating_add(1))
         && let Some(origin) = rules.scheme().origin()
     {
-        return snapshot_table_by_slot(state, milestones, origin.round);
+        return snapshot_table_by_slot(state, milestones, origin.round, stored);
     }
     if at_round_start(state) {
         return rank_table(
@@ -833,10 +877,11 @@ pub(crate) fn snapshot_table(state: &State, milestones: &Milestones) -> Option<S
         .ok()
         .map(|table| (table, None));
     }
-    let mut back = state.clone();
+    let mut back = state.clone_without_journal();
+    put_back(&mut back, state, stored)?;
     while !at_round_start(&back) {
-        back.newest_undo()?;
         back.revert_last_block().ok()?;
+        put_back(&mut back, state, stored)?;
     }
     if back.round().number() != number {
         return None;
@@ -858,6 +903,7 @@ pub(crate) fn snapshot_table(state: &State, milestones: &Milestones) -> Option<S
 fn previous_key_table(
     state: &State,
     milestones: &Milestones,
+    stored: UndoReader<'_>,
 ) -> Option<(u32, RoundKeyTable, Arc<RoundKeyTable>)> {
     let rules = round_rules(milestones, state.height().saturating_add(1)).ok()?;
     let origin = rules.scheme().origin()?;
@@ -865,9 +911,9 @@ fn previous_key_table(
     if number == origin.round {
         return None;
     }
-    let mut back = state.clone();
+    let mut back = state.clone_without_journal();
     while back.round().number() >= number {
-        back.newest_undo()?;
+        put_back(&mut back, state, stored)?;
         back.revert_last_block().ok()?;
     }
     let number = back.round().number();
@@ -894,15 +940,17 @@ fn snapshot_table_by_slot(
     state: &State,
     milestones: &Milestones,
     origin_round: u32,
+    stored: UndoReader<'_>,
 ) -> Option<Snapshot> {
     let number = state.round().number();
-    let mut back = state.clone();
+    let mut back = state.clone_without_journal();
     let mut recovery = false;
     while if number == origin_round {
         back.height() > 1
     } else {
         back.round().number() >= number
     } {
+        put_back(&mut back, state, stored)?;
         let (_, undo) = back.newest_undo()?;
         recovery = undo.tally.as_ref().is_some_and(|part| part.is_reanchor());
         back.revert_last_block().ok()?;

@@ -36,7 +36,7 @@ use crate::events::{CommitObserver, NoListener, NoObserver, NodeListener};
 use crate::evidence_observer::Observer;
 use crate::finality_anchor::{self, Standing};
 use crate::fork_choice::{BranchOffer, Choice, Floor, ReceiptFlags, SwitchOutcome, TipClaim};
-use crate::fork_round::{Asker, RoundAfter, RoundAfterError, RoundsKept};
+use crate::fork_round::{Asker, RoundAfter, RoundAfterError, RoundsKept, stored_undo};
 use crate::genesis::PinnedGenesis;
 use crate::inbox::{Own, PoolFound, PoolQuery, PoolWork, Shared};
 use crate::pool_steps::PoolSteps;
@@ -672,7 +672,9 @@ impl Node {
         let rows = recent_blocks(store.database(), state.height())
             .map_err(|error| StartError::Store(StoreError::from(error)))?;
         let ids = &mut |at| (store.database().block_id_at(at)).map_err(|error| error.to_string());
-        let committed = Committed::from_state_at(&state, config.rules.milestones(), rows, ids)
+        let milestones = config.rules.milestones();
+        let stored = &|at, round| stored_undo(store.database(), milestones, at, round);
+        let committed = Committed::from_state_with(&state, milestones, rows, (ids, stored))
             .map_err(|error| StartError::Store(StoreError::from(error)))?;
 
         let online = parts.online;
