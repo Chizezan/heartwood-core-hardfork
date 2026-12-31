@@ -108,6 +108,7 @@
 - An indexer whose index cannot be read or written for a moment (a full disk, an I/O error, a locked file) ends with an error, and its supervisor or service manager starts it again. Before, it stopped following until somebody restarted it, while `heartwood status` still showed it online. You will see such restarts now. An indexer that refuses a block, or whose index does not fit its chain, still halts and goes on serving its history.
 - An indexer that cannot read a block id at its start, or cannot take its own copy of the chain back, ends with the error. Before, a failed read counted as another block, and the indexer went back and fetched blocks again that it already had.
 - An indexer answers a relay that asks it for transactions or offers it some: it holds none and takes none. Before, it answered with an internal error and ended the connection, again and again.
+- A validator that signed a block while its host's clock was ahead can forge again after `heartwood forger confirm-record`, once that block's slot has passed. Before, the forger could refuse for days after the confirmation. The command now says when the slot is still ahead, and until when.
 
 ## v0.2.3-testnet.1
 
