@@ -70,6 +70,9 @@
 - The two messages about a release checkpoint that the stored chain does not hold name the whole way back: stop the node, move `<data>/database` aside, delete `<data>/finality-anchor.json` and `<data>/finality-anchor.owed`, keep the forger's signing record, start again. They also say when a rollback is enough. Before, a relay that followed the message stood still at its old finality anchor (#323).
 - A damaged chain store, index or `pool.sqlite` is reported with what to do: check the disk first, then the steps for that file. Before, the node ended with only `database disk image is malformed` (#350).
 - A node whose `blockchain.db`, or the `-wal` or `-shm` file beside it, can be read but not written refuses to start and names the files. Before, it started, served, and stopped at the next block, again and again (#380).
+- A check of a peer that got no answer no longer ends a connection made after the one it was on, so that the node reaches a healthy peer again sooner.
+- A peer whose chain conflicts with finality is no longer banned for a short time when its connection is closed at the end of the minute, as the wire specification says.
+- A peer is no longer banned for a short time when the node closes its connection because the protocol changed.
 
 ## v0.2.3-testnet.1
 
