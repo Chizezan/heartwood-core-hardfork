@@ -21,11 +21,13 @@ use std::io::{self, Cursor};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpSocket, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
+use tokio::time::sleep;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::{Response, generate_request};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -309,6 +311,9 @@ fn close(payload: &[u8]) -> Received {
     }
 }
 
+/// How long the frames still queued may take once the writer is dropped, as on the server's side: a
+/// peer that stops reading holds no block after its session.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// How much of a frame's shared payload is copied and masked at a time.
 const PIECE: usize = 64 * 1024;
 
@@ -352,17 +357,20 @@ fn push_masked(frame: &mut Vec<u8>, bytes: &[u8], mask: [u8; 4]) {
 
 /// The sending side of a connection: frames are masked and queued to a task that writes them in
 /// order, so a sender never waits for the network. Dropping the writer ends the connection's
-/// writes after the queued frames.
+/// writes after the queued frames, or 30 s later.
 #[derive(Debug)]
 pub struct Writer {
     queue: mpsc::UnboundedSender<Queued>,
+    /// Dropped with the writer: the time for the queued frames then begins.
+    _open: oneshot::Sender<()>,
     task: AbortHandle,
 }
 
 impl Writer {
     fn spawn(mut half: WriteHalf<Box<dyn Stream>>) -> Writer {
         let (queue, mut frames) = mpsc::unbounded_channel::<Queued>();
-        let task = tokio::spawn(async move {
+        let (open, dropped) = oneshot::channel();
+        let writes = async move {
             while let Some(frame) = frames.recv().await {
                 // Flushed: the TLS stream keeps what a full socket did not take until its next
                 // write or a flush, so the end of the last frame would wait for the next one.
@@ -371,9 +379,20 @@ impl Writer {
                 }
             }
             let _ = half.shutdown().await;
+        };
+        let task = tokio::spawn(async move {
+            let late = async {
+                let _ = dropped.await;
+                sleep(DRAIN_TIMEOUT).await;
+            };
+            tokio::select! { () = writes => {}, () = late => {} }
         });
         let task = task.abort_handle();
-        Writer { queue, task }
+        Writer {
+            queue,
+            _open: open,
+            task,
+        }
     }
 
     /// Send `bytes` as one binary frame.

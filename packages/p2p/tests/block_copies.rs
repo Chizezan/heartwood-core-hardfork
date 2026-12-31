@@ -1,7 +1,8 @@
 //! What a node holds while it posts one large block to many peers: one encoded request for all of
 //! them, and a small amount for each. The peers are real servers' readers over the TLS profile on
-//! in-memory pipes, so nothing is held in a kernel buffer the counts cannot see. They read slowly
-//! or end the connection in the middle of the block; at the end of each everything is given back.
+//! in-memory pipes, so nothing is held in a kernel buffer the counts cannot see. They read slowly,
+//! never answer, or end the connection in the middle of the block; at the end of each everything is
+//! given back.
 //!
 //! The readings are the live bytes at the process's allocator (`leak_support`), so the tests of this
 //! file run one after the other, and no other test is in it.
@@ -285,6 +286,22 @@ async fn a_block_for_many_slow_peers_is_held_once() {
     sleep(Duration::from_millis(1)).await;
     let left = above(held().bytes, before);
     assert!(left <= LEFT, "{left} bytes are left after the answers");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_block_for_peers_that_never_answer_is_given_back() {
+    let _alone = ALONE.lock().await;
+    let blocks = blocks();
+    let (dial, _peers) = dial(Then::Wait, blocks.clone());
+    let monitor = node(dial, &blocks).await;
+    let (before, broadcast) = posted(&monitor, &blocks[1]).await;
+    let started = Instant::now();
+    broadcast.await.unwrap();
+    assert!(started.elapsed() <= LIMIT, "{:?}", started.elapsed());
+    // The peers did not ping either: the node ends the sessions 20 s after their last message.
+    sleep(Duration::from_secs(60)).await;
+    let left = above(held().bytes, before);
+    assert!(left <= LEFT, "{left} bytes are left after the sessions");
 }
 
 #[tokio::test(start_paused = true)]
