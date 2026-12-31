@@ -777,6 +777,8 @@ impl Shared {
             return false;
         };
         evicted.insert(victim);
+        // The place alone ends the socket: its close bans nobody, whatever it had done by now.
+        self.ban_hammer.refused(victim);
         sessions
             .get(&victim)
             .is_some_and(|(_, orders)| orders.send(Control::Destroy).is_ok())

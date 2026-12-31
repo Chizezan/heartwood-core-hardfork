@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use heartwood_p2p::node_services::QueueState;
+use heartwood_p2p::server::ServerOptions;
 use heartwood_p2p::server::session::SessionEnd;
 use heartwood_p2p::testing::server::StubAnswer;
 use heartwood_p2p_wire::RouteId;
@@ -522,6 +523,24 @@ async fn a_peer_that_gives_up_a_message_the_node_does_not_read_is_not_banned() {
     sleep(ms(90_000)).await;
     assert!(closed(&bench, peer(2)));
     blameless(&bench, [peer(2)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_the_node_does_not_read_can_be_closed_to_make_room_and_is_not_banned() {
+    let bench = Bench::with(ServerOptions {
+        max_inbound_connections: 5,
+        reserved_inbound_connections: 1,
+        ..options()
+    })
+    .await;
+    let post = tokio::spawn(kept_waiting(&bench).await);
+    sleep(ms(1_000)).await;
+    let before = held(&bench);
+    let newcomer = IpAddr::from([198, 51, 100, 1]);
+    assert!(bench.raw(newcomer).await.is_some(), "it finds room");
+    assert!(post.await.unwrap().is_none(), "the newest socket ended");
+    blameless(&bench, [peer(2)]);
+    assert!(held(&bench) + 512 * 1024 < before, "its bytes came back");
 }
 
 #[tokio::test(start_paused = true)]
