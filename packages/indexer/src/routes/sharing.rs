@@ -14,10 +14,11 @@ use serde_json::{Map, Value, json};
 use super::errors::{ApiCode, ApiError};
 use super::render::stamp;
 use super::request::{Fields, PartialBlock, ValidatorKey, address_field};
-use super::search::{finish, id32, start};
+use super::search::{finish, id32, read_at, start};
 use super::{Answer, Context, text};
 use crate::measure::{self, Measured, Settled, Step, Summary, WeightLog, ratio_ppm};
 use crate::ratio::{Overflow, mul_div_rem};
+use crate::reader::Measurements;
 use crate::reliability::{self, Figure};
 use crate::source::{self, Registered};
 use crate::terms;
@@ -25,6 +26,10 @@ use crate::writer::Tip;
 
 /// The windows `window_days` may name.
 const WINDOWS: [u64; 3] = [30, 90, 365];
+
+/// The least number of blocks between the two measurements kept of a validator, for a client that
+/// reads its pages at the block of the first one while new blocks come in.
+const BEHIND: u32 = 50;
 
 impl From<Overflow> for ApiError {
     fn from(_: Overflow) -> ApiError {
@@ -120,11 +125,25 @@ pub(super) fn validator_at(
     found.ok_or_else(|| ApiError::new(ApiCode::ValidatorNotFound))
 }
 
+/// The height the older of the two measurements kept beside the one at `height` is made at, none
+/// when one of `before` (the newest first) serves. When all of them lie nearer, the last of them
+/// does: a measurement below it would start from the first day.
+fn older_height(before: &Measurements, height: u32) -> Option<u32> {
+    let low = height.saturating_sub(BEHIND);
+    let mut heights = before.iter().map(|(tip, _)| tip.height);
+    let serves = match heights.find(|at| *at <= low) {
+        Some(at) => at.saturating_add(BEHIND) >= low,
+        None => !before.is_empty(),
+    };
+    (low > 0 && !serves).then_some(low)
+}
+
 /// The figures of every interval of a validator at the as-of block `at`, oldest first. All of them
 /// are measured whatever window a reader wants: a payment is credited to the oldest interval of its
 /// payout address that holds it, so an interval's credit depends on the older ones. The
-/// measurement at an earlier block of the same chain is kept ([`crate::reader::Reader`]), and only
-/// what came after it is read and measured.
+/// measurements at two earlier blocks of the same chain are kept ([`crate::reader::Reader`]), the
+/// newest and one [`BEHIND`] to twice as many blocks below it, and only what came after the nearer
+/// one is read and measured.
 pub(super) fn measure_at(
     context: &Context,
     connection: &Connection,
@@ -132,8 +151,8 @@ pub(super) fn measure_at(
     at: Tip,
 ) -> Result<Arc<Settled>, ApiError> {
     let mut stale = false;
-    let mut before = (0, Arc::new(Settled::default()));
-    if let Some((tip, settled)) = context.reader.settled(&validator.address) {
+    let mut before: Measurements = Vec::new();
+    for (tip, settled) in context.reader.settled(&validator.address) {
         let id: Option<Vec<u8>> = connection
             .query_row(
                 "SELECT id FROM blocks WHERE height = ?1",
@@ -145,15 +164,42 @@ pub(super) fn measure_at(
             stale = true;
         } else if tip == at {
             return Ok(settled);
-        } else if tip.height < at.height {
-            before = (tip.height, settled);
+        } else {
+            before.push((tip, settled));
         }
     }
-    let settled = Arc::new(measure_after(context, connection, validator, at, before)?);
-    let kept = Arc::clone(&settled);
+    // The measurement at `at` from the nearest one of `from` at or below it.
+    let measured = |from: &Measurements, at: Tip| -> Result<Arc<Settled>, ApiError> {
+        let nearest = from.iter().find(|(tip, _)| tip.height <= at.height);
+        let start = nearest.map_or_else(Default::default, |(tip, settled)| {
+            (tip.height, Arc::clone(settled))
+        });
+        measure_after(context, connection, validator, at, start).map(Arc::new)
+    };
+    if before
+        .first()
+        .is_some_and(|(tip, _)| tip.height > at.height)
+    {
+        return measured(&before, at);
+    }
+    let older = match older_height(&before, at.height) {
+        Some(low) => {
+            let low = read_at(connection, at, low)?;
+            Some((low, measured(&before, low)?))
+        }
+        None => {
+            let low = at.height.saturating_sub(BEHIND);
+            let far = before.iter().find(|(tip, _)| tip.height <= low);
+            far.or(before.last()).cloned()
+        }
+    };
+    before.extend(older.clone());
+    before.sort_by_key(|(tip, _)| std::cmp::Reverse(tip.height));
+    let settled = measured(&before, at)?;
+    let held = std::iter::once((at, Arc::clone(&settled))).chain(older);
     context
         .reader
-        .keep_settled(validator.address, at, kept, stale);
+        .keep_settled(validator.address, held.collect(), stale);
     Ok(settled)
 }
 
@@ -561,4 +607,34 @@ pub fn reliability(context: &Context, fields: &Fields) -> Answer {
         answer.insert("windows".into(), Value::Array(windows));
         Ok(answer)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_older_measurement_never_costs_one_from_the_first_day_beside_a_nearer_one() {
+        let kept = |heights: &[u32]| -> Measurements {
+            let tip = |height| Tip {
+                height,
+                id: [0; 32],
+                timestamp: height,
+            };
+            (heights.iter())
+                .map(|height| (tip(*height), Arc::default()))
+                .collect()
+        };
+        // Nothing kept: one below the block, unless the chain is short.
+        assert_eq!(older_height(&kept(&[]), 200), Some(150));
+        assert_eq!(older_height(&kept(&[]), BEHIND), None);
+        // One that serves, at both ends, and one that has fallen too far behind.
+        assert_eq!(older_height(&kept(&[199, 150]), 200), None);
+        assert_eq!(older_height(&kept(&[199, 100]), 200), None);
+        assert_eq!(older_height(&kept(&[199, 99]), 200), Some(150));
+        assert_eq!(older_height(&kept(&[20]), 200), Some(150));
+        // Only nearer ones: the older one had no room, or the chain was short before.
+        assert_eq!(older_height(&kept(&[199]), 200), None);
+        assert_eq!(older_height(&kept(&[199, 180]), 200), None);
+    }
 }
