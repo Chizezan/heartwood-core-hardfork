@@ -79,6 +79,10 @@
 - The indexer keeps the name registries of at most four blocks in memory. Before, several blocks at the same height, one after another, could make it more (#406, #407).
 - The indexer's routes for validators and names answer `block_identifier_conflict` when `block_identifier` has an index below 1 and the hash of a block, as `/block` does. Before, it was `block_not_found`, which asks the client to try again (#410).
 - `api.json` describes the members of answers and errors that it left out, such as `total_count`, `next_offset`, `retry_after_seconds`, an account's `balances` and `locks`, and the figures of `/indexer/status` (#354).
+- The finality simulator follows the rule that a validator found guilty in its seat leaves the set, and four deliberate breaks of the test tools match the code again; a test now holds that each of them does (#370).
+- The references for the indexer and its measurements take rounds from the slot where a network does, and the stored answers cover such a chain (#371).
+- One test vector was added for a block header with a nonzero `max_height_previously_forged`, and the note of an existing vector was corrected; no expected answer changed (#372).
+- The model of the asset layer answers a repeated first transaction and unusual characters in an offer file's address as the specification and the node do, with vectors for both (#373).
 
 ## v0.2.3-testnet.1
 
