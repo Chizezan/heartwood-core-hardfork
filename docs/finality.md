@@ -515,7 +515,12 @@ the node knows as seated. The node then finds the common block
 with that peer (`getCommonBlocks`) and fetches the branch from it (`getBlocks`), never below the local finalized
 height, at most 12 pages of a request's limit a minute from one peer, one candidate branch at a time, the best claim
 first. A peer whose branch did not bring the tip it named, or brought one the node did not judge valid, is asked for
-no other for ten times the time that branch took (an hour at most). A branch ends at the first answer that stops below
+no other for a while: once the time the branch took up to its last page the node judged valid, waits for a page
+included, and ten times the rest (an hour at most). When the node could not judge a block of the branch yet, the whole
+time counts once. One peer so takes at most about half of the node's time for branches, unless one branch takes longer
+than an hour. This bound is for one address; among several, a peer whose last branch failed comes later in the order:
+its tip is chosen when no other peer names one the node would take. The peer's next good branch ends this, or, after a
+good branch of another peer, ten times the time of the failed one (an hour at most). A branch ends at the first answer that stops below
 the tip although it had room for another block. The node waits for no peer whose pages of the minute are used: a
 branch it has pages of goes on when the peer has one again. The claim is only a reason to fetch: the comparison is
 made on the validated branch, and a branch whose authenticated header fails a rule is refused as above (a claimed
