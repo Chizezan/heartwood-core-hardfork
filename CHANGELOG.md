@@ -95,6 +95,8 @@
 - The doctor counts the forger's warnings that a relay could not be linked, refused a validator's link or failed a call for the attestation as link failures, and `quorum.attestation` names each validator whose link was refused. Before, it passed over them, so a host with such a relay can now get a warning (#391).
 - A start error that a node writes in its first moment is no longer left out of the doctor's report (#394).
 - The relay's warning that no peer asks for its status says to list a reachable relay in the forgers' relays as well. It no longer says to list it first, since a forger links to every relay it lists (#211).
+- **A milestones file that sets a different `blockTime` in a later entry is refused on every network** (`block_time_changed`), also on one that counts its rounds by height. A private network whose chain has reached such an entry must not update; before that, take the key out of the entry. The public testnet is not affected. One recorded case of the configuration loader moved from accepted to refused, line 2 of `config-cases.jsonl`.
+- `heartwood update` records the date of a channel file that is dated ahead only once that date has come. Before, such a file made it refuse the channel file in force for up to a day.
 
 ## v0.2.3-testnet.1
 
