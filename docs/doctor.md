@@ -298,7 +298,7 @@ example below is shortened.
 | 0 | no warn and no fail (unknown and skipped findings do not count) |
 | 1 | at least one warn, no fail |
 | 2 | at least one fail |
-| 3 | the doctor could not run: a bad flag, or no instance found |
+| 3 | the doctor could not run, or its report could not be written: a bad flag, no instance found, a full disk |
 
 `--fail-on fail` turns 1 into 0, for scripts that alert on failures only.
 

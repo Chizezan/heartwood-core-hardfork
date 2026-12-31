@@ -68,7 +68,7 @@ The report is the same as `heartwood doctor --json` gives (see [the doctor](doct
   new server runs the checks afresh: a client should keep one session open rather than connect
   again for each request.
 - Idle, the server waits on its input and uses no CPU. It ends when its input ends (the SSH session
-  closes) and on SIGTERM or SIGHUP.
+  closes) and on SIGTERM or SIGHUP. It ends with 0 when the client closes the input or no longer reads.
 
 ## Untrusted text
 

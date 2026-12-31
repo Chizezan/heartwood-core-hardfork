@@ -2283,6 +2283,12 @@ heartwood start all --forger --no-wait --network testnet
 with 2 when it cannot check; a node exits with 70 on a conservation violation. `heartwood top` exits
 with 1 when no instance runs.
 
+A command whose reader is gone (`heartwood status | head -1`) ends quietly with its own exit status. When the
+output cannot be written for another reason, such as a full disk, the command says so on standard error: one
+whose answer was the text ends with 1 (`doctor` with 3, `checkpoint verify` with 2), one that has done its work
+(`key new`, `config publish`, `start`) ends with 0 and a warning. A status other than 0 stays as it is.
+`update --json` ends with 1 then, also when the release was installed (with `--exit-code`, 11 stays).
+
 **What the supervisor does.** It is a small helper that `start` launches; you never run it by hand.
 
 - If the node exits without being asked to stop, the supervisor starts it again at once.
