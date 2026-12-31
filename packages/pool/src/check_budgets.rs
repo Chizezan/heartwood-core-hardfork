@@ -2,7 +2,9 @@
 //! checks a peer may have failed at one block, the offers of its swaps that may have failed at one
 //! tip, the witness checks of transactions that cannot be
 //! admitted at one tip, and the views a peer may have built for transactions whose witness was not
-//! verified first (`docs/spec/operations.md` section 3). They are rules of the pool, not of a block.
+//! verified first (`docs/spec/operations.md` section 3). A client of the API has the bounds of a
+//! peer in counts of its own, and only its refused entries count. They are rules of the pool, not of
+//! a block.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -12,21 +14,25 @@ use std::net::{IpAddr, Ipv6Addr};
 pub const EVIDENCE_CHECK_BUDGET: usize = 4;
 
 /// How many witnesses of transactions whose nonce is not their sender's next the pool verifies at
-/// one tip, all sources together; beyond it such a transaction is refused on its nonce unverified.
+/// one tip, all sources but the clients of the API together, and those clients together once more;
+/// beyond it such a transaction is refused on its nonce unverified.
 pub const OFF_NONCE_CHECK_BUDGET: usize = 64;
 
-/// How many of those one peer may use at one tip.
+/// How many of those one peer, or one client of the API, may use at one tip.
 pub const OFF_NONCE_CHECK_BUDGET_PER_PEER: usize = 16;
 
-/// How many swaps of one peer may fail for their offer's witness at one tip before the pool answers
-/// that peer's next swap `view_unavailable` (`Retry`) without verifying a signature of it.
+/// How many swaps of one peer, or of one client of the API, may fail for their offer's witness at
+/// one tip before the pool answers its next swap `view_unavailable` (`Retry`) without verifying a
+/// signature of it.
 pub const OFFER_CHECK_BUDGET: usize = 4;
 
 /// How many views one peer may make the pool build at one tip for transactions whose witness was
 /// not verified first (a sender without a record, one with a key change pending, a nonce past the
 /// bound above) and whose sender has transactions held; beyond it the pool answers `view_unavailable`
 /// (`Retry`) without building the view. Without this bound the refusals of such transactions are
-/// not counted against their sender, and nothing else would limit the views they cost.
+/// not counted against their sender, and nothing else would limit the views they cost. A client of
+/// the API has the same number, and only the views of its refused transactions use it up: a wallet
+/// may post many good transactions of a new account at once.
 pub const UNCHECKED_VIEW_BUDGET_PER_PEER: usize = 32;
 
 /// The peers whose counts are kept at once; a peer beyond them is treated as having spent its
@@ -36,8 +42,8 @@ const PEERS_KEPT: usize = 4_096;
 /// Where a batch of entries came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
-    /// The client of this node's API at this address. Its evidence has the limit of a peer's, in a
-    /// count of its own; everything else of it is judged as this node's own.
+    /// The client of this node's API at this address. It has the limits of a peer, in counts of its
+    /// own.
     Api(IpAddr),
     /// This node: its own observer, its stored rows. Never limited per peer.
     Local,
@@ -81,12 +87,47 @@ impl PeerCounts {
     }
 }
 
+/// The counts of the peers and, apart from them, of the clients of the API: a count holds a bounded
+/// number of addresses, and the clients cannot take the places of the peers.
+#[derive(Debug, Default)]
+struct SourceCounts {
+    api: PeerCounts,
+    peers: PeerCounts,
+}
+
+impl SourceCounts {
+    /// Whether `source` has used `limit`. This node's own posts are never limited.
+    fn spent(&self, source: Source, limit: usize) -> bool {
+        match source {
+            Source::Api(client) => self.api.spent(&client, limit),
+            Source::Local => false,
+            Source::Peer(peer) => self.peers.spent(&peer, limit),
+        }
+    }
+
+    /// One more for `source`.
+    fn add(&mut self, source: Source) {
+        match source {
+            Source::Api(client) => self.api.add(client),
+            Source::Local => {}
+            Source::Peer(peer) => self.peers.add(peer),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.api.clear();
+        self.peers.clear();
+    }
+}
+
 /// The witness checks of off-nonce transactions that remain at the tip being judged.
 #[derive(Debug, Default)]
 pub(crate) struct OffNonceChecks {
     tip: u32,
     used: usize,
-    peers: PeerCounts,
+    /// The checks used by the clients of the API, which leave the others theirs.
+    used_api: usize,
+    sources: SourceCounts,
 }
 
 impl OffNonceChecks {
@@ -95,27 +136,30 @@ impl OffNonceChecks {
         if self.tip != tip {
             self.tip = tip;
             self.used = 0;
-            self.peers.clear();
+            self.used_api = 0;
+            self.sources.clear();
         }
-        if self.used >= OFF_NONCE_CHECK_BUDGET {
+        let used = match source {
+            Source::Api(_) => &mut self.used_api,
+            Source::Local | Source::Peer(_) => &mut self.used,
+        };
+        if *used >= OFF_NONCE_CHECK_BUDGET
+            || self.sources.spent(source, OFF_NONCE_CHECK_BUDGET_PER_PEER)
+        {
             return false;
         }
-        if let Source::Peer(peer) = source {
-            if self.peers.spent(&peer, OFF_NONCE_CHECK_BUDGET_PER_PEER) {
-                return false;
-            }
-            self.peers.add(peer);
-        }
-        self.used += 1;
+        self.sources.add(source);
+        *used += 1;
         true
     }
 }
 
-/// The swaps refused for their offer's witness, for each peer at the tip being judged.
+/// The swaps refused for their offer's witness, for each peer and each client of the API at the tip
+/// being judged.
 #[derive(Debug, Default)]
 pub(crate) struct FailedOffers {
     tip: u32,
-    peers: PeerCounts,
+    sources: SourceCounts,
 }
 
 impl FailedOffers {
@@ -124,43 +168,48 @@ impl FailedOffers {
     pub(crate) fn spent(&mut self, source: Source, tip: u32) -> bool {
         if self.tip != tip {
             self.tip = tip;
-            self.peers.clear();
+            self.sources.clear();
         }
-        matches!(source, Source::Peer(peer) if self.peers.spent(&peer, OFFER_CHECK_BUDGET))
+        self.sources.spent(source, OFFER_CHECK_BUDGET)
     }
 
     /// The offer of a swap from `source` failed, at the tip last asked for.
     pub(crate) fn charge(&mut self, source: Source) {
-        if let Source::Peer(peer) = source {
-            self.peers.add(peer);
-        }
+        self.sources.add(source);
     }
 }
 
 /// The views built for transactions whose witness was not verified first, for each peer at the tip
-/// being judged.
+/// being judged, and those of them that ended in a refusal, for each client of the API.
 #[derive(Debug, Default)]
 pub(crate) struct UncheckedViews {
     tip: u32,
-    peers: PeerCounts,
+    sources: SourceCounts,
 }
 
 impl UncheckedViews {
-    /// Take one view for a transaction from `source` at `tip`: whether the peer has one left. This
-    /// node's own posts are never limited.
+    /// Take one view for a transaction from `source` at `tip`: whether the source has one left.
+    /// This node's own posts are never limited. A view of a client of the API counts only when it is
+    /// [`UncheckedViews::refused`].
     pub(crate) fn take(&mut self, source: Source, tip: u32) -> bool {
-        let Source::Peer(peer) = source else {
-            return true;
-        };
         if self.tip != tip {
             self.tip = tip;
-            self.peers.clear();
+            self.sources.clear();
         }
-        if self.peers.spent(&peer, UNCHECKED_VIEW_BUDGET_PER_PEER) {
+        if self.sources.spent(source, UNCHECKED_VIEW_BUDGET_PER_PEER) {
             return false;
         }
-        self.peers.add(peer);
+        if matches!(source, Source::Peer(_)) {
+            self.sources.add(source);
+        }
         true
+    }
+
+    /// The view last taken for `source` ended in a refusal.
+    pub(crate) fn refused(&mut self, source: Source) {
+        if matches!(source, Source::Api(_)) {
+            self.sources.add(source);
+        }
     }
 }
 
@@ -220,21 +269,72 @@ mod tests {
         assert!(!offers.spent(peer(1), 6), "a new tip");
     }
 
+    fn client(last: u8) -> Source {
+        Source::Api(IpAddr::from([10, 0, 0, last]))
+    }
+
     #[test]
-    fn a_client_of_the_api_has_no_share_of_its_own_of_the_checks_of_transactions() {
-        let client = Source::Api(IpAddr::from([10, 0, 0, 1]));
+    fn the_clients_of_the_api_have_checks_of_their_own_and_leave_the_others_theirs() {
         let mut checks = OffNonceChecks::default();
-        for _ in 0..OFF_NONCE_CHECK_BUDGET {
-            assert!(checks.take(client, 7));
+        let clients = OFF_NONCE_CHECK_BUDGET / OFF_NONCE_CHECK_BUDGET_PER_PEER;
+        for last in 0..clients as u8 {
+            for _ in 0..OFF_NONCE_CHECK_BUDGET_PER_PEER {
+                assert!(checks.take(client(last), 7));
+            }
+            assert!(!checks.take(client(last), 7), "its share");
         }
-        assert!(!checks.take(client, 7), "the bound of all sources");
-        let (mut views, mut offers) = (UncheckedViews::default(), FailedOffers::default());
-        for _ in 0..=UNCHECKED_VIEW_BUDGET_PER_PEER.max(OFFER_CHECK_BUDGET) {
-            assert!(views.take(client, 7));
-            assert!(!offers.spent(client, 7));
-            offers.charge(client);
+        assert!(!checks.take(client(99), 7), "the bound of all clients");
+        for _ in 0..OFF_NONCE_CHECK_BUDGET_PER_PEER {
+            assert!(checks.take(peer(1), 7), "the same address as a peer");
         }
-        assert!(!offers.spent(peer(1), 7), "nor does it use a peer's");
+        assert!(checks.take(Source::Local, 7));
+        assert!(checks.take(client(1), 8), "a new tip");
+    }
+
+    #[test]
+    fn only_the_refused_views_of_a_client_of_the_api_count() {
+        let mut views = UncheckedViews::default();
+        for _ in 0..2 * UNCHECKED_VIEW_BUDGET_PER_PEER {
+            assert!(views.take(client(1), 5));
+        }
+        for _ in 0..UNCHECKED_VIEW_BUDGET_PER_PEER {
+            assert!(views.take(client(1), 5));
+            views.refused(client(1));
+        }
+        assert!(!views.take(client(1), 5));
+        for other in [client(2), peer(1), Source::Local] {
+            assert!(views.take(other, 5), "{other:?}");
+        }
+        assert!(views.take(client(1), 6), "a new tip");
+    }
+
+    #[test]
+    fn a_client_of_the_api_has_its_share_of_failed_offers_and_uses_none_of_a_peers() {
+        let mut offers = FailedOffers::default();
+        for _ in 0..OFFER_CHECK_BUDGET {
+            assert!(!offers.spent(client(1), 5));
+            offers.charge(client(1));
+        }
+        assert!(offers.spent(client(1), 5));
+        for other in [client(2), peer(1), Source::Local] {
+            assert!(!offers.spent(other, 5), "{other:?}");
+        }
+        assert!(!offers.spent(client(1), 6), "a new tip");
+    }
+
+    #[test]
+    fn many_clients_of_the_api_leave_the_places_of_the_peers() {
+        let ip = |n: u32| IpAddr::from(n.to_be_bytes());
+        let (mut offers, mut views) = (FailedOffers::default(), UncheckedViews::default());
+        for n in 0..PEERS_KEPT as u32 {
+            offers.charge(Source::Api(ip(n)));
+            views.refused(Source::Api(ip(n)));
+        }
+        let beyond = ip(PEERS_KEPT as u32);
+        assert!(offers.spent(Source::Api(beyond), 0));
+        assert!(!views.take(Source::Api(beyond), 0));
+        assert!(!offers.spent(Source::Peer(beyond), 0));
+        assert!(views.take(Source::Peer(beyond), 0));
     }
 
     fn v6(block: u16, host: u16) -> IpAddr {

@@ -321,10 +321,11 @@ pub struct Pool {
     views_built: AtomicU64,
     /// The witness checks left at the tip for transactions whose nonce is not their sender's next.
     off_nonce: OffNonceChecks,
-    /// The swaps of each peer refused at the tip for their offer's witness.
+    /// The swaps of each peer and each client of the API refused at the tip for their offer's
+    /// witness.
     failed_offers: FailedOffers,
     /// The views each peer has had built at the tip for transactions whose witness was not
-    /// verified first.
+    /// verified first, and each client of the API for those of them that were refused.
     unchecked_views: UncheckedViews,
     /// How many witnesses the pool has verified before a sender's view.
     witness_checks: u64,
@@ -430,9 +431,8 @@ impl Pool {
     }
 
     /// [`Pool::add_batch`] for a batch that came from `source`: the checks the pool runs to
-    /// refuse an entry are bounded for each peer (`EVIDENCE_CHECK_BUDGET`,
-    /// `OFF_NONCE_CHECK_BUDGET_PER_PEER`, `OFFER_CHECK_BUDGET`), and those of evidence for each
-    /// client of the API too.
+    /// refuse an entry are bounded for each peer and for each client of the API
+    /// (`EVIDENCE_CHECK_BUDGET`, `OFF_NONCE_CHECK_BUDGET_PER_PEER`, `OFFER_CHECK_BUDGET`).
     pub fn add_batch_from(
         &mut self,
         source: Source,
@@ -595,7 +595,7 @@ impl Pool {
         if let Some(refusal) = self.refused_bytes.refusal(&bytes, ctx.grounds()) {
             return refused(Some(id), refusal);
         }
-        // A swap from a peer whose offers failed too often at this tip is not verified.
+        // A swap from a source whose offers failed too often at this tip is not verified.
         if maker_of(&transaction.unsigned().operation).is_some()
             && self.failed_offers.spent(source, ctx.tip())
         {
@@ -702,12 +702,9 @@ impl Pool {
             room => room,
         };
         // Refusals of a transaction whose witness was not verified first are not counted against
-        // its sender, so the views built for the sender's held queue are bounded for the peer.
-        if !witness_checked
-            && !alone
-            && self.index.queue_len(&sender) > 0
-            && !self.unchecked_views.take(source, ctx.tip())
-        {
+        // its sender, so the views built for the sender's held queue are bounded for the source.
+        let unchecked = !witness_checked && !alone && self.index.queue_len(&sender) > 0;
+        if unchecked && !self.unchecked_views.take(source, ctx.tip()) {
             return refused(Some(id), admission::unchecked_views_spent());
         }
         if let Err((refusal, by_rules)) =
@@ -715,6 +712,9 @@ impl Pool {
         {
             if refusal.reason == "offer_invalid_signature" {
                 self.failed_offers.charge(source);
+            }
+            if unchecked {
+                self.unchecked_views.refused(source);
             }
             if stands && by_rules {
                 self.refused_bytes.remember(bytes, &refusal);

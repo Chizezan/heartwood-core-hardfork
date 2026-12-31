@@ -47,6 +47,10 @@ fn peer(last: u8) -> Source {
     Source::Peer(IpAddr::from([192, 0, 2, last]))
 }
 
+fn client(last: u8) -> Source {
+    Source::Api(IpAddr::from([192, 0, 2, last]))
+}
+
 fn answer(
     pool: &mut heartwood_pool::Pool,
     world: &mut World,
@@ -174,6 +178,35 @@ fn a_peer_cannot_spend_the_checks_of_another() {
     assert_eq!(pool.witness_checks(), OFF_NONCE_CHECK_BUDGET as u64);
 }
 
+/// The clients of the API have the shares of the peers and a bound for all of their own: what they
+/// use up is not the peers'.
+#[test]
+fn the_clients_of_the_api_leave_the_checks_of_the_peers() {
+    let mut world = World::new();
+    let (a, _) = recorded(&mut world);
+    let dir = TempDir::new("budgets-clients");
+    let mut pool = pool_in(&dir, |_| {});
+    let mut n = 0u128;
+    let mut stale = |world: &World| {
+        n += 1;
+        under_another_key(world, &a, 2, n)
+    };
+    for _ in 0..OFF_NONCE_CHECK_BUDGET {
+        let tx = stale(&world);
+        answer(&mut pool, &mut world, client(1), &tx);
+    }
+    assert_eq!(
+        pool.witness_checks(),
+        OFF_NONCE_CHECK_BUDGET_PER_PEER as u64,
+        "one client's share"
+    );
+    for source in [client(2), peer(1), Source::Local] {
+        let tx = stale(&world);
+        let (reason, _) = answer(&mut pool, &mut world, source, &tx);
+        assert_eq!(reason, "bad_signature", "{source:?}");
+    }
+}
+
 /// Post transactions naming a sender whose witness the pool cannot verify before its view: the
 /// first `UNCHECKED_VIEW_BUDGET_PER_PEER` of a peer build the view, the rest are answered
 /// `view_unavailable` without one; another peer and this node's own posts are judged as ever.
@@ -255,6 +288,62 @@ fn a_peer_has_a_bound_on_the_views_built_for_a_sender_with_a_key_change_pending(
             .expect("a transfer")
     });
     post_from(&mut pool, &mut world, peer(2), &genuine).expect("the sender's next transaction");
+}
+
+/// A client of the API has the bound of a peer on the views built for transactions that are refused,
+/// the same bytes among them; another client, a peer at the same address and this node are judged as
+/// ever.
+#[test]
+fn a_client_of_the_api_has_a_bound_on_the_views_built_for_its_refused_transactions() {
+    let mut world = World::new();
+    let (a, b) = (Actor::new(), Actor::new());
+    world.fund(a.address, 100 * ONE_ROOT);
+    let dir = TempDir::new("budgets-views-client");
+    let mut pool = pool_in(&dir, |_| {});
+    let first = world.transfer(&a, 1, b.address, ONE_ROOT);
+    post_from(&mut pool, &mut world, client(1), &first).expect("a first transaction");
+    let too_much = world.transfer(&a, 2, b.address, 1_000 * ONE_ROOT);
+    for n in 0..UNCHECKED_VIEW_BUDGET_PER_PEER {
+        let (reason, _) = answer(&mut pool, &mut world, client(1), &too_much);
+        assert_eq!(reason, "insufficient_balance", "refusal {n}");
+    }
+    let built = pool.views_built();
+    let next = world.transfer(&a, 2, b.address, ONE_ROOT);
+    for transaction in [&too_much, &next] {
+        let refused = post_from(&mut pool, &mut world, client(1), transaction);
+        let refusal = refused.expect_err("over the bound").refusal;
+        assert_eq!(refusal.reason, "view_unavailable");
+        assert_eq!(refusal.code, PoolCode::Retry);
+    }
+    assert_eq!(pool.views_built(), built, "no view was built");
+    for source in [client(2), peer(1), Source::Local] {
+        let (reason, _) = answer(&mut pool, &mut world, source, &too_much);
+        assert_eq!(reason, "insufficient_balance", "{source:?}");
+    }
+    world.advance(1);
+    post_from(&mut pool, &mut world, client(1), &next).expect("a new tip");
+}
+
+/// A wallet may post a full batch of a new account at once: good transactions use up no share.
+#[test]
+fn a_full_batch_of_good_transactions_of_a_new_account_is_taken_from_a_client_of_the_api() {
+    let mut world = World::new();
+    let (a, b) = (Actor::new(), Actor::new());
+    world.fund(a.address, 100 * ONE_ROOT);
+    let dir = TempDir::new("budgets-views-good");
+    let mut pool = pool_in(&dir, |_| {});
+    let batch = |world: &World, from: u64| -> Vec<_> {
+        (from..from + 40)
+            .map(|nonce| entry(&world.transfer(&a, nonce, b.address, 1)))
+            .collect()
+    };
+    for from in [1, 41] {
+        let entries = batch(&world, from);
+        let result = pool
+            .add_batch_from(client(1), &entries, &mut world.pool_ctx())
+            .expect("a batch");
+        assert_eq!(result.accepted.len(), 40, "{:?}", result.refused);
+    }
 }
 
 #[test]

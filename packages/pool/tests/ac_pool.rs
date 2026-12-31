@@ -522,6 +522,39 @@ fn a_peer_has_a_bound_on_the_failed_offers_checked_for_it_at_a_tip() {
     assert_eq!(post_as(&mut pool, &mut world, peer(1), &honest).0, Ok(()));
 }
 
+/// A client of the API has the bound of a peer on its failed offers, in a count of its own: another
+/// client and a peer at the same address are judged as ever.
+#[test]
+fn a_client_of_the_api_has_a_bound_on_the_failed_offers_checked_for_it_at_a_tip() {
+    let takers: Vec<Actor> = (0..=OFFER_CHECK_BUDGET).map(|_| Actor::new()).collect();
+    let (mut world, maker, _, offer) = offered(&takers.iter().collect::<Vec<_>>());
+    let stranger = key();
+    let client = |last: u8| Source::Api(IpAddr::from([192, 0, 2, last]));
+    let dir = TempDir::new("ac-pool-offer-client");
+    let mut pool = pool_in(&dir, |_| {});
+    for (n, taker) in takers.iter().enumerate() {
+        let swap = swap_signed(&world, taker, &stranger, &offer, 0);
+        let (answer, checks) = post_as(&mut pool, &mut world, client(1), &swap);
+        let refusal = answer.expect_err("a failed offer");
+        if n < OFFER_CHECK_BUDGET {
+            assert_eq!(refusal.reason, "offer_invalid_signature", "swap {n}");
+        } else {
+            assert_eq!(refusal.reason, "view_unavailable", "swap {n}");
+            assert_eq!((refusal.code, checks), (PoolCode::Retry, 0));
+        }
+    }
+    for (extra, source) in [(1, client(2)), (2, peer(1)), (3, Source::Local)] {
+        let swap = swap_signed(&world, &takers[0], &stranger, &offer, extra);
+        let (answer, _) = post_as(&mut pool, &mut world, source, &swap);
+        let refusal = answer.expect_err("a failed offer");
+        assert_eq!(refusal.reason, "offer_invalid_signature", "{source:?}");
+    }
+    let honest = swap_by(&world, &takers[0], &maker, &offer, 0);
+    world.advance(1);
+    let (answer, _) = post_as(&mut pool, &mut world, client(1), &honest);
+    assert_eq!(answer, Ok(()), "a new tip");
+}
+
 /// The candidates of a block and the rows stored before a restart meet no peer's bound.
 #[test]
 fn a_spent_bound_reaches_neither_the_candidates_of_a_block_nor_the_stored_rows() {
