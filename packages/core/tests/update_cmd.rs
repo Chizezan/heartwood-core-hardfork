@@ -2868,6 +2868,73 @@ fn a_unit_node_is_told_older_by_its_pid_file_and_not_by_a_clock_that_moved() {
     assert_eq!(version(), "older");
 }
 
+/// A node run through links says its version as one run from its file does. A link on the way that
+/// was set anew since its start counts as the binary's change does; a link that leads elsewhere by
+/// now, and a node whose command line names no full path, say nothing.
+#[test]
+fn a_node_run_through_links_shows_its_version_until_a_link_is_set_anew() {
+    use std::os::unix::process::CommandExt;
+    let mut home = Home::new("run-by-link");
+    // A file of its own, not the built binary's, whose change time every other test moves.
+    let own = home.dir.join("bin/own");
+    fs::copy(BIN, &own).unwrap();
+    fs::rename(&own, home.bin()).unwrap();
+    let link = |to: &str, name: &str| {
+        let (temp, name) = (home.dir.join("link.new"), home.dir.join(name));
+        std::os::unix::fs::symlink(to, &temp).unwrap();
+        fs::rename(&temp, name).unwrap();
+    };
+    // A start makes the folder of the locks.
+    let run = home.dir.join("data/heartwood/testnet/run");
+    let mut made = fs::DirBuilder::new();
+    made.recursive(true).mode(0o700).create(run).unwrap();
+    link("bin", "current");
+    link("./bin/../current/heartwood", "node");
+    std::thread::sleep(Duration::from_millis(300));
+    let version = |home: &Home| {
+        let status = ["relay", "status", "--json", "--network", "testnet"];
+        let rows: serde_json::Value = serde_json::from_str(&ok(&home.run(&status))).unwrap();
+        (
+            rows[0]["status"].as_str().unwrap().to_owned(),
+            rows[0]["version"].as_str().unwrap().to_owned(),
+        )
+    };
+    let run = |named: Option<&str>| {
+        let mut run = home.command_of(
+            &home.dir.join("node"),
+            &["relay", "run", "--network", "testnet"],
+        );
+        named.map(|name| run.arg0(name));
+        let mut child = run.stdout(Stdio::null()).spawn().unwrap();
+        for _ in 0..200 {
+            if home.pid("relay") == Some(child.id().into()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let seen = version(&home);
+        assert_eq!(seen.0, "online (unsupervised)");
+        if named.is_some() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        (child, seen.1)
+    };
+    // As a shell names a program that it found in PATH.
+    assert_eq!(run(Some("heartwood")).1, "unknown");
+    let (child, seen) = run(None);
+    let mut all = vec![seen];
+    // The link inside the way is set anew, as for a new release in a folder of its own.
+    link("./bin", "current");
+    all.push(version(&home).1);
+    fs::create_dir(home.dir.join("other")).unwrap();
+    fs::copy(home.bin(), home.dir.join("other/heartwood")).unwrap();
+    link("other", "current");
+    all.push(version(&home).1);
+    home.children.push(child);
+    assert_eq!(all, [env!("CARGO_PKG_VERSION"), "older", "unknown"]);
+}
+
 /// Stops the roles of a home under the unit stand-in, also when the test fails.
 struct UnitRoles<'a>(&'a Home, &'a Path);
 

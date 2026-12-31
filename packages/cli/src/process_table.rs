@@ -1,10 +1,12 @@
 //! The process table of `status`: a running node's CPU use and resident memory, from `/proc` on
 //! Linux (from `/bin/ps`, with an explicit argv, elsewhere), and the table's text.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -41,11 +43,48 @@ pub fn sample(pid: u32) -> Result<Sample, ProcessError> {
     }
 }
 
-/// Check the absolute launch path against this CLI's executable. The node's command line stays
-/// readable when it is undumpable. The file the process has open settles which build it runs; where
-/// it cannot be read (a node that holds keys), the time stamp of its `pid_file` does ([`by_start`]),
-/// which a node writes once, at its start. Use ctime so replacing the executable with a file that
-/// preserves an old mtime still invalidates this check.
+/// The full path the process `pid` was started by, links and all: the first word of its command
+/// line, which stays readable when it is undumpable. `None` for a word that is no full path (a
+/// program found in `PATH`, or named from a folder): neither is known here.
+pub(crate) fn started_as(pid: u32) -> Option<PathBuf> {
+    let cmdline = File::open(format!("/proc/{pid}/cmdline")).ok()?;
+    let mut word = Vec::new();
+    // The longest path Linux takes, its end included.
+    let mut cmdline = BufReader::new(cmdline.take(4096));
+    cmdline.read_until(0, &mut word).ok()?;
+    let path = PathBuf::from(OsStr::from_bytes(word.strip_suffix(b"\0")?));
+    path.is_absolute().then_some(path)
+}
+
+/// The change time of `meta`, in ms.
+fn changed_ms(meta: &fs::Metadata) -> Option<i64> {
+    (meta.ctime().checked_mul(1000)?).checked_add(meta.ctime_nsec() / 1_000_000)
+}
+
+/// The latest change time, in ms, of the links that `path` leads through, and `at_least`: a link set
+/// anew after a node's start may have led to another file at that start.
+fn links_changed_ms(path: &Path, at_least: i64) -> Option<i64> {
+    let (mut path, mut latest) = (path.to_path_buf(), at_least);
+    // As many links as Linux follows.
+    for _ in 0..40 {
+        let steps: Vec<PathBuf> = path.ancestors().map(Path::to_path_buf).collect();
+        let Some(link) = steps.iter().rev().find(|step| step.is_symlink()) else {
+            break;
+        };
+        latest = latest.max(changed_ms(&fs::symlink_metadata(link).ok()?)?);
+        let to = link.parent()?.join(fs::read_link(link).ok()?);
+        let rest = path.strip_prefix(link).ok()?;
+        path = to.components().chain(rest.components()).collect();
+    }
+    Some(latest)
+}
+
+/// Check the absolute launch path, its links resolved, against this CLI's executable. The node's
+/// command line stays readable when it is undumpable. The file the process has open settles which
+/// build it runs; where it cannot be read (a node that holds keys), the time stamp of its `pid_file`
+/// does ([`by_start`]), which a node writes once, at its start. Use ctime so replacing the executable
+/// with a file that preserves an old mtime still invalidates this check, and that of the links on
+/// the way, so that a link set anew does too.
 pub(crate) fn running_version(
     pid: u32,
     pid_file: &Path,
@@ -53,11 +92,8 @@ pub(crate) fn running_version(
     sampled_ms: i64,
 ) -> Option<&'static str> {
     let exe = std::env::current_exe().ok()?;
-    let path = exe.as_os_str().as_encoded_bytes();
-    let mut argv0 = vec![0; path.len() + 1];
-    let mut cmdline = File::open(format!("/proc/{pid}/cmdline")).ok()?;
-    cmdline.read_exact(&mut argv0).ok()?;
-    if argv0.strip_suffix(b"\0")? != path {
+    let path = started_as(pid)?;
+    if fs::canonicalize(&path).ok()? != exe {
         return None;
     }
     let binary = fs::metadata("/proc/self/exe").ok()?;
@@ -65,10 +101,7 @@ pub(crate) fn running_version(
         let same = (open.dev(), open.ino()) == (binary.dev(), binary.ino());
         return Some(if same { VERSION } else { OLDER });
     }
-    let changed_ms = binary
-        .ctime()
-        .checked_mul(1000)?
-        .checked_add(binary.ctime_nsec() / 1_000_000)?;
+    let changed_ms = links_changed_ms(&path, changed_ms(&binary)?)?;
     let started_ms = sampled_ms.checked_sub(age.as_millis().try_into().ok()?)?;
     let since = started_ms.checked_sub(changed_ms)?;
     let stamp = fs::metadata(pid_file).ok()?;
