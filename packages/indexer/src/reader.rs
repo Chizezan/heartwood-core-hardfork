@@ -54,9 +54,12 @@ const ANSWER_ENTRIES: usize = 16;
 type Cell = Arc<Mutex<Option<Map<String, Value>>>>;
 
 /// The most voter lines the kept measurements hold together ([`Reader::keep_settled`]): a
-/// measurement that would pass it is not kept, and the next request measures it again from the
-/// start.
+/// measurement that would pass it is not kept, and the next request measures again from the older
+/// one that stays, or from the start when there is none.
 const SETTLED_LINES: usize = 1_000_000;
+
+/// The least time between two lines of the log about a measurement that was not kept.
+const TOLD_EVERY: Duration = Duration::from_secs(3_600);
 
 /// The measurement of each validator at the newest block it was asked at, and the voter lines
 /// they hold together.
@@ -64,6 +67,19 @@ const SETTLED_LINES: usize = 1_000_000;
 struct Kept {
     by_validator: HashMap<[u8; 32], (Tip, Arc<Settled>)>,
     lines: usize,
+    /// When the log last said that a measurement was not kept.
+    told: Option<Instant>,
+}
+
+impl Kept {
+    /// Whether the log says now that a measurement was not kept: once in [`TOLD_EVERY`].
+    fn tells(&mut self, now: Instant) -> bool {
+        let due = (self.told).is_none_or(|at| now.saturating_duration_since(at) >= TOLD_EVERY);
+        if due {
+            self.told = Some(now);
+        }
+        due
+    }
 }
 
 /// The connections of a reader: the idle ones and how many are open in all.
@@ -295,7 +311,8 @@ impl Reader {
     }
 
     /// Keep the measurement of `validator` at the block `at`, in place of one at an older block or
-    /// one the caller found taken back (`stale`), within [`SETTLED_LINES`].
+    /// one the caller found taken back (`stale`), within [`SETTLED_LINES`]. One that does not fit
+    /// leaves the older one in place.
     pub(crate) fn keep_settled(
         &self,
         validator: [u8; 32],
@@ -308,13 +325,21 @@ impl Reader {
         if before.is_some_and(|(tip, _)| tip.height > at.height) && !stale {
             return;
         }
-        if let Some((_, old)) = kept.by_validator.remove(&validator) {
-            kept.lines = kept.lines.saturating_sub(old.lines());
-        }
-        let lines = settled.lines();
-        if kept.lines.saturating_add(lines) <= SETTLED_LINES {
-            kept.lines = kept.lines.saturating_add(lines);
+        let others = (kept.lines).saturating_sub(before.map_or(0, |(_, old)| old.lines()));
+        let lines = others.saturating_add(settled.lines());
+        if lines <= SETTLED_LINES {
+            kept.lines = lines;
             kept.by_validator.insert(validator, (at, settled));
+            return;
+        }
+        if stale {
+            kept.lines = others;
+            kept.by_validator.remove(&validator);
+        }
+        if kept.tells(Instant::now()) {
+            heartwood_kernel::warning!(
+                "Indexer: the memory for the measurements of reward sharing is full; a validator whose newest one does not fit is measured from an older block at each request, which takes longer"
+            );
         }
     }
 
@@ -441,6 +466,7 @@ impl Drop for Lease<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::measure::tests::settled_of;
     use crate::routes::MAX_BODY_BYTES;
 
     /// How many totals `reader` remembers.
@@ -522,6 +548,47 @@ pub(crate) mod tests {
             id: [u8::try_from(height).unwrap_or(u8::MAX); 32],
             timestamp: height,
         }
+    }
+
+    #[test]
+    fn a_measurement_that_does_not_fit_leaves_the_older_one() {
+        let reader = reader();
+        let of_validator = [1; 32];
+        let keep = |at: u32, lines: u8, stale: bool| {
+            reader.keep_settled(of_validator, tip(at), Arc::new(settled_of(lines)), stale);
+        };
+        let held = || {
+            let kept = reader.settled(&of_validator);
+            kept.map(|(at, settled)| (at.height, settled.lines()))
+        };
+        keep(1, 2, false);
+        assert_eq!(held(), Some((1, 2)));
+        // The measurements of other validators take all but one of the lines.
+        reader.settled.lock().unwrap().lines = SETTLED_LINES - 1;
+        keep(2, 5, false);
+        assert_eq!(
+            held(),
+            Some((1, 2)),
+            "the older one is where the next starts"
+        );
+        assert_eq!(reader.settled.lock().unwrap().lines, SETTLED_LINES - 1);
+        keep(3, 3, false);
+        assert_eq!(held(), Some((3, 3)), "one that fits takes its place");
+        assert_eq!(reader.settled.lock().unwrap().lines, SETTLED_LINES);
+        // One whose block was taken back is no start for anything.
+        keep(3, 4, true);
+        assert_eq!(held(), None);
+        assert_eq!(reader.settled.lock().unwrap().lines, SETTLED_LINES - 3);
+    }
+
+    #[test]
+    fn a_full_memory_is_told_once_an_hour() {
+        let mut kept = Kept::default();
+        let start = Instant::now();
+        assert!(kept.tells(start));
+        assert!(!kept.tells(start + TOLD_EVERY - Duration::from_secs(1)));
+        assert!(kept.tells(start + TOLD_EVERY));
+        assert!(!kept.tells(start + TOLD_EVERY));
     }
 
     #[test]

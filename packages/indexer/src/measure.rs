@@ -749,9 +749,21 @@ pub fn payouts(closed: &[&Measured]) -> Result<Option<Payouts>, Overflow> {
 
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects, clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::terms::Declaration;
+
+    /// A measurement that holds `lines` voter lines and no interval.
+    pub(crate) fn settled_of(lines: u8) -> Settled {
+        let weights = Weights {
+            current: (0..lines).map(|voter| (who(voter), 1)).collect(),
+            ..Weights::default()
+        };
+        Settled {
+            weights: Arc::new(weights),
+            ..Settled::default()
+        }
+    }
 
     fn who(byte: u8) -> [u8; 32] {
         [byte; 32]
