@@ -1387,6 +1387,31 @@ shape is PROVISIONAL (api-shape). The field is also absent when its value is abo
 9,007,199,254,740,991, the largest whole number a JSON reader keeps exactly (a validator whose weight is a few
 base units that is paid a whole ROOT): PROVISIONAL (per-weight-range).
 
+### 6.8 Paying the voters
+
+This section is advice for whoever sends the payments; it changes no figure above.
+
+A relay counts how many balances the recipients of a `TRANSFER` hold, whatever asset the transfer moves, and refuses it
+with `too_many_balance_rows` when they are more than 4,096 together with the payer's own (`assets.md` section 13). ROOT
+is one balance and every other asset is one more. Anyone can send an asset to a voter, so a group that passed last time
+can be refused today.
+
+- Before each payout, read the balances of every voter and of the payout address with `/account/balance` (`api.md`
+  section 4.10). Add up the entries in `balances` of all recipients of one transfer, and of the payout address itself:
+  the sum may be at most 4,096. Form the groups by that sum, not only by the 256 recipients a transfer can have, and
+  leave some room below the limit.
+- When a group is refused, split it and send the parts. A refused transfer has used no nonce: the next one takes that
+  nonce, so groups signed in advance have to be signed again. One refused group must not stop the groups after it.
+- A voter who is over the limit alone cannot be paid by a transfer for the time being. Leave that voter out, pay the
+  others, and tell the voter: burning or sending away some assets makes the account payable again.
+- Count a payment only when it is in a block. A relay counts again when it builds a block, and a transfer that no longer
+  passes is taken out together with the later transactions of the same payer. Ask the indexer with the id that the
+  submission returned, for example `POST /search/transactions` with
+  `{ "network_identifier": ..., "transaction_identifier": { "hash": "<id>" } }` (section 2.1): a `total_count` of 1
+  says that the transfer is in a block, and its entry names the block. Send again what is missing before the receipt
+  window ends (section 6.5), with the nonce it had: a transfer that is not in a block may still be waiting, and of two
+  with one nonce only one can take effect, so nobody is paid twice.
+
 ## 7. Self-funded vote share
 
 An address is **funded directly** by a validator's account when that account has sent it a `TRANSFER`

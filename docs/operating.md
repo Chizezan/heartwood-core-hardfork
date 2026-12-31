@@ -1335,7 +1335,9 @@ source. It keeps its own copy of the chain and state in its data directory and i
 `<data>/indexer/index.sqlite`, and serves its routes and the event stream (`GET /api/events`) on
 `server.http` of its `heartwood-indexer` entry in `app.json`: by default `127.0.0.1` at the network's
 indexer port. Its options and fixed bounds are in [config.md](spec/config.md); its routes in
-[indexer.md](spec/indexer.md). It has no rate limit and no HTTPS of its own. Put it behind an edge
+[indexer.md](spec/indexer.md). If you pay the voters of a validator, read
+[section 6.8 there](spec/indexer.md#68-paying-the-voters) first: it says how to form the transfers and how to check
+that each one is in a block. The indexer has no rate limit and no HTTPS of its own. Put it behind an edge
 if others can reach it. The indexer still bounds request time, connection life and buffered bodies
 as described in the configuration spec.
 
