@@ -29,6 +29,9 @@ fn indexer_tree(
         "ip": relay.0.to_string(), "port": relay.1, "nodeId": relay.2,
     })]);
     let package = |name: &str| serde_json::json!({"package": format!("heartwood-{name}")});
+    // An address no other test listens on: the port is free until the indexer takes it, while on
+    // 127.0.0.1 another test's server could have it by then.
+    let server = Ipv4Addr::new(127, 0, 1, relay.0.octets()[3]);
     let plugins = serde_json::json!([
         package("logger"),
         package("state"),
@@ -38,7 +41,7 @@ fn indexer_tree(
         package("blockchain"),
         // The server of the routes and the event stream, on a free loopback port of its own.
         {"package": "heartwood-indexer", "options": {"server": {"http": {
-            "host": "127.0.0.1", "port": free_port(Ipv4Addr::LOCALHOST),
+            "host": server.to_string(), "port": free_port(server),
         }}}},
     ]);
     let app = serde_json::json!({
@@ -48,6 +51,23 @@ fn indexer_tree(
     std::fs::write(tree.config().join("app.json"), app.to_string()).unwrap();
     let config = tree.load_as(ProfileRole::Indexer);
     (tree, config)
+}
+
+/// The port of the indexer's server is chosen before it is taken: a server of another test that
+/// takes the same port of 127.0.0.1 in between does not stand in the indexer's place.
+#[test]
+fn the_port_of_an_indexers_server_is_free_when_another_test_takes_it_on_the_common_address() {
+    let (_tree, config) = indexer_tree(
+        "indexer-own-address",
+        &iso(now_seconds() - 1),
+        &Shape::default(),
+        (Ipv4Addr::new(127, 0, 0, 33), 1, &"ab".repeat(32)),
+    );
+    let entry = config.entry(crate::config::Package::Indexer);
+    let server = crate::options::indexer(&entry, None).unwrap().unwrap();
+    let _other = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, server.address.port()));
+    let taken = std::net::TcpListener::bind(server.address);
+    assert!(taken.is_ok(), "{}: {taken:?}", server.address);
 }
 
 /// What a start of the indexer at `ip:port` on loopback has prepared.
@@ -1108,6 +1128,7 @@ async fn an_indexer_refuses_an_old_history_before_upgrade_and_stops_during_start
         .unwrap()
         .unwrap()
         .address;
+    let p2p = Ipv4Addr::new(127, 0, 2, 31);
     let start = |mode: &str| {
         let mut child = Command::new(std::env::current_exe().unwrap());
         child
@@ -1121,11 +1142,8 @@ async fn an_indexer_refuses_an_old_history_before_upgrade_and_stops_during_start
             .env("HEARTWOOD_TEST_INDEXER_CHILD", mode)
             .env("HOME", tree.root.path())
             .env("TMPDIR", tree.root.path())
-            .env("HEARTWOOD_P2P_HOST", "127.0.0.1")
-            .env(
-                "HEARTWOOD_P2P_PORT",
-                free_port(Ipv4Addr::LOCALHOST).to_string(),
-            )
+            .env("HEARTWOOD_P2P_HOST", p2p.to_string())
+            .env("HEARTWOOD_P2P_PORT", free_port(p2p).to_string())
             .env("TOKIO_WORKER_THREADS", "2");
         for kind in ["CONFIG", "DATA", "CACHE", "LOG", "TEMP"] {
             child.env(
