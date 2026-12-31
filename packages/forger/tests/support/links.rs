@@ -379,6 +379,12 @@ impl Relay {
         self.requests().iter().filter(|(r, _)| *r == route).count()
     }
 
+    /// End every link and go on listening, as a relay that is started again does.
+    pub fn cut(&self) {
+        // The first task is the listener's.
+        (lock(&self.tasks).iter().skip(1)).for_each(AbortHandle::abort);
+    }
+
     /// Close the listener and every link, as a relay that goes down does.
     pub fn stop(self) {
         lock(&self.tasks).iter().for_each(AbortHandle::abort);

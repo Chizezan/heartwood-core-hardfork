@@ -19,6 +19,7 @@ use heartwood_forger::client::Client;
 use heartwood_forger::errors::{AttestError, RelayError};
 use heartwood_forger::key_signer::{KeySigner, LocalSigner};
 use heartwood_forger::seams::{AttestLink, RelayLink, ShutdownSignal};
+use heartwood_p2p::testing::Reply;
 use heartwood_p2p_wire::RouteId;
 use heartwood_p2p_wire::attestation::{self, Attestation};
 use heartwood_p2p_wire::internal::{self, AttestationPost, AttestationRequest};
@@ -485,6 +486,134 @@ async fn an_attester_asks_again_after_a_relay_that_is_not_ready_and_posts_once_i
         .await
         .expect("the attester ends")
         .unwrap();
+    client.dispose();
+}
+
+/// A relay that has nothing to ask.
+fn relay_that_asks_nothing() -> heartwood_p2p::testing::Answer {
+    answers(|route, _| {
+        (route == RouteId::GetAttestationRequest)
+            .then(|| internal::encode(&AttestationRequest::Idle))
+    })
+}
+
+/// A running attester of the key of the seed `n` over a client of `relays`, which has seen round 7,
+/// and what ends it.
+fn attesting(
+    n: u8,
+    relays: &[&Relay],
+) -> (
+    Arc<Client>,
+    heartwood_forger::seams::ShutdownTrigger,
+    tokio::task::JoinHandle<()>,
+) {
+    let hosts = relays.iter().map(|relay| relay.host()).collect();
+    let key = link_key(n);
+    let client = Arc::new(Client::new(options(hosts), vec![key.clone()]).unwrap());
+    let schedule = Schedule::new(0);
+    schedule.observe(7);
+    let (trigger, shutdown) = ShutdownSignal::new();
+    let mut attester = Attester::new(
+        client.key_link(0).unwrap(),
+        key.validator,
+        signer(n).0,
+        FACTS.chain,
+        VERSION.to_owned(),
+        schedule,
+        shutdown,
+    )
+    .unwrap();
+    let task = tokio::spawn(async move { attester.run().await });
+    (client, trigger, task)
+}
+
+/// The attestations posted to `relay`, each verified under the key of the seed `n`.
+fn posts(relay: &Relay, n: u8) -> Vec<Attestation> {
+    (relay.requests().iter())
+        .filter(|(route, _)| *route == RouteId::PostAttestation)
+        .map(|(_, request)| {
+            let post: AttestationPost = internal::decode(request).unwrap();
+            verified(&signer(n).1, &FACTS.chain, &post.attestation)
+        })
+        .collect()
+}
+
+/// Each relay of the list asks for itself, and each gets the attestation while the first is ready:
+/// the same validator, round and version, so nothing is said twice in two ways. A far round is
+/// refused to every one of them.
+#[tokio::test]
+async fn every_listed_relay_that_asks_gets_the_attestation_and_it_says_the_same() {
+    let a = Relay::start(123, None, relay_answers()).await;
+    let b = Relay::start(124, None, relay_answers()).await;
+    let c = Relay::start(125, None, relay_answers()).await;
+    let (client, trigger, task) = attesting(23, &[&a, &b, &c]);
+    for (relay, name) in [(&a, "first"), (&b, "second"), (&c, "third")] {
+        until(&format!("the {name} relay's far round"), || {
+            relay.count(RouteId::GetAttestationRequest) >= 3
+        })
+        .await;
+    }
+    let made = posts(&a, 23);
+    assert_eq!(made.len(), 1, "round 7 only");
+    assert_eq!(made[0].body.round, 7);
+    for relay in [&b, &c] {
+        let other = posts(relay, 23);
+        assert_eq!(other.len(), 1, "round 7 only");
+        assert_eq!(other[0].body, made[0].body);
+    }
+    let selected = client.select_host().await.unwrap();
+    assert_eq!(selected, a.host(), "the block calls stay on the first");
+    trigger.trigger();
+    task.await.unwrap();
+    client.dispose();
+}
+
+/// A later relay whose calls fail is left alone for a while, and the first goes on being served.
+#[tokio::test]
+async fn a_later_relay_that_fails_its_polls_is_left_alone_and_the_first_is_served() {
+    let failing: heartwood_p2p::testing::Answer = Arc::new(|_, _| Reply::Error {
+        status: 499,
+        payload: br#"{"error":"Unknown","message":"App is not ready"}"#.to_vec(),
+    });
+    let a = Relay::start(128, None, relay_answers()).await;
+    let b = Relay::start(129, None, failing).await;
+    let (client, trigger, task) = attesting(25, &[&a, &b]);
+    until("a poll of the second relay", || {
+        b.count(RouteId::GetAttestationRequest) >= 1
+    })
+    .await;
+    let before = a.count(RouteId::GetAttestationRequest);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(a.count(RouteId::GetAttestationRequest) >= before + 10);
+    assert_eq!(posts(&a, 25).len(), 1);
+    // Twice when the first relay was not yet linked at the first failure.
+    assert!(b.count(RouteId::GetAttestationRequest) <= 2);
+    trigger.trigger();
+    task.await.unwrap();
+    client.dispose();
+}
+
+/// The link to a later relay is made again when it is lost, while the first relay goes on.
+#[tokio::test]
+async fn a_lost_link_to_a_later_relay_is_made_again_while_the_first_is_ready() {
+    let a = Relay::start(126, None, relay_that_asks_nothing()).await;
+    let b = Relay::start(127, None, relay_that_asks_nothing()).await;
+    let (client, trigger, task) = attesting(24, &[&a, &b]);
+    until("a poll of the second relay", || {
+        b.count(RouteId::GetAttestationRequest) >= 1
+    })
+    .await;
+    let polls = b.count(RouteId::GetAttestationRequest);
+    b.cut();
+    // It is made again after a pause, a longer one when a poll failed with the link.
+    let lost = tokio::time::Instant::now();
+    while b.clients().len() < 2 || b.count(RouteId::GetAttestationRequest) < polls + 2 {
+        assert!(lost.elapsed() < Duration::from_secs(60), "a new link");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(a.clients().len(), 1, "the first relay's link is left alone");
+    trigger.trigger();
+    task.await.unwrap();
     client.dispose();
 }
 

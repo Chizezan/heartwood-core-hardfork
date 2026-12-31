@@ -1,11 +1,12 @@
-//! Failover across up to three relays, in list order, and the attestation routes' own selection
-//! per key: a relay that goes down moves the forger to the next one, and a key that its relay
-//! does not admit moves to the next relay alone.
+//! Failover across up to three relays, in list order, and the attestation routes' own links per
+//! key and relay: a relay that goes down moves the forger to the next one, and a key that a relay
+//! does not admit is served by its link to the next relay alone.
 
 #[path = "support/links.rs"]
 mod links;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -103,7 +104,9 @@ async fn a_key_the_first_relay_does_not_admit_links_to_the_next_relay_alone() {
         )
         .unwrap(),
     );
-    let (first, second) = (client.key_link(0).unwrap(), client.key_link(1).unwrap());
+    let (first, unadmitted) = (client.key_link(0).unwrap(), client.key_link(1).unwrap());
+    let second = unadmitted.next_relay().unwrap();
+    assert!(second.next_relay().is_none());
     assert!(client.key_link(2).is_none());
     first.select().await.unwrap();
     second.select().await.unwrap();
@@ -124,6 +127,8 @@ async fn a_key_the_first_relay_does_not_admit_links_to_the_next_relay_alone() {
         vec![key_a],
         "the first relay saw only the key it admits"
     );
+    let waited = tokio::time::timeout(Duration::from_secs(1), unadmitted.select()).await;
+    assert!(waited.is_err(), "waited for, while another serves the key");
     client.dispose();
 }
 
@@ -134,7 +139,9 @@ async fn a_relay_that_links_but_fails_its_calls_is_passed_over_for_the_next_one(
     let hosts = vec![a.host(), b.host()];
     let client = Arc::new(Client::new(options(hosts), vec![link_key(1)]).unwrap());
     let link = client.key_link(0).unwrap();
+    let next = link.next_relay().unwrap();
     link.select().await.unwrap();
+    next.select().await.unwrap();
     assert_eq!(
         link.attestation_request().await,
         Ok(AttestationRequest::Idle)
@@ -146,12 +153,14 @@ async fn a_relay_that_links_but_fails_its_calls_is_passed_over_for_the_next_one(
         ),
         (1, 0)
     );
-    // The first relay keeps its session open and fails its calls: the caller says so, and the
-    // next selection takes the second relay although the first is still ready.
+    // The first relay keeps its session open and fails its calls: the caller says so, and it is
+    // left alone although it is still ready, while the second relay goes on.
     link.failed();
-    link.select().await.unwrap();
+    let waited = tokio::time::timeout(Duration::from_secs(1), link.select()).await;
+    assert!(waited.is_err(), "the first relay is passed over");
+    next.select().await.unwrap();
     assert_eq!(
-        link.attestation_request().await,
+        next.attestation_request().await,
         Ok(AttestationRequest::Idle)
     );
     assert_eq!(
@@ -164,14 +173,14 @@ async fn a_relay_that_links_but_fails_its_calls_is_passed_over_for_the_next_one(
     // With the second gone, the first is used again: passed over is not struck off.
     b.stop();
     let start = Instant::now();
-    while link.attestation_request().await.is_ok() {
+    while next.attestation_request().await.is_ok() {
         assert!(
             start.elapsed() < Duration::from_secs(20),
             "the second relay still answers"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    link.failed();
+    next.failed();
     link.select().await.unwrap();
     assert_eq!(
         link.attestation_request().await,
@@ -202,7 +211,7 @@ async fn a_forger_with_one_relay_keeps_it_after_a_failed_call() {
 }
 
 #[tokio::test]
-async fn a_poll_on_a_link_that_is_down_fails_and_the_next_selection_moves_on() {
+async fn a_poll_on_a_link_that_is_down_fails_and_the_keys_link_to_the_next_relay_serves() {
     let a = Relay::start(115, None, answers(answer)).await;
     let b = Relay::start(116, None, answers(answer)).await;
     let client =
@@ -222,12 +231,83 @@ async fn a_poll_on_a_link_that_is_down_fails_and_the_next_selection_moves_on() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    link.select().await.unwrap();
+    let next = link.next_relay().unwrap();
+    next.select().await.unwrap();
     assert_eq!(
-        link.attestation_request().await,
+        next.attestation_request().await,
         Ok(AttestationRequest::Idle)
     );
     assert!(b.count(RouteId::GetAttestationRequest) >= 1);
+    client.dispose();
+}
+
+/// A listed relay that is down is no error of the attester while another relay serves the key, and
+/// it is dialled seldom then; with no other relay it is dialled at every sweep and is an error.
+#[tokio::test]
+async fn a_relay_that_is_down_is_waited_for_in_silence_while_another_serves_the_key() {
+    let a = Relay::start(123, None, answers(answer)).await;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let mut down = a.host_pinned_to(identity(124).node_id());
+    down.port = listener.local_addr().unwrap().port();
+    let dials = Arc::new(AtomicUsize::new(0));
+    let counted = dials.clone();
+    // Every connection is closed at once, before a handshake.
+    let closing = tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let client = Arc::new(Client::new(options(vec![a.host(), down]), vec![link_key(1)]).unwrap());
+    let link = client.key_link(0).unwrap();
+    let next = link.next_relay().unwrap();
+    link.select().await.unwrap();
+    let waited = tokio::time::timeout(Duration::from_secs(6), next.select()).await;
+    assert!(waited.is_err(), "no error while the first relay serves");
+    assert_eq!(dials.load(Ordering::SeqCst), 1, "one dial in 6 s");
+    a.stop();
+    let failure = next.select().await.unwrap_err();
+    assert!(
+        matches!(failure, RelayError::HostNoResponse { .. }),
+        "{failure}"
+    );
+    assert!(dials.load(Ordering::SeqCst) >= 4);
+    closing.abort();
+    client.dispose();
+}
+
+/// A link that has stood since before an activation states an old hello, and its relay refuses the
+/// poll for it. The slot loop links the relay it uses again; a later relay's link is made again
+/// by the attester's own call.
+#[tokio::test]
+async fn a_later_relays_link_is_made_again_after_a_refusal_for_the_protocol_version() {
+    let polls = AtomicUsize::new(0);
+    let refusing_once: Answer = Arc::new(move |route, payload| match route {
+        RouteId::GetAttestationRequest if polls.fetch_add(1, Ordering::SeqCst) > 0 => {
+            Reply::Payload(answer(route, payload).unwrap())
+        }
+        _ => Reply::Error {
+            status: 499,
+            payload: br#"{"error":"Unknown","message":"incompatible_protocol: another version"}"#
+                .to_vec(),
+        },
+    });
+    let a = Relay::start(125, None, answers(answer)).await;
+    let b = Relay::start(126, None, refusing_once).await;
+    let client =
+        Arc::new(Client::new(options(vec![a.host(), b.host()]), vec![link_key(1)]).unwrap());
+    let link = client.key_link(0).unwrap();
+    let next = link.next_relay().unwrap();
+    link.select().await.unwrap();
+    next.select().await.unwrap();
+    assert!(next.attestation_request().await.is_err());
+    next.select().await.unwrap();
+    assert_eq!(
+        next.attestation_request().await,
+        Ok(AttestationRequest::Idle)
+    );
+    assert_eq!((a.clients().len(), b.clients().len()), (1, 2));
     client.dispose();
 }
 
