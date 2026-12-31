@@ -1,6 +1,7 @@
 //! The route corpus of the indexer against the real pipeline.
 //!
-//! Each stored chain of `vectors/id` is replayed through the block processor and the indexer's
+//! Each stored chain of `vectors/id`, and the one of `vectors/fin` whose rounds are counted by
+//! slot, is replayed through the block processor and the indexer's
 //! observer (the code the indexer process runs on its node thread: it decodes each applied block,
 //! derives its rows from the state's own results and saves them), into a real index file. Every
 //! case of `tests/corpus/<chain>.jsonl` (a well-formed request or an ordinary refusal of one, with
@@ -68,8 +69,12 @@ impl ChainRules for Rules {
     }
 }
 
-fn vectors() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/id")
+/// The directory of the stored chain `name`: the chain by slot is one of the finality release.
+fn vectors(name: &str) -> PathBuf {
+    let release = if name == "slots" { "fin" } else { "id" };
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../vectors")
+        .join(release)
 }
 
 fn read_json(path: &Path) -> Value {
@@ -114,7 +119,7 @@ fn milestone_text(config: &Value) -> String {
             })
         })
         .collect();
-    let entry = json!({
+    let mut entry = json!({
         "height": 1,
         "activeValidators": whole(config, "active_validators"),
         "blockTime": whole(config, "block_time"),
@@ -142,6 +147,9 @@ fn milestone_text(config: &Value) -> String {
         "multisig.maxKeys": whole(config, "multisig_max_keys"),
         "donations": donations,
     });
+    if config["rounds_by_slot"] == json!(true) {
+        entry["finality.roundsBySlot"] = json!(true);
+    }
     json!({ "milestones": [entry] }).to_string()
 }
 
@@ -182,8 +190,8 @@ impl Drop for Replayed {
 /// Replay the stored chain `name` into an index file and open a context over it.
 fn replay(name: &str) -> Replayed {
     selftest::run().expect("the verifier's self-test");
-    let genesis_file = read_json(&vectors().join("genesis").join(format!("{name}.json")));
-    let chain_file = read_json(&vectors().join("chains").join(format!("{name}.json")));
+    let genesis_file = read_json(&vectors(name).join("genesis").join(format!("{name}.json")));
+    let chain_file = read_json(&vectors(name).join("chains").join(format!("{name}.json")));
     let chain_id = whole(&genesis_file, "chain_id");
     let ceremony_id = bytes32(text(&genesis_file, "ceremony_id"));
     let genesis_hash = bytes32(text(&genesis_file, "genesis_hash"));
@@ -369,4 +377,9 @@ fn the_devnet_chain_answers_the_corpus_as_the_reference_does() {
 #[test]
 fn the_donations_chain_answers_the_corpus_as_the_reference_does() {
     run_chain("donations");
+}
+
+#[test]
+fn the_chain_by_slot_answers_the_corpus_as_the_reference_does() {
+    run_chain("slots");
 }

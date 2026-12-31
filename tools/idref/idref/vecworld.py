@@ -352,7 +352,7 @@ class World:
     # ---- blocks ----
     def producer_for(self, slot: int, state: Optional[State] = None) -> bytes:
         st = (state or self.state).copy()
-        self.model._ensure_round(st, st.height + 1)
+        self.model._ensure_round(st, st.height + 1, slot)
         return self.model.scheduled(st, slot)
 
     def next_slot_of(self, producer: bytes) -> int:
@@ -373,7 +373,7 @@ class World:
         ts = slot * self.cfg.block_time
         blk = self.model.forge_block(st, list(txs), ts, producer)
         work = st.copy()
-        self.model._ensure_round(work, st.height + 1)
+        self.model._ensure_round(work, st.height + 1, slot)
         prod = blk.header.producer
         kid = work.validators[prod].consensus[0]
         label = self.kid_label[kid]

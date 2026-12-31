@@ -148,7 +148,9 @@ class Snap:
 
     `weights[v][voter]` is the share toward validator `v` of every voter that carries weight; only ranked
     validators (active ones) have an entry.  `rank` and `seated` are those of the ranked validators.
-    `seat_weights` are the same shares toward the validators that are not ranked and hold a seat of the round."""
+    `seat_weights` are the same shares toward the validators that are not ranked and hold a seat of the round.
+    `opener` is set where rounds are counted by slot: the height and the time of the block that opened the round.
+    The snapshot was taken before that block and is kept with it, so an earlier block does not see it."""
 
     round: int
     height: int          # the block after which the snapshot was taken
@@ -157,6 +159,7 @@ class Snap:
     rank: Dict[str, int] = field(default_factory=dict)
     seated: Dict[str, bool] = field(default_factory=dict)
     seat_weights: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    opener: Optional[Tuple[int, int]] = None
 
     def total(self, v: str) -> int:
         return sum(self.weights.get(v, {}).values())
@@ -191,6 +194,7 @@ class Chain:
     memos: List[MemoFact] = field(default_factory=list)
     orders: Dict[int, List[str]] = field(default_factory=dict)   # round -> validator accounts in forging order
     genesis_time: int = 0
+    by_slot: bool = False                    # finality.roundsBySlot: a round is `seats` slots, from slot 0
 
     def tip_height(self) -> int:
         return self.blocks[-1].height if self.blocks else 1
@@ -200,6 +204,11 @@ class Chain:
 
     def round_of(self, height: int) -> int:
         return (height - 1) // self.seats + 1
+
+    def order_of(self, slot: int, height: int) -> List[str]:
+        """The forging order that assigns `slot`, a slot missed before the block `height`: that of the block's round
+        or, by slot, of the round the slot lies in."""
+        return self.orders[slot // self.seats + 1 if self.by_slot else self.round_of(height)]
 
 
 # ---- the snapshot of a state (votes.md sections 2 to 4) -------------------------------------------------------------
@@ -336,7 +345,7 @@ def produce_intervals(entries: Sequence[dict], as_of: int) -> List[dict]:
 
 
 def _snaps_upto(chain: Chain, height: int) -> List[Snap]:
-    return [s for s in chain.snaps if s.height <= height]
+    return [s for s in chain.snaps if (s.opener[0] if s.opener else s.height) <= height]
 
 
 def _snaps_in(snaps: Sequence[Snap], start: int, end: int) -> List[Snap]:
@@ -533,7 +542,8 @@ def reliability_figure(as_of: int, days: int, seated: Sequence[Sequence[int]], p
 
 def missed_slots(chain: Chain, height: int) -> List[Tuple[int, str]]:
     """(slot start time, validator) of every missed slot before the as-of block (section 2.5): a slot strictly
-    between the slots of two consecutive blocks, scheduled to index slot mod seats of the later block's round."""
+    between the slots of two consecutive blocks, scheduled to index slot mod seats of the later block's round or,
+    where rounds are counted by slot, of the round the slot lies in."""
     out = []
     bt = chain.block_time
     prev_slot = 0                                              # the genesis block is in slot 0
@@ -541,22 +551,23 @@ def missed_slots(chain: Chain, height: int) -> List[Tuple[int, str]]:
         if b.height > height:
             break
         slot = b.time // bt
-        order = chain.orders[chain.round_of(b.height)]
         for s in range(prev_slot + 1, slot):
-            out.append((s * bt, order[s % chain.seats]))
+            out.append((s * bt, chain.order_of(s, b.height)[s % chain.seats]))
         prev_slot = slot
     return out
 
 
 def seat_periods(chain: Chain, validator: str, height: int) -> List[Tuple[int, int]]:
-    """The periods during which the validator held a seat, half-open, up to the as-of time."""
+    """The periods during which the validator held a seat, half-open, up to the as-of time: by slot from the opening
+    block of a round on."""
     as_of = chain.time_of(height)
     snaps = _snaps_upto(chain, height)
+    starts = [sn.opener[1] if sn.opener else sn.time for sn in snaps]
     out = []
     for i, sn in enumerate(snaps):
         if sn.seated.get(validator):
-            end = snaps[i + 1].time if i + 1 < len(snaps) else as_of
-            out.append((sn.time, end))
+            end = starts[i + 1] if i + 1 < len(snaps) else as_of
+            out.append((starts[i], end))
     return out
 
 

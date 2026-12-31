@@ -385,6 +385,35 @@ class ScriptedChains(unittest.TestCase):
         self.assertGreater(ivs[2 * D]["expected"], 0)
 
 
+class RoundsBySlot(unittest.TestCase):
+    """A chain that counts its rounds by slot: three seats, hourly slots, and no block in the slots 4 to 8. The blocks
+    are in the slots 0 to 3 (heights 1 to 4) and 9 to 14 (heights 5 to 10); round 3, the slots 6 to 8, has none."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = SC.script("slots", "", 14 * SC.H, [SC.vote(SC.H, "a", ("v0", 10_000))],
+                         down=[{"validator": v, "from": 4 * SC.H, "to": 9 * SC.H} for v in ("v0", "v1", "v2")])
+        cls.b = MC.run(dict(spec, rounds_by_slot=True))
+
+    def test_a_round_takes_its_snapshot_before_the_block_that_opens_it(self):
+        self.assertEqual([(sn.round, sn.height, sn.time) for sn in self.b.chain.snaps],
+                         [(1, 1, 0), (2, 3, 2 * SC.H), (4, 4, 3 * SC.H), (5, 7, 11 * SC.H)])
+
+    def test_a_round_is_seen_from_the_block_that_opens_it_on(self):
+        for height, number in ((3, 1), (4, 2), (5, 4), (7, 4), (8, 5)):
+            self.assertEqual(MS.funding(self.b.chain, "v0", height)["snapshot_round"], number, height)
+
+    def test_a_seat_is_held_from_the_opening_block_to_the_next_one(self):
+        self.assertEqual(MS.seat_periods(self.b.chain, "v0", 10),
+                         [(0, 3 * SC.H), (3 * SC.H, 9 * SC.H), (9 * SC.H, 12 * SC.H), (12 * SC.H, 14 * SC.H)])
+
+    def test_a_missed_slot_belongs_to_the_round_it_lies_in(self):
+        ours = MS.missed_slots(self.b.chain, self.b.chain.tip_height())
+        self.assertEqual([t // SC.H for t, _v in ours], [4, 5, 6, 7, 8])
+        self.assertEqual({v for _t, v in ours[2:]}, {"v0", "v1", "v2"})      # the round that no block opened
+        self.assertEqual(ours, [(t, self.b.shorts[a]) for st in self.b.world.states[1:] for t, a in st.missed])
+
+
 class Corpus(unittest.TestCase):
     def test_the_chains(self):
         self.assertGreaterEqual(len(SC.ALL), 20)
@@ -404,7 +433,7 @@ class Corpus(unittest.TestCase):
                 self.assertEqual(sorted(row["asof"]["validators"]), sorted(meta["reported"]))
 
     def test_a_sample_regenerates(self):
-        for make in (SC.never_paid, SC.no_voters, SC.short_history, SC.funding_timing):
+        for make in (SC.never_paid, SC.no_voters, SC.short_history, SC.funding_timing, SC.rounds_by_slot):
             name, text = CO.render(make)
             with open(os.path.join(CO.OUT_DIR, name + ".jsonl"), encoding="ascii") as f:
                 self.assertEqual(f.read(), text, name)

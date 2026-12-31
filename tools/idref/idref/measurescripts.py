@@ -21,7 +21,7 @@ BASE = {"a": 1_000_000 * R, "b": 2_000_000 * R, "c": 3_000_000 * R, "d": 1_500_0
 
 def script(name: str, about: str, end: int, events: List[dict], accounts: Optional[Dict[str, int]] = None, seats: int = 3,
            block_time: int = H, down: Optional[List[dict]] = None, asof: Optional[List[int]] = None,
-           donations: Optional[list] = None, report: Optional[List[str]] = None) -> dict:
+           donations: Optional[list] = None, report: Optional[List[str]] = None, rounds_by_slot: bool = False) -> dict:
     s = {"name": name, "about": about, "seats": seats, "block_time": block_time,
          "accounts": dict(BASE if accounts is None else accounts), "events": events, "end": end,
          "asof": asof or [end], "down": down or []}
@@ -29,6 +29,8 @@ def script(name: str, about: str, end: int, events: List[dict], accounts: Option
         s["donations"] = donations
     if report:
         s["report"] = report
+    if rounds_by_slot:
+        s["rounds_by_slot"] = True
     return s
 
 
@@ -422,8 +424,28 @@ def late_declaration() -> dict:
                   asof=[8 * D, 13 * D])
 
 
+def rounds_by_slot() -> dict:
+    # Rounds of three hourly slots: the slots that open one are the multiples of three hours.
+    accounts = dict(BASE, v3=400 * R)
+    ev = [vote(H, "a", ("v0", 10_000)), vote(H, "b", ("v1", 10_000)), vote(H, "c", ("v0", 5000), ("v2", 5000)),
+          declare(3 * H, "v0", 2000, 1, "p0"),
+          {"at": 2 * D, "kind": "register", "validator": "v3"},
+          vote(5 * D, "e", ("v0", 10_000)),                              # in an opening block: counts from the next round
+          transfer(6 * D, "v0", [["a", R]]),                             # so does this payment to a voter
+          vote(7 * D + 2 * H, "d", ("v3", 10_000)), vote(7 * D + 2 * H, "b", ("v3", 10_000))]    # v3 takes a seat
+    for s in range(2 * D, 8 * D, D):
+        ev += [pay(s + D + 2 * H, "p0", "v0", s, who, 105) for who in "ace"]
+    down = [{"validator": v, "from": 3 * D + H, "to": 3 * D + 8 * H} for v in ("v0", "v1", "v2")]
+    down += [{"validator": "v1", "from": 4 * D, "to": 4 * D + 12 * H}, {"validator": "v0", "from": 9 * D, "to": 9 * D + 10 * H}]
+    return script("rounds-by-slot", "rounds counted by slot: seven hours without a block, in which a whole round stays "
+                  "empty, two validators down for a while, a vote and a payment in blocks that open a round, a change "
+                  "of seats, and as-of blocks before and at an opening", 12 * D, ev, accounts=accounts, down=down,
+                  asof=[3 * D + 7 * H, 3 * D + 8 * H, 6 * D - H, 6 * D, 6 * D + 3 * H, 9 * D + 12 * H, 12 * D],
+                  rounds_by_slot=True)
+
+
 ALL = [daily_basic, weekly_basic, terms_change_daily, daily_to_weekly, weekly_to_daily, superseded_weekly, payout_switch,
        never_paid, no_voters, partial_payouts, window_edges, overlap_spill, non_voters, own_wallets, funding_timing,
        two_validators, weights_move, threshold_whale, validator_down, reliability_windows, late_joiner, short_history,
        declarations_memos, resigned_validators, sparse_snapshots, donations_chain, busy_blocks, window_thirty_days,
-       weekly_overlap, shared_payout, one_unit_voter, late_declaration]
+       weekly_overlap, shared_payout, one_unit_voter, late_declaration, rounds_by_slot]

@@ -690,6 +690,7 @@ chains! {
     payout_switch => "payout-switch",
     reliability_windows => "reliability-windows",
     resigned_validators => "resigned-validators",
+    rounds_by_slot => "rounds-by-slot",
     short_history => "short-history",
     sparse_snapshots => "sparse-snapshots",
     superseded_weekly => "superseded-weekly",

@@ -34,6 +34,11 @@ SPEC_POINTS = {
        "block's and a transaction's confirmations count to it; max_block 0 names no block and changes nothing; "
        "/account/received and /account/keys keep the indexed tip's stamp",
 }
+SLOT_SPEC_POINTS = {
+    9: "rounds by slot: the snapshot of round r is the state after the parent of the block that opened it, which the "
+       "answer names as the snapshot block; a round that no block opened has no entry; ranking_rank repeats rank and "
+       "consensus_key_id is the key in force in the round of a validator with a seat",
+}
 
 NET = "network_identifier"
 KINDS = ("issue", "transfer", "donation", "reward")
@@ -492,19 +497,26 @@ def validator_rounds(w: R.World, req: dict) -> dict:
     lo, hi = req.get("min_round"), req.get("max_round")
     R.paging(req)
     addr, _ = find_validator(w, key)  # type: ignore[misc]
-    seats = w.cfg.active_validators
+    seats, by_slot = w.cfg.active_validators, w.cfg.rounds_by_slot
     items = []
     for number in sorted(w.model.snapshots, reverse=True):
         entry = w.model.snapshots[number].entries.get(addr)
         if entry is None or (lo is not None and number < lo) or (hi is not None and number > hi):
             continue
-        block = w.blocks[(1 if number == 1 else (number - 1) * seats) - 1]  # SPEC POINT 7
-        items.append({
+        opener = R.opening_height(w, number) if by_slot else 1
+        height = 1 if number == 1 else opener - 1 if by_slot else (number - 1) * seats
+        block = w.blocks[height - 1]  # SPEC POINT 7, by slot 9
+        item = {
             "round": number, "snapshot_block_identifier": R.block_identifier(block),
             "snapshot_time_ms": R.millis(w, block.header.timestamp), "snapshot_time_seconds": block.header.timestamp,
             "rank": entry["rank"], "seated": entry["seated"], "within_cutoff": entry["seated"],
             "vote_weight": str(entry["weight"]),
-            "voters": entry["voters"]})
+            "voters": entry["voters"]}
+        if by_slot:
+            item["ranking_rank"] = entry["rank"]
+            if entry["seated"]:
+                item["consensus_key_id"] = R.hexs(w.states[opener - 1].validators[addr].consensus[0])
+        items.append(item)
     out = dict(stamped(w))
     paged(items, req, "rounds", out)
     return out
