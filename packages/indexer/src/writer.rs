@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 use rusqlite::config::DbConfig;
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use thiserror::Error;
 
@@ -55,6 +55,10 @@ pub enum IndexError {
     /// SQLite refused.
     #[error("the index database: {0}")]
     Sqlite(String),
+    /// SQLite could not read or write the file for now: an I/O error, a full disk, a file that is
+    /// locked or cannot be opened, or no memory. A start later may find it in order.
+    #[error("the index database: {0}")]
+    Storage(String),
     /// SQLite found the file damaged. The text says what the operator does.
     #[error("the index database: {}: check the disk first, then {}", .0, clear("the `indexer` and `database` directories of the data directory"))]
     Damaged(String),
@@ -126,6 +130,17 @@ impl From<rusqlite::Error> for IndexError {
         }
         if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt) {
             return IndexError::Damaged(error.to_string());
+        }
+        if let Some(
+            ErrorCode::SystemIoFailure
+            | ErrorCode::DiskFull
+            | ErrorCode::DatabaseBusy
+            | ErrorCode::DatabaseLocked
+            | ErrorCode::CannotOpen
+            | ErrorCode::OutOfMemory,
+        ) = error.sqlite_error_code()
+        {
+            return IndexError::Storage(error.to_string());
         }
         IndexError::Sqlite(error.to_string())
     }

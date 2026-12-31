@@ -176,22 +176,7 @@ fn launch(config: RelayConfig, run: &IndexerRun) -> Result<(), IndexerError> {
         );
         runtime.block_on(async {
             let started = Indexing::start(&config, prepared).await?;
-            let mut halted = started.health.subscribe();
-            let ended = started
-                .serving
-                .wait(async {
-                    tokio::select! {
-                        () = signals.requested() => {}
-                        () = async {
-                            let _ = halted.wait_for(Option::is_some).await;
-                            // The indexer stops following and keeps its history: the state is
-                            // reported, and a signal ends the process.
-                            started.serving.follower.stop();
-                            std::future::pending::<()>().await;
-                        } => {}
-                    }
-                })
-                .await;
+            let ended = started.wait(signals.requested()).await;
             started.stop(ended).await.map_err(IndexerError::from)
         })
     })();
@@ -437,6 +422,32 @@ impl Indexing {
     /// The address the HTTP server listens on, when it is served.
     pub fn http_addr(&self) -> Option<std::net::SocketAddr> {
         self.server.as_ref().map(ServerHandle::local_addr)
+    }
+
+    /// Wait until `shutdown` is ready, the relay's parts end on a fatal error, or the index could
+    /// not be read or written for now ([`IndexError::Storage`]): the last two are the error, and the
+    /// service manager starts the process again.
+    pub async fn wait(
+        &self,
+        shutdown: impl std::future::Future<Output = ()>,
+    ) -> Result<(), RelayError> {
+        let mut halted = self.health.subscribe();
+        let unstored = async {
+            let halted = halted.wait_for(Option::is_some).await;
+            if let Some(failure) = halted.ok().and_then(|failure| failure.clone())
+                && failure.storage
+            {
+                return RelayError::Fatal(failure.reason);
+            }
+            // The indexer stops following and keeps its history: the state is
+            // reported, and a signal ends the process.
+            self.serving.follower.stop();
+            std::future::pending().await
+        };
+        tokio::select! {
+            ended = self.serving.wait(shutdown) => ended,
+            error = unstored => Err(error),
+        }
     }
 
     /// Stop in order: the HTTP server, the note of the relay, then the relay's parts. `ended` is

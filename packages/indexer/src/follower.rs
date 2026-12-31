@@ -653,10 +653,21 @@ fn penalty_rows(
     Ok(rows)
 }
 
+/// Why the indexer stopped following.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// The reason.
+    pub reason: String,
+    /// Whether the index could not be read or written for now ([`IndexError::Storage`]): the next
+    /// start may follow again, so the process ends. Any other reason comes again at each start,
+    /// and the process goes on serving its history.
+    pub storage: bool,
+}
+
 /// Where the process hears that the indexer is to stop following.
 #[derive(Debug, Clone)]
 pub struct Health {
-    sender: watch::Sender<Option<String>>,
+    sender: watch::Sender<Option<Failure>>,
 }
 
 impl Default for Health {
@@ -674,7 +685,7 @@ impl Health {
     }
 
     /// Say that the indexer stopped following, and why. The first reason stays.
-    pub fn fail(&self, reason: String) {
+    pub fn fail(&self, reason: Failure) {
         self.sender.send_if_modified(|current| {
             let first = current.is_none();
             if first {
@@ -686,11 +697,11 @@ impl Health {
 
     /// The reason, when the indexer has stopped following.
     pub fn failure(&self) -> Option<String> {
-        self.sender.borrow().clone()
+        (self.sender.borrow().as_ref()).map(|failure| failure.reason.clone())
     }
 
     /// A receiver of the reason.
-    pub fn subscribe(&self) -> watch::Receiver<Option<String>> {
+    pub fn subscribe(&self) -> watch::Receiver<Option<Failure>> {
         self.sender.subscribe()
     }
 }
@@ -727,6 +738,18 @@ fn state_balance(state: &State, address: &[u8; 32], asset: &[u8; 32]) -> u128 {
         })
 }
 
+/// The code of [`IndexError::Storage`]. It is noted nowhere: the process ends on it.
+const STORAGE: &str = "storage_error";
+
+/// The code an error of the index stops the indexer with.
+fn code_of(error: &IndexError) -> &'static str {
+    match error {
+        IndexError::Reconciliation { .. } => "reconciliation",
+        IndexError::Storage(_) => STORAGE,
+        _ => "index_error",
+    }
+}
+
 /// The index, as the node thread's observer.
 pub struct IndexerObserver {
     index: Shared,
@@ -749,22 +772,28 @@ impl IndexerObserver {
 
     /// The reader of blocks on the chain the index is bound to: the ingest's own chain, else the
     /// one the index was pinned to when it was opened.
-    fn ingest_on_chain(&self) -> Ingest {
+    fn ingest_on_chain(&self) -> Result<Ingest, IndexError> {
         if self.ingest.chain.is_some() {
-            return self.ingest.clone();
+            return Ok(self.ingest.clone());
         }
         let pin = {
             let index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
-            index.pinned().ok().flatten()
+            index.pinned()?
         };
-        match pin {
+        Ok(match pin {
             Some(pin) => (self.ingest.clone()).with_chain(pin.chain_id, pin.genesis_hash),
             None => self.ingest.clone(),
-        }
+        })
     }
 
     fn stop(&self, code: &str, height: u32, id: &[u8; 32], note: &str) {
         heartwood_kernel::error!("The indexer stops following: {code} at block {height}: {note}");
+        let storage = code == STORAGE;
+        if storage {
+            // No halt is saved: the process ends, and the next start tries again.
+            let reason = note.to_owned();
+            return self.health.fail(Failure { reason, storage });
+        }
         let saved = {
             let index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
             index.halt(code, height, id)
@@ -772,7 +801,8 @@ impl IndexerObserver {
         if saved.is_err() {
             heartwood_kernel::error!("The halt of the indexer could not be saved in its index");
         }
-        self.health.fail(format!("{code}: {note}"));
+        let reason = format!("{code}: {note}");
+        self.health.fail(Failure { reason, storage });
     }
 
     /// Before serving, fill missing facts from verified primary history. A full
@@ -848,11 +878,17 @@ impl IndexerObserver {
         let round = applied.map_or(1, |applied| round_of(state, applied, by_slot));
         let name_of = |address: &[u8; 32]| name_in(state, address);
         let params = params_at_tip(&self.ingest.milestones, state.round(), height);
-        let ingest = self.ingest_on_chain();
+        let failed = |error: IndexError| (code_of(&error), height, error.to_string());
+        let ingest = self.ingest_on_chain().map_err(failed)?;
         let for_locks = Arc::clone(&self.index);
+        // The error of a lock's read: the derivation hears only that there is no such lock.
+        let unread = std::cell::RefCell::new(None);
         let lock_of = |id: &[u8; 32]| {
             let index = for_locks.lock().unwrap_or_else(PoisonError::into_inner);
-            index.lock_fact(id).ok().flatten()
+            index.lock_fact(id).unwrap_or_else(|error| {
+                unread.replace(Some(error));
+                None
+            })
         };
         let lookups = Lookups {
             name_of: &name_of,
@@ -880,14 +916,15 @@ impl IndexerObserver {
         } else {
             ingest.block(bytes, applied, round, params, &lookups)
         }
-        .map_err(|error| ("decode", height, error.to_string()))?;
+        .map_err(|error| match unread.take() {
+            Some(unread) => failed(unread),
+            None => ("decode", height, error.to_string()),
+        })?;
         // A block that starts a round (the state is in a round the index has no ranking for) saves
         // that round's ranking with it.
         let latest = {
             let index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
-            index
-                .latest_round(height)
-                .map_err(|error| ("index_error", height, error.to_string()))?
+            index.latest_round(height).map_err(failed)?
         };
         let next = latest.map_or(1, |latest| latest.saturating_add(1));
         let mut ranking = None;
@@ -961,13 +998,7 @@ impl IndexerObserver {
         let rules = index.history.as_ref().map(|_| tx_rules(params));
         index
             .write_block(&record, verify, true, rules.as_ref(), sealed)
-            .map_err(|error| {
-                let code = match error {
-                    IndexError::Reconciliation { .. } => "reconciliation",
-                    _ => "index_error",
-                };
-                (code, height, error.to_string())
-            })
+            .map_err(failed)
     }
 
     /// Bring the index and the state a start restored to one tip.
@@ -976,7 +1007,7 @@ impl IndexerObserver {
         if node == 0 {
             return Ok(());
         }
-        let failed = |error: IndexError| ("index_error", node, error.to_string());
+        let failed = |error: IndexError| (code_of(&error), node, error.to_string());
         let tip = {
             let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
             let tip = index.tip().map_err(failed)?;
@@ -1048,7 +1079,7 @@ impl CommitObserver for IndexerObserver {
         };
         if let Err(error) = reverted {
             self.stop(
-                "index_error",
+                code_of(&error),
                 height,
                 state.tip().id.as_bytes(),
                 &error.to_string(),
@@ -1141,7 +1172,10 @@ impl BlockSink for IndexerSink {
             if saved.is_err() {
                 heartwood_kernel::error!("The halt of the indexer could not be saved in its index");
             }
-            self.health.fail(format!("a block was refused: {code}"));
+            self.health.fail(Failure {
+                reason: format!("a block was refused: {code}"),
+                storage: false,
+            });
         }
         self.inner.refused(refused);
     }
@@ -1185,6 +1219,33 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn only_a_failure_of_the_storage_that_may_pass_has_its_code() {
+        use rusqlite::ffi;
+        let code = |primary: i32| {
+            let error = rusqlite::Error::SqliteFailure(ffi::Error::new(primary), None);
+            code_of(&IndexError::from(error))
+        };
+        let passing = [
+            ffi::SQLITE_BUSY,
+            ffi::SQLITE_LOCKED,
+            ffi::SQLITE_NOMEM,
+            ffi::SQLITE_IOERR,
+            ffi::SQLITE_FULL,
+            ffi::SQLITE_CANTOPEN,
+        ];
+        // Every primary code of SQLite, a damaged file and a broken constraint among them.
+        for primary in 1..=26 {
+            let expected = match passing.contains(&primary) {
+                true => STORAGE,
+                false => "index_error",
+            };
+            assert_eq!(code(primary), expected, "{primary}");
+        }
+        // An I/O error by its extended code, as SQLite gives it.
+        assert_eq!(code(ffi::SQLITE_IOERR_WRITE), STORAGE);
     }
 
     #[test]
