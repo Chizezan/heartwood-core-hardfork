@@ -27,6 +27,7 @@ use std::time::Duration;
 use heartwood_kernel::{Clock, SystemClock};
 
 use heartwood_primitives::mldsa::{self, MlDsaSeed};
+use heartwood_primitives::{Address, Hrp};
 
 mod hidepid_support;
 
@@ -570,6 +571,239 @@ fn internal_parse_argv_refuses_a_start_whose_lists_the_relay_would_refuse() {
         }
     }
     ok(&parse("forger", r#"{"whitelist": ["203.0.113.0/24"]}"#));
+}
+
+/// The roles a node's directory serves.
+const ROLES: [&str; 4] = ["relay", "core", "forger", "indexer"];
+
+/// What `internal parse-argv` says about the start of `role` with `flags`, in the configuration
+/// directory `config`.
+fn question(home: &Home, config: &Path, role: &str, flags: &[&str]) -> Output {
+    let mut command = home.built(&["internal", "parse-argv", "--", "/x/heartwood", role, "run"]);
+    command.args(flags).env("HEARTWOOD_PATH_CONFIG", config);
+    command.output().unwrap()
+}
+
+/// The configuration directory our own commands write for a development network, with a node key,
+/// one relay as the indexer needs it, and a checkpoint. Every role's question passes there.
+fn own_files(home: &Home) -> PathBuf {
+    let config = home.dir.join("cfg");
+    let run = |args: &[&str]| {
+        let mut command = home.built(args);
+        ok(&(command.env("HEARTWOOD_PATH_CONFIG", &config).output()).unwrap());
+    };
+    let (network, out) = (["--network", "devnet"], config.to_str().unwrap());
+    let generate = ["network", "generate", "--seed", "s", "--chain-only"];
+    run(&[&generate[..], &network, &["--out", out]].concat());
+    run(&[&["config", "publish"][..], &network].concat());
+    run(&[&["config", "node-key"][..], &network].concat());
+    let names = r#"{"token": "own", "network": "devnet"}"#;
+    fs::write(config.join("config.json"), names).unwrap();
+    let id = "ab".repeat(32);
+    let one = format!(r#"{{"list": [{{"ip": "203.0.113.5", "port": 27668, "nodeId": "{id}"}}]}}"#);
+    fs::write(config.join("peers.json"), one).unwrap();
+    let checkpoint = format!(r#"{{"height": 2, "blockId": "{id}", "finalizedHeight": 2}}"#);
+    fs::write(config.join("crypto/checkpoint.json"), checkpoint).unwrap();
+    for role in ROLES {
+        ok(&question(home, &config, role, &[]));
+        ok(&question(home, &config, role, &network));
+    }
+    config
+}
+
+/// Ask about every role while `file` of `config` holds `text`: refused with each of `words` for the
+/// roles `reads`, and passed for the others. The file is put back.
+fn asked_with(
+    home: &Home,
+    config: &Path,
+    (file, text_now): (&str, &str),
+    (reads, words): (&[&str], &[&str]),
+) {
+    let path = config.join(file);
+    let before = fs::read(&path).unwrap();
+    fs::write(&path, text_now).unwrap();
+    for role in ROLES {
+        let out = question(home, config, role, &[]);
+        if !reads.contains(&role) {
+            ok(&out);
+            continue;
+        }
+        let does_not = format!("this release does not start the {role} with it");
+        for part in words.iter().copied().chain([
+            &*does_not,
+            "correct the file, then run the update again",
+            "nothing was stopped",
+        ]) {
+            refused(&out, 2, part);
+        }
+    }
+    fs::write(&path, before).unwrap();
+}
+
+#[test]
+fn internal_parse_argv_refuses_a_start_that_reads_a_name_given_twice() {
+    let home = Home::new("parse-argv-names");
+    let config = own_files(&home);
+    let node = ["relay", "core", "indexer"];
+    for (file, name, reads) in [
+        ("config.json", "network", &ROLES[..]),
+        ("app.json", "relay", &ROLES),
+        ("peers.json", "list", &node),
+        ("crypto/network.json", "epoch", &ROLES),
+        ("crypto/milestones.json", "milestones", &ROLES),
+        ("crypto/genesisBlock.json", "id", &ROLES),
+        ("crypto/exceptions.json", "x", &ROLES),
+        ("genesis-manifest.json", "ceremonyNonce", &ROLES),
+        ("crypto/checkpoint.json", "height", &node),
+        ("node-key.json", "seed", &node),
+        // The relay reads whom it hosts.
+        ("validators.json", "format", &ROLES),
+    ] {
+        let text = fs::read_to_string(config.join(file)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let value = match value.get(name) {
+            Some(value) => format!("{name:?}: {value},"),
+            // The exceptions are empty.
+            None => format!("{name:?}: 1, {name:?}: 1"),
+        };
+        let twice = text.replacen('{', &format!("{{{value}"), 1);
+        let said = match file {
+            "node-key.json" => format!("it gives {name} twice"),
+            _ => format!("the name {name:?} is given twice in one object"),
+        };
+        let base = file.rsplit('/').next().unwrap();
+        asked_with(&home, &config, (file, &twice), (reads, &[base, &said]));
+    }
+    // No value of a key file is told.
+    for file in ["node-key.json", "validators.json"] {
+        let held = fs::read_to_string(config.join(file)).unwrap();
+        let (_, rest) = held.split_once("\"seed\": \"").unwrap();
+        let (seed, _) = rest.split_once('"').unwrap();
+        let twice = held.replacen("\"seed\"", &format!("\"seed\": \"{seed}\", \"seed\""), 1);
+        fs::write(config.join(file), twice).unwrap();
+        let out = question(&home, &config, "relay", &[]);
+        refused(&out, 2, "seed");
+        assert!(!text(&out.stderr).contains(seed), "{file}");
+        fs::write(config.join(file), held).unwrap();
+    }
+    // A config.json that no start reads, since both flags are given, stops nothing; nor does a file
+    // that is missing or that no start could read: that is the start's matter.
+    fs::write(
+        config.join("config.json"),
+        r#"{"token": "a", "token": "a"}"#,
+    )
+    .unwrap();
+    for role in ROLES {
+        let flags = ["--token", "own", "--network", "devnet"];
+        ok(&question(&home, &config, role, &flags));
+    }
+    fs::write(config.join("config.json"), r#"{"network": "devnet"}"#).unwrap();
+    for file in ["node-key.json", "validators.json", "peers.json", "app.json"] {
+        let path = config.join(file);
+        for broken in ["{", "[]", "{}"] {
+            fs::write(&path, broken).unwrap();
+            for role in ROLES {
+                ok(&question(&home, &config, role, &[]));
+            }
+        }
+        fs::remove_file(&path).unwrap();
+        for role in ROLES {
+            ok(&question(&home, &config, role, &[]));
+        }
+    }
+}
+
+#[test]
+fn internal_parse_argv_refuses_a_start_whose_key_file_lists_one_validator_twice() {
+    let home = Home::new("parse-argv-validators");
+    let config = own_files(&home);
+    let text = fs::read_to_string(config.join("validators.json")).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let first = file["validators"][0]["address"].as_str().unwrap();
+    let address = Address::parse(first, Hrp::Tice).unwrap();
+    for again in [address.to_text(Hrp::Ice), first.to_uppercase()] {
+        let mut twice = file.clone();
+        twice["validators"][1]["address"] = again.into();
+        let twice = twice.to_string();
+        let words = ["validators.json lists the validator", "twice"];
+        // A relay takes the two entries as one.
+        let reads = ["core", "forger"];
+        asked_with(
+            &home,
+            &config,
+            ("validators.json", &twice),
+            (&reads, &words),
+        );
+        // So does a core role without a forger.
+        let app = fs::read_to_string(config.join("app.json")).unwrap();
+        let mut none: serde_json::Value = serde_json::from_str(&app).unwrap();
+        let plugins = none["core"]["plugins"].as_array_mut().unwrap();
+        plugins.retain(|plugin| plugin["package"] != "heartwood-forger");
+        fs::write(config.join("validators.json"), &twice).unwrap();
+        fs::write(config.join("app.json"), none.to_string()).unwrap();
+        ok(&question(&home, &config, "core", &[]));
+        refused(&question(&home, &config, "forger", &[]), 2, "twice");
+        fs::write(config.join("validators.json"), &text).unwrap();
+        fs::write(config.join("app.json"), app).unwrap();
+    }
+}
+
+#[test]
+fn internal_parse_argv_refuses_an_indexer_whose_relay_is_no_single_address() {
+    let home = Home::new("parse-argv-one-relay");
+    let config = own_files(&home);
+    let text = fs::read_to_string(config.join("peers.json")).unwrap();
+    for wrong in ["203.0.113.5/32", "203.0.113.09"] {
+        let now = text.replace("203.0.113.5", wrong);
+        let named = format!("{wrong:?} in peers.json is no single address");
+        let words = [&*named, "write one address"];
+        asked_with(&home, &config, ("peers.json", &now), (&["indexer"], &words));
+    }
+    let mapped = text.replace("203.0.113.5", "::ffff:203.0.113.5");
+    asked_with(&home, &config, ("peers.json", &mapped), (&[], &[]));
+}
+
+#[test]
+fn internal_parse_argv_refuses_a_start_whose_milestones_change_the_block_time() {
+    let home = Home::new("parse-argv-block-time");
+    let config = own_files(&home);
+    let text = fs::read_to_string(config.join("crypto/milestones.json")).unwrap();
+    let mut file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let time = file["milestones"][0]["blockTime"].as_u64().unwrap();
+    let later = serde_json::json!({"height": 4_000_000_000_u32, "blockTime": time + 1});
+    file["milestones"].as_array_mut().unwrap().push(later);
+    let words = ["milestones.json: block_time_changed", "4000000000"];
+    let now = file.to_string();
+    asked_with(
+        &home,
+        &config,
+        ("crypto/milestones.json", &now),
+        (&ROLES, &words),
+    );
+}
+
+/// The files of a devnet's nodes, whose roles are a relay and a forger, or one core.
+#[cfg(feature = "devnet")]
+#[test]
+fn internal_parse_argv_passes_every_node_of_a_new_devnet() {
+    let home = Home::new("parse-argv-devnet");
+    let prefix = std::env::var("HEARTWOOD_DEVNET_PREFIX").unwrap_or_else(|_| "127.10.0".into());
+    for core in [false, true] {
+        let root = home.dir.join(format!("devnet-{core}"));
+        let mut args = vec!["devnet", "--dir", root.to_str().unwrap(), "init"];
+        args.extend(["--validators", "3", "--address-prefix", &prefix]);
+        args.extend(core.then_some("--core"));
+        ok(&home.built(&args).output().unwrap());
+        for node in ["node1", "node2", "node3"] {
+            let config = root.join(node).join("config");
+            assert!(config.join("node-key.json").is_file());
+            for role in ROLES {
+                ok(&question(&home, &config, role, &[]));
+                let flags = ["--token", node, "--network", "devnet"];
+                ok(&question(&home, &config, role, &flags));
+            }
+        }
+    }
 }
 
 #[test]

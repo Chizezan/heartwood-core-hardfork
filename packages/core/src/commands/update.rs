@@ -13,7 +13,8 @@
 //! 4. Before anything stops: each role to restart must run this file and pass its start checks,
 //!    the new binary must parse its command line (`internal parse-argv`, which also refuses a
 //!    start whose `app.json` the new binary would refuse for a package listed twice in a profile
-//!    or for its peer-to-peer options, such as an address range in `whitelist`, so that the update
+//!    or for its peer-to-peer options, such as an address range in `whitelist`, or whose files it
+//!    is the first to refuse, such as one that gives a name twice, so that the update
 //!    of a role that runs with such a file stops here), the version floor in
 //!    force must admit the new version, and a store or index schema change needs `--yes`. An
 //!    indexer whose index the binary to be run does not read, or whose index cannot be read, is
@@ -138,7 +139,8 @@ pub enum Internal {
     OfferRollback(super::snapshot::RollbackFlags),
     /// Exit 0 when this binary parses the command line after `--` (the program first), 2 when not,
     /// or when it is a role's start or run whose `app.json` lists a package twice in a profile or
-    /// holds peer-to-peer options that a relay or core refuses (this binary would not start it).
+    /// holds peer-to-peer options that a relay or core refuses, or whose files hold what this
+    /// release is the first to refuse (this binary would not start it).
     ParseArgv {
         /// The command line.
         #[arg(last = true, num_args = 0.., allow_hyphen_values = true)]
@@ -156,7 +158,7 @@ pub fn run_internal(command: Internal) -> ExitCode {
         Internal::OfferRollback(_) => return ExitCode::FAILURE,
     };
     match super::parse(argv) {
-        Ok(command) => match app_refusal(&command) {
+        Ok(command) => match app_refusal(&command).or_else(|| new_refusal(&command)) {
             None => ExitCode::SUCCESS,
             Some(why) => {
                 eprintln!("{why}");
@@ -227,6 +229,85 @@ fn app_refusal(command: &super::Command) -> Option<String> {
         instance.paths.config.join("app.json").display(),
         role.name()
     ))
+}
+
+/// What the refusals of a start say that 0.2.3 did not have, or had only once the role was up: a
+/// name given twice (the node key's file says it in its own words), a validator listed twice, an
+/// indexer's relay that is no single address, a block time that changes.
+const NEW_REFUSALS: [&str; 5] = [
+    "is given twice in one object",
+    "is malformed: it gives ",
+    "validators.json lists the validator ",
+    " in peers.json is no single address",
+    "block_time_changed",
+];
+
+/// For `internal parse-argv`: why the files of a role's start `command` stop that start on this
+/// release and did not on the one before ([`NEW_REFUSALS`]). The start's own readers say it, so
+/// that nothing is refused here that the start takes. Every other refusal is left to the start:
+/// this process may be another user's, with other variables.
+fn new_refusal(command: &super::Command) -> Option<String> {
+    let (role, flags) = started(command)?;
+    let why = check_files(role, flags).err()?;
+    let new = NEW_REFUSALS.iter().any(|said| why.contains(said));
+    new.then(|| {
+        format!(
+            "{why}: correct the file, then run the update again: this release does not start the {} with it; nothing was stopped",
+            role.name()
+        )
+    })
+}
+
+/// Read the files that a start of `role` with `flags` reads, as that start does. A key file's text
+/// is wiped by its reader; no sealed key is opened.
+fn check_files(role: Role, flags: heartwood_cli::instance::InstanceFlags) -> Result<(), String> {
+    use crate::app::{hardening::harden_process_for, indexer, network, relay::process_context};
+    use crate::config::{ForgerConfig, RelayConfig};
+    use heartwood_kernel::config::Role as Profile;
+    let (process, home, cwd) = process_context()?;
+    let (token, network) = (flags.token, flags.network);
+    let forger_keys = |forger: &ForgerConfig| {
+        let base = &forger.base;
+        harden_process_for(&base.network)?;
+        heartwood_cli::config_forger::describe_for_start(
+            &base.paths.config,
+            &base.network,
+            &base.token,
+        )
+        .map(drop)
+        .map_err(|error| error.to_string())
+    };
+    let profile = match role {
+        Role::Forger => {
+            let run = super::forger::ForgerRun {
+                token,
+                network,
+                ..Default::default()
+            };
+            return forger_keys(&ForgerConfig::load(&run, &process, &home, &cwd)?);
+        }
+        Role::Relay => Profile::Relay,
+        Role::Core => Profile::Core,
+        Role::Indexer => Profile::Indexer,
+    };
+    let run = super::relay::RelayRun {
+        token,
+        network,
+        ..Default::default()
+    };
+    let config = RelayConfig::load_as(profile, &run, &process, &home, &cwd).map_err(message)?;
+    if role == Role::Indexer {
+        indexer::check_one_relay(&config).map_err(message)?;
+    }
+    if let Some(forger) = config.forger().filter(|_| role == Role::Core) {
+        forger_keys(&forger)?;
+    }
+    let dir = &config.paths.config;
+    harden_process_for(&config.network)?;
+    let refused_on = (!heartwood_cli::config_forger::plaintext_allowed(&config.network))
+        .then_some(&*config.network);
+    heartwood_p2p::identity::load_stored(dir, refused_on).map_err(message)?;
+    network::hosted_validators(dir, config.crypto.network.hrp).map(drop)
 }
 
 /// How a run of `update` that did not fail ended.
