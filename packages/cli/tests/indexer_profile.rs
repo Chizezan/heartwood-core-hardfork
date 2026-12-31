@@ -137,7 +137,9 @@ fn seeds_of_an_indexer() -> usize {
         "/// The address",
     ));
     assert!(
-        rule.contains("[only] if only.node_id.is_some() && peers.sources.is_empty() => Ok(())"),
+        rule.contains(
+            "[only] if only.node_id.is_some() && peers.sources.is_empty() => match seed_ip(only) { Some(_) => Ok(()), None => Err("
+        ),
         "the indexer's one-relay rule changed"
     );
     assert!(
