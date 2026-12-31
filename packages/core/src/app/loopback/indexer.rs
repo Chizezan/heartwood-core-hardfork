@@ -50,14 +50,19 @@ fn indexer_tree(
     (tree, config)
 }
 
-/// The indexer started at `ip:port` on loopback.
-async fn indexing_at(config: &RelayConfig, ip: Ipv4Addr, port: u16) -> Indexing {
+/// What a start of the indexer at `ip:port` on loopback has prepared.
+fn prepared_at(config: &RelayConfig, ip: Ipv4Addr, port: u16) -> crate::app::relay::Prepared {
     let mut prepared = prepare(config, &RelayRun::default()).expect("an indexer in order");
     prepared.p2p.host = ip.into();
     prepared.p2p.port = port;
     prepared.p2p.addressing = heartwood_p2p::devnet::Addressing::Alias { address: ip.into() };
     prepared.p2p.remote_access = vec!["127.0.0.1".to_owned()];
-    Indexing::start(config, prepared)
+    prepared
+}
+
+/// The indexer started at `ip:port` on loopback.
+async fn indexing_at(config: &RelayConfig, ip: Ipv4Addr, port: u16) -> Indexing {
+    Indexing::start(config, prepared_at(config, ip, port))
         .await
         .expect("an indexer that follows")
 }
@@ -630,6 +635,83 @@ async fn an_indexer_whose_index_has_no_room_ends_and_follows_again_after_a_start
             "block {height}"
         );
     }
+    indexing.stop(Ok(())).await.expect("a clean stop");
+    chain.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_that_cannot_read_or_write_a_store_ends_and_takes_no_block_back() {
+    use heartwood_blockchain::rollback;
+    let chain = followed("indexer-unread", (85, 86), None).await;
+    let indexing = chain.start().await;
+    reach(&chain.a, 7).await;
+    chain.caught_up(&indexing).await;
+    let store = indexing.serving.view.store.clone();
+    until("the indexer's store to show block 7", 60, || {
+        store.block_id_at(7).unwrap().is_some()
+    })
+    .await;
+    drop(store);
+    indexing.stop(Ok(())).await.expect("a clean stop");
+    let prepared = || prepared_at(&chain.config, chain.at.0, chain.at.1);
+    let height = |prepared: &crate::app::relay::Prepared| prepared.restored.state.height();
+
+    // The node's store is behind the index, and the index does not give the id at the store's tip.
+    let node = {
+        let mut prepared = prepared();
+        let plan = rollback::plan_on(
+            prepared.store.database(),
+            (None, Some(2)),
+            height(&prepared),
+            &chain.config.crypto.milestones,
+        )
+        .expect("a rollback of two blocks");
+        rollback::roll_back(&mut prepared.store, &plan).expect("two blocks back");
+        plan.target
+    };
+    let file = index_path(&chain.config.paths.data);
+    let edit = |id: &[u8]| -> Vec<u8> {
+        let db = rusqlite::Connection::open(&file).unwrap();
+        let held = db
+            .query_row("SELECT id FROM blocks WHERE height = ?1", [node], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let set = "UPDATE blocks SET id = ?1 WHERE height = ?2";
+        assert_eq!(db.execute(set, rusqlite::params![id, node]).unwrap(), 1);
+        held
+    };
+    let id = edit(&[7; 5]);
+    let first = prepared();
+    assert_eq!(height(&first), node);
+    let ended = Indexing::start(&chain.config, first).await.map(drop);
+    let left = prepared();
+    assert_eq!(height(&left), node, "the store went back: {ended:?}");
+    drop(left);
+    let error = ended.expect_err("a start that cannot read the index");
+    assert!(error.to_string().contains("malformed row"), "{error}");
+    edit(&id);
+
+    // The index is behind the store, and another process holds the store.
+    assert!(Index::open(&file).unwrap().revert_to(node - 1).unwrap() >= 1);
+    let second = prepared();
+    let path = chain.config.paths.data.join("database/blockchain.db");
+    let held = rusqlite::Connection::open(path).unwrap();
+    held.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // The way back waits five seconds for the store. Two seconds later it can be written again.
+    let released = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(7));
+        held.execute_batch("ROLLBACK").unwrap();
+    });
+    let ended = Indexing::start(&chain.config, second).await.map(drop);
+    released.join().unwrap();
+    let error = ended.expect_err("a start whose store takes no write");
+    assert!(error.to_string().contains("locked"), "{error}");
+
+    // Both can be used again: the next start follows.
+    let indexing = chain.start().await;
+    chain.caught_up(&indexing).await;
+    assert_eq!(indexing.health.failure(), None);
     indexing.stop(Ok(())).await.expect("a clean stop");
     chain.stop().await;
 }
