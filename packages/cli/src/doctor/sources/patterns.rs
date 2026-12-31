@@ -92,6 +92,7 @@ pub const TEMPLATES: &[Template] = &[
     t("StatusAskedAgain", Relay, Info, &["A peer asked this relay for its status again: attestations leave it again"], None, "packages/p2p/src/status_server.rs"),
     t("PoolBusy", Relay, Warning, &["The pool had no room for ", " post(s) and ", " request(s) of peers and ", " request(s) of the forger since the last such line"], None, "packages/core/src/app/services.rs"),
     t("BlockReceived", Relay, Info, &["Received new block forged by validator ", " (#", ") at height ", " with ", " reward on ", ""], Some("📦"), "packages/p2p/src/server/controllers/blocks.rs"),
+    t("ClockApart", Relay, Warning, &["This host's clock and the chain are about ", " s apart: the middle one of the last 5 new blocks of peers came that much too ", " for its slot. The clock of this host may be wrong, or those of the hosts that forge. Check it (heartwood doctor, clock.sync): a validator whose clock is wrong loses its blocks"], None, "packages/p2p/src/server/controllers/blocks.rs"),
     t("RemoteAccessNoMatch", Relay, Warning, &["The remoteAccess entry ", " matches no address: it admits no forger"], None, "packages/p2p/src/server/controllers/mod.rs"),
     t("RemoteAccessEmpty", Relay, Warning, &["remoteAccess admits no address: no forger can reach this relay's internal routes"], None, "packages/p2p/src/server/controllers/mod.rs"),
     t("RemoteAccessEmpty", Relay, Warning, &["remoteAccess is empty: no forger can reach this relay's internal routes"], None, "packages/core/src/app/relay.rs"),
@@ -457,6 +458,7 @@ fn build(kind: &str, c: &[&str]) -> Option<LineKind> {
             K::StatusUnasked
         }
         "RoundOffClock" if n(1).is_some() => K::RoundOffClock,
+        "ClockApart" if n(0).is_some() && ["early", "late"].contains(c.get(1)?) => K::ClockApart,
         "PeersRefreshedAfterFork" => K::PeersRefreshedAfterFork {
             peers: count(c.first()?)?,
         },

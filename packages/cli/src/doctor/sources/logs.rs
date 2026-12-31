@@ -195,6 +195,9 @@ pub enum LineKind {
         /// The block's height.
         height: u32,
     },
+    /// "This host's clock and the chain are about N s apart: ...": the new blocks of peers come far
+    /// from the start of their slots.
+    ClockApart,
     /// "No peer has asked this relay for its status for N minutes, ...": no other node holds the
     /// relay as a peer, so the attestations of its linked validators reach no other node.
     StatusUnasked,

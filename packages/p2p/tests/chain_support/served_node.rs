@@ -534,6 +534,17 @@ pub fn controllers_with(
     options: P2pOptions,
 ) -> Controllers {
     let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    controllers_at(node, peers, scoring, hidden, (options, clock))
+}
+
+/// [`controllers_with`] by the clock `clock`.
+pub fn controllers_at(
+    node: &Arc<ServedNode>,
+    peers: Arc<dyn PeerSide>,
+    scoring: Arc<Scoring>,
+    hidden: HiddenPeers,
+    (options, clock): (P2pOptions, Arc<ManualClock>),
+) -> Controllers {
     let services: Arc<dyn NodeServices> = node.clone();
     let attestation = Arc::new(AttestationLinks::new(Arc::clone(&services), clock.clone()));
     let status = Arc::new(StatusServer::new(

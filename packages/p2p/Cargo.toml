@@ -264,6 +264,11 @@ required-features = ["node"]
 name = "controller_blocks"
 required-features = ["node", "difftest"]
 
+# The warning of a relay whose clock and chain do not fit together, by when its peers' blocks come.
+[[test]]
+name = "block_arrival"
+required-features = ["node", "difftest"]
+
 # The hello of a node over its chain, and the judgement of a peer's hello and validator claim.
 [[test]]
 name = "hello_judge"

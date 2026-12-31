@@ -27,7 +27,10 @@
 //! monitor and leaves the socket open. The
 //! genesis block is never sent: a request below the first block after it starts at that block.
 
+use std::sync::{Mutex, PoisonError};
+
 use heartwood_crypto::blocks::{BlockError, BlockHeader, BlockWitness, GENESIS_HEIGHT};
+use heartwood_crypto::crypto::slots;
 use heartwood_kernel::{ChainLink, debug, info, is_block_chained, warning};
 use heartwood_p2p_wire::codecs::blocks::{
     cut_to_limit, get_blocks_decode_request, get_blocks_encode_response, post_block_decode_request,
@@ -38,6 +41,7 @@ use heartwood_p2p_wire::messages::blocks::PostBlockResponse;
 use heartwood_primitives::Address;
 use heartwood_primitives::mldsa::VerifyOutcome;
 
+use super::arrivals::Arrivals;
 use super::{ControllerParts, internal, invalid};
 use crate::broadcaster::{grouped, plural};
 use crate::chain::ChainBlock;
@@ -101,6 +105,7 @@ fn is_a_version_not_reached(error: &BlockError) -> bool {
 /// postBlock.
 pub async fn post_block(
     parts: &ControllerParts,
+    arrivals: &Mutex<Arrivals>,
     request: &ServerRequest,
 ) -> Result<Vec<u8>, ServerRefusal> {
     let posted = post_block_decode_request(&request.payload).map_err(invalid)?;
@@ -146,6 +151,7 @@ pub async fn post_block(
         if parts.node.ping_block_id(&block.id, header.height, copy) {
             return Ok(answer(true, last_height()));
         }
+        note_arrival(parts, arrivals, &block);
         let next = ChainLink {
             id: *block.id.as_bytes(),
             previous_block: header.previous_block,
@@ -226,18 +232,52 @@ pub async fn post_block(
     Ok(answer(true, last_height()))
 }
 
+/// Note when a new block of a peer came, against the start of its slot, and warn when the last ones
+/// came half a block time or more off (see [`Arrivals`]). A block counts when it is above the tip
+/// and the blocks noted before, and signed by a validator with a seat, so that no other peer can
+/// bring the warning about. Nothing is refused for it.
+fn note_arrival(parts: &ControllerParts, arrivals: &Mutex<Arrivals>, block: &ChainBlock) {
+    let (now, at) = (parts.clock.monotonic_ms(), parts.clock.now_ms());
+    let (chain, header) = (parts.node.chain(), &block.header);
+    let held = || arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+    if header.height <= chain.last_block().height()
+        || !held().is_new(header.height, now)
+        || !signed_by_a_seat(parts, block)
+    {
+        return;
+    }
+    let block_time = (chain.milestones().at(header.height).block_time).map_or(1, u64::from);
+    let start = slots::slot_info(i64::from(header.timestamp), block_time).start_time;
+    let start = start.saturating_add(i64::from(chain.network().epoch_seconds));
+    let late = at.saturating_sub(start.saturating_mul(1_000));
+    let half = block_time.saturating_mul(500);
+    if let Some(late) = held().note(header.height, late, half, now) {
+        let seconds = late.unsigned_abs().saturating_add(500) / 1_000;
+        let side = if late < 0 { "early" } else { "late" };
+        warning!(
+            "This host's clock and the chain are about {seconds} s apart: the middle one of the last 5 new blocks of peers came that much too {side} for its slot. The clock of this host may be wrong, or those of the hosts that forge. Check it (heartwood doctor, clock.sync): a validator whose clock is wrong loses its blocks"
+        );
+    }
+}
+
 /// Whether `block` can be the child of `parent`, as far as its header and its signature tell: at
 /// the next height, later than it, and signed by a validator with a seat in its round. The
 /// schedule of the slot is not asked for: on another branch the round may be in another order. The
 /// signature is checked last; a caller posts within the route's limit, so that is what it costs.
 fn follows_signed(parts: &ControllerParts, block: &ChainBlock, parent: &BlockHeader) -> bool {
     let header = &block.header;
-    let BlockWitness::Signature(signature) = &block.witness else {
-        return false;
-    };
     if parent.height.checked_add(1) != Some(header.height) || header.timestamp <= parent.timestamp {
         return false;
     }
+    signed_by_a_seat(parts, block)
+}
+
+/// Whether `block` is signed by its producer, a validator with a seat in the block's round.
+fn signed_by_a_seat(parts: &ControllerParts, block: &ChainBlock) -> bool {
+    let header = &block.header;
+    let BlockWitness::Signature(signature) = &block.witness else {
+        return false;
+    };
     let (Some(key), Some(identity)) = (
         parts.node.producer_key(header),
         parts.node.chain().chain_identity(),

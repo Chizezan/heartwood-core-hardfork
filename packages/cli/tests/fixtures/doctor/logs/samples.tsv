@@ -34,6 +34,8 @@ relay	warning	DoubleForgingDetected	Detected double forging by alice
 relay	warning	AttestationSessionReplaced	A new attestation session from 192.0.2.4 replaces the session from 192.0.2.5
 relay	warning	AttestationKeysRepeated	The attestation session from 192.0.2.4 declares 2 keys again; each copy counts as a validator on this node
 relay	info	BlockReceived	Received new block forged by validator alice (#12) at height 1,301 with 3 TOKEN reward on devnet
+relay	warning	ClockApart	This host's clock and the chain are about 12 s apart: the middle one of the last 5 new blocks of peers came that much too late for its slot. The clock of this host may be wrong, or those of the hosts that forge. Check it (heartwood doctor, clock.sync): a validator whose clock is wrong loses its blocks
+relay	warning	ClockApart	This host's clock and the chain are about 4 s apart: the middle one of the last 5 new blocks of peers came that much too early for its slot. The clock of this host may be wrong, or those of the hosts that forge. Check it (heartwood doctor, clock.sync): a validator whose clock is wrong loses its blocks
 relay	warning	RemoteAccessNoMatch	The remoteAccess entry 198.51.100.0/24 matches no address: it admits no forger
 relay	warning	RemoteAccessEmpty	remoteAccess admits no address: no forger can reach this relay's internal routes
 relay	warning	RemoteAccessEmpty	remoteAccess is empty: no forger can reach this relay's internal routes

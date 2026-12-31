@@ -407,14 +407,43 @@ fn symptoms() -> Vec<Case> {
         cases.push(case(name, id, view, vec![ex(subject, status, key)]));
     };
     let quiet = || symptoms_view(Vec::new(), Vec::new(), 8);
-    // The relay of this tree writes no line when it discards a block for its slot: its clean
-    // log says nothing either way.
+    // The relay judges its clock by the last five new blocks of its peers: a clean log with fewer
+    // says nothing either way.
+    let blocks = |count| {
+        let line = "Received new block forged by validator alice (#12) at height 1,301 with 3 TOKEN reward on devnet 📦";
+        let kinds = super::classified(Role::Relay, Level::Info, &vec![line; count]);
+        kinds.into_iter().map(|k| (EPOCH_MS, k)).collect::<Vec<_>>()
+    };
     add(
         "relay log clean",
         quiet(),
         RELAY,
         Status::Unknown,
-        "unknown",
+        "too-few",
+    );
+    add(
+        "relay log clean with four blocks",
+        symptoms_view(blocks(4), Vec::new(), 8),
+        RELAY,
+        Status::Unknown,
+        "too-few",
+    );
+    add(
+        "relay log clean with five blocks",
+        symptoms_view(blocks(5), Vec::new(), 8),
+        RELAY,
+        Status::Pass,
+        "clean",
+    );
+    let apart = "This host's clock and the chain are about 12 s apart: the middle one of the last 5 new blocks of peers came that much too late for its slot. The clock of this host may be wrong, or those of the hosts that forge. Check it (heartwood doctor, clock.sync): a validator whose clock is wrong loses its blocks";
+    let apart = super::classified(Role::Relay, Level::Warning, &[apart]);
+    let apart = apart.into_iter().map(|k| (EPOCH_MS, k));
+    add(
+        "the relay's clock and the chain apart",
+        symptoms_view(apart.chain(blocks(9)).collect(), Vec::new(), 8),
+        RELAY,
+        Status::Warn,
+        "apart",
     );
     add("forger log clean", quiet(), FORGER, Status::Pass, "clean");
     let off = "The relay's round is for slot 9000, 450 slots from this forger's own clock (slot 8550): the next check is at most one slot away, and another relay is taken if one is ready";
