@@ -116,6 +116,9 @@
 - An address in `peers.json` that is written with leading zeros or as an IPv4 address inside an IPv6 one is now pinned to its `nodeId` and is the same seed as its plain form. An entry that is no single address, such as one with a prefix length, is named in a warning at the start, and an indexer whose only relay is such an entry does not start and says what to write.
 - An IPv6 address in brackets in `whitelist` or `blacklist` now matches the peer, and the glob of a host name, which matches no peer, is named in a warning.
 - A relay does not list a peer to others while the last key proven at its address is another than the one the peer was identified by, and it judges `hiddenPeers` by the same node id that the entry would carry.
+- The commands on `validators.json` take a validator under `ice1` and `tice1` as one, and the forger refuses a file that lists it under both. An address of another network is still refused at the start (#330).
+- A name given twice in one object of a configuration, network or key file is refused, and the name is told. Before, the last one counted and nothing was said. Correct such a file before the update (#356).
+- The refusal of a wrong address in `validators.json` or `--never-signed` names the place and the address, before the forger or the core starts. A name in `validators.json` that is not known, such as a mistyped `pendingConsensus`, is a warning at the start (#381).
 
 ## v0.2.3-testnet.1
 

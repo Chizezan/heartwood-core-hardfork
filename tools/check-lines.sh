@@ -586,7 +586,9 @@ CHECKS=(
     # heartwood-crypto with the asset group's thirteen operations in the transaction codec beside the recovery record, its loader rules and the
     # release checkpoint file measures 10,251 on the merged head and gets 10,300 (the ceiling of 10,300); nothing is trimmed.
     # On the merge of the asset skeleton with the line both counters measure 10,251; the ceiling stays 10,300.
-    "heartwood-crypto:packages/crypto/src:10850"
+    # heartwood-crypto goes from 10,850 to 10,900 for the check that no object of a JSON file gives a name twice, which
+    # was in heartwood-cli and now serves every file that an operator writes; it measures 10,898, nothing trimmed.
+    "heartwood-crypto:packages/crypto/src:10900"
     "heartwood-crypto milestone keys:packages/crypto/src/managers/pq_keys.rs:"
     "heartwood-crypto version 4 transactions:packages/crypto/src/transactions/codec_v4.rs packages/crypto/src/transactions/factory/v4.rs packages/crypto/src/transactions/types/v4.rs packages/crypto/src/transactions/types/key_rotate.rs packages/crypto/src/transactions/types/second_signature.rs:"
     "heartwood-crypto version 1 blocks:packages/crypto/src/blocks/block_v1.rs packages/crypto/src/blocks/codec_v1.rs packages/crypto/src/merkle.rs:"
