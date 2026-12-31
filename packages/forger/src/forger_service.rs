@@ -100,7 +100,8 @@ pub const MINIMUM_MS: i64 = 2_000;
 pub const RETRY_MS: u64 = 2_000;
 /// The most slots the relay's round may be from the forger's own clock before the operator is told.
 const MAX_SLOTS_OFF: u64 = 1;
-/// How many attempts in a row may end out of sync before the relay is passed over for another.
+/// How many attempts in a row may end out of sync, or on answers of the relay that cannot be signed
+/// on, before the relay is passed over for another.
 const PASS_OVER_AFTER: u32 = 2;
 /// The wait between two attempts in a slot.
 pub const ATTEMPT_PAUSE_MS: u64 = 1_000;
@@ -378,6 +379,21 @@ impl SignFailure {
                 | SignFailure::WouldContradict(_)
         )
     }
+
+    /// Whether the refusal is one of what the relay answered, so that another relay may answer
+    /// what can be signed on. Not a refusal of this forger's own record, keys or clock: the attempt
+    /// after a block of its own ends [`SignFailure::AboveClock`] on a relay that is well.
+    fn is_of_the_answer(&self) -> bool {
+        matches!(
+            self,
+            SignFailure::NoKeyInForce { .. }
+                | SignFailure::Skipped(_)
+                | SignFailure::ViewNotBelowHeight { .. }
+                | SignFailure::NoView
+                | SignFailure::ViewForAnotherTip { .. }
+                | SignFailure::NoSetHash
+        )
+    }
 }
 
 /// Why a check or an attempt failed: a relay's error, logged gracefully, or any other, whose
@@ -530,7 +546,8 @@ struct State {
     failures_logged: (Option<i64>, Vec<String>),
     /// The slot of the forger's own clock in which a round off the clock was logged last.
     round_off_logged: Option<i64>,
-    /// How many attempts in a row ended out of sync or on a relay that does not allow forging.
+    /// How many attempts in a row ended out of sync, on a relay that does not allow forging or on
+    /// answers of the relay that cannot be signed on.
     out_of_sync_ends: u32,
     /// Whether the run of such ends was told to the operator for a relay that does not allow it.
     gate_told: bool,
@@ -1271,11 +1288,16 @@ impl<L: RelayLink + 'static> Inner<L> {
         }
     }
 
-    /// Count the attempts that end out of sync, or on a relay that does not allow forging, in a
-    /// row: after [`PASS_OVER_AFTER`] of them the relay is passed over for another that is ready,
+    /// Count the attempts that end out of sync, on a relay that does not allow forging, or on
+    /// answers that cannot be signed on ([`SignFailure::is_of_the_answer`]), in a row: after [`PASS_OVER_AFTER`] of them the relay is passed over for another that is ready,
     /// and the count starts again. A relay that does not allow forging is told once for each run.
     fn count_out_of_sync(&self, end: &Result<AttemptEnd, Failure>) {
         let gate = matches!(end, Ok(AttemptEnd::Gate));
+        let counts = match end {
+            Ok(AttemptEnd::OutOfSync | AttemptEnd::Gate) => true,
+            Ok(AttemptEnd::Unsigned(refusal)) => refusal.is_of_the_answer(),
+            _ => false,
+        };
         let pass = {
             let mut state = self.state();
             if gate && !std::mem::replace(&mut state.gate_told, true) {
@@ -1284,8 +1306,8 @@ impl<L: RelayLink + 'static> Inner<L> {
                     "The relay {relay} does not allow forging now (it is not synced, or its quorum is too small): after two such attempts in a row another relay is taken if one is ready"
                 );
             }
-            match end {
-                Ok(AttemptEnd::OutOfSync | AttemptEnd::Gate) => {
+            match counts {
+                true => {
                     state.out_of_sync_ends = state.out_of_sync_ends.saturating_add(1);
                     let pass = state.out_of_sync_ends >= PASS_OVER_AFTER;
                     if pass {
@@ -1293,7 +1315,7 @@ impl<L: RelayLink + 'static> Inner<L> {
                     }
                     pass
                 }
-                _ => {
+                false => {
                     (state.out_of_sync_ends, state.gate_told) = (0, false);
                     false
                 }
@@ -2364,6 +2386,63 @@ mod tests {
         assert_eq!(newly_unseated(&mut seated, vec![false, true, false]), [0]);
         assert_eq!(newly_unseated(&mut seated, vec![false, true, false]), none);
         assert_eq!(newly_unseated(&mut seated, vec![true, false, false]), [1]);
+    }
+
+    /// Only what the relay answered counts toward passing it over: the forger's own clock, record,
+    /// keys, disk and operator's statements would refuse the same beside another relay.
+    #[test]
+    fn a_refusal_counts_against_the_relay_only_when_it_is_of_its_answer() {
+        let skipped = Skip::PreviousForgedNotBelowHeight { prev: 2, height: 2 };
+        let lower = Skip::PrevotedDecreased {
+            view: 1,
+            recorded: 2,
+        };
+        for of_the_answer in [
+            SignFailure::NoView,
+            SignFailure::ViewForAnotherTip {
+                view_tip: 1,
+                tip: 2,
+            },
+            SignFailure::ViewNotBelowHeight { view: 3, height: 3 },
+            SignFailure::NoSetHash,
+            SignFailure::NoKeyInForce { round: 1 },
+            SignFailure::Skipped(skipped),
+            SignFailure::Skipped(lower),
+        ] {
+            assert!(of_the_answer.is_of_the_answer(), "{of_the_answer:?}");
+        }
+        let above = AboveClock::check("a height", 9, Some(2)).expect_err("above");
+        for own in [
+            SignFailure::AboveClock(above),
+            SignFailure::KeyMismatch { round: 1 },
+            SignFailure::Refused {
+                slot: 1,
+                recorded_slot: 2,
+            },
+            SignFailure::OtherKey { recorded_slot: 2 },
+            SignFailure::Superseded { height: 2 },
+            SignFailure::OutOfWindow {
+                slot: 9,
+                own_slot: 1,
+            },
+            SignFailure::Restart(RestartRefusal::Missing {
+                earlier_layout: false,
+            }),
+            SignFailure::Restart(RestartRefusal::BelowChain {
+                bound: 1,
+                own_latest: 2,
+            }),
+            SignFailure::Restart(RestartRefusal::FarAboveRecord {
+                height: 900,
+                allowed: 200,
+            }),
+            SignFailure::FirstStart(FirstStartRefusal::NoBlockOnChain),
+            SignFailure::WouldContradict(Contradiction::DoubleForge),
+            SignFailure::Witness,
+            SignFailure::VerifierUnavailable,
+        ] {
+            assert!(!own.is_of_the_answer(), "{own:?}");
+        }
     }
 
     #[test]
