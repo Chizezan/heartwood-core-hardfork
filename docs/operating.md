@@ -678,7 +678,8 @@ and hosts.
 
 On restart and before each new signature under a record, the next height may be at most the
 last signed block's height plus the wall-clock slots since its slot plus `FORK_MARGIN_BLOCKS`
-(106 blocks). A clock behind the last signed slot adds zero slots. The forger refuses a higher
+(106 blocks). A clock behind the last signed slot adds zero slots. After
+`confirm-record` the limit is at least the confirmed height bound plus the same 106 blocks. The forger refuses a higher
 block and logs the refusal.
 
 #### Raise an existing signing record
@@ -689,8 +690,16 @@ block and logs the refusal.
    in the dry run against a synced relay. If another signer ran, use the
    [two-forger procedure](#7-the-forgers-keys) above to account for its signatures.
 3. After confirming the values, repeat the command with `--yes` to write the record. The
-   command raises bounds while preserving the last signed block. The height-rise check
-   still uses that block's height and slot.
+   command raises bounds while preserving the last signed block. The height-rise check then
+   allows blocks up to 106 above the confirmed bound. Start the forger soon after: 106 blocks
+   take about 14 minutes, and if the validator has not signed by then, run the command again.
+
+**A block signed while the clock was ahead.** Put the clock right first. The validator signs
+nothing new until the slot of that block has passed. If the forger then refuses with "the block's
+height ... is above ...", check on a second relay that the chain's height is right, and confirm the
+record as above. Run before that slot has passed, the command says until when the validator is
+silent and up to which height the confirmation will hold. Never delete the record: a new one can
+make the validator contradict the block it signed.
 
 ## 8. A relay
 
@@ -975,7 +984,7 @@ The forger signs from the record it brought, with neither `--never-signed` nor
 blocks. If it says "the validator has no signing record", the record did not arrive: stop the forger
 and copy the record (section 21, "The forger will not forge or sign a slot").
 
-The forger holds one link to a relay for each consensus key and signs a block only when the scheduled
+The forger holds one link to each of its relays for each consensus key and signs a block only when the scheduled
 validator's key is one it holds. Notes for a real split:
 
 - Link the forger to its relays over a private link such as WireGuard and allow only the tunnel
@@ -1845,11 +1854,11 @@ To fix it, do one of these:
   the host firewall, and on a home connection forward the same outside port to it. Test the port from
   another machine, not from the relay's own host. Once the port answers, the nodes the relay sends
   requests to ping it back, hold it as a peer and ask for its status, usually within minutes.
-- Or list a relay that is reachable first in the forger's `relays` (section 9; layout B of
-  [hardening.md](hardening.md)), so that the attestation is served from there. Each of the forger's
-  attesters serves the first relay of that list that is ready, as the slot loop does: a reachable
-  relay listed after this one serves no attestation while this one is up, and listing it first also
-  moves the forger's block calls to it.
+- Or list a relay that is reachable in the forger's `relays` as well (section 9; layout B of
+  [hardening.md](hardening.md)), so that the attestation is served from there too. Each of the forger's
+  attesters holds a link to every relay of that list and answers each one that asks, while the block
+  calls stay on the first relay that is ready. A forger of a release before 0.2.4 attests through the
+  first ready relay only: there the reachable relay has to be listed first.
 - A private relay behind sentries (above) is held as a peer by its sentries, which pass its
   attestations on; it does not warn while they ask for its status.
 
@@ -1872,6 +1881,9 @@ relays by IP address, each with its node id (up to three in all):
 ```
 
 The configuration accepts one to three relays. The forger selects a ready relay in list order.
+That is the relay for its blocks; it attests through every listed relay that asks. A relay that refuses
+the hello of a key is offered that key again after 10 seconds, so a key registered just now can take
+that long to be linked. A listed relay that is down is named in the forger's log once in five minutes.
 A failed or timed-out `getCurrentRound` or `getNetworkState` call returns its error and demotes
 the relay for 30 seconds. During that time the forger prefers another ready relay and can fall
 back to a demoted relay if no undemoted relay is ready. The slot loop can also demote a relay on
@@ -2486,8 +2498,8 @@ the round: the relay compares the protocol version that the forger's hello state
 its tip with its own, and from the block before the activation answers the round with
 `incompatible_protocol` ([wire.md](spec/wire.md), "The forger link"). The forger writes one warning,
 "The relay refused the round", for as long as the refusal lasts and signs nothing on a refused round
-(a failed attestation poll, "Attestation: ...", is written at most once a minute for each key while
-its text stays the same); a forger of a release before that check logs the answer as a failed request in every slot. The cure
+(a failed attestation poll, "Attestation: ...", is written at most once a minute for each key and relay
+while its text stays the same); a forger of a release before that check logs the answer as a failed request in every slot. The cure
 is the order above: stop the forger and the relay, replace the binary of both, start the relay, wait
 for sync, start the forger. A forger of the same release as its relay is served at every height: the
 relay judges it by the hello its link was made with, which names the first activation above the tip
@@ -3249,7 +3261,9 @@ the round or pending for the next, of a validator that has not resigned for good
   in a slot, and one warning
   "The relay ... does not allow forging now" for each run of such attempts. After two such attempts
   in a row it takes the next relay in its `relays` that is ready, as for a relay out of sync; with no
-  other relay ready it stays. With more than one relay it also reads the relay's network state
+  other relay ready it stays. An attempt that cannot be signed on what the relay answered (no finality
+  view, a view of another tip or below the signing record, a seat without its key) counts in the same
+  way. With more than one relay it also reads the relay's network state
   outside its own slots: when it comes to a relay, again once 30 seconds have passed since a read at
   which the relay did not allow forging, then once a round, never twice within 30 seconds. In its own
   slot it leaves the network state to the attempt, which reads it itself, unless the relay did not
@@ -3260,6 +3274,11 @@ the round or pending for the next, of a validator that has not resigned for good
   relay that does not sync, above) and that your own validators' attestations are made (a validator
   that waits for a seat attests through any relay that admits its link, section 8):
   `heartwood doctor` has the `quorum.*` checks.
+- "The relay ... answers too slowly": the relay's answers left no time for the block, and that slot is
+  lost. If another relay in `relays` is ready and quicker, the forger uses it from then on, and comes
+  back to the first one when it answers quickly again ("answers quickly again" in the log). With one
+  relay, or when all are slow, nothing changes: look at the relay's load and at the line between the two
+  hosts.
 
 **The validator forges no block although its relay and forger run.** A seated validator that makes no
 block for 24 whole rounds in a row (about 2 hours 50 minutes with 53 seats and 8-second slots), as when

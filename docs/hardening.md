@@ -90,7 +90,9 @@ on the machine that forges. It is the layout to practise with.
 **B. The forger apart, failover relays.** The forger on a host of its own that opens no port, linked over a
 private link to two or three relays it names by address and node id (operating guide, sections 9 and 16).
 The relays' `remoteAccess` lists only the forger's address. A relay down or flooded costs the forger its
-first choice and not its slot: it goes to the next. The forger link is authenticated by the consensus key,
+first choice and not its slot: it goes to the next. A relay that answers, but so slowly that no time is
+left for the block, costs the forger one slot: it then uses the next relay that is ready until the first
+one answers quickly again. The forger link is authenticated by the consensus key,
 so the relays admit no one else to the internal routes.
 
 **C. A private relay behind sentries.** The relay that proves the validator's node key runs privately: it

@@ -481,7 +481,7 @@ both cases. This is a rule of the relay, not of the chain, and no byte on the wi
 - Signatures and attestations are verified with the key active for their round, whichever key the
   link used.
 - The link reaches the internal routes of the catalogue; the public routes work as for any peer.
-- A forger connects to up to three relays, in order, with failover.
+- A forger connects to up to three relays: in order, with failover, for its blocks, and to each of them for the attestations that relay asks for.
 - A relay answers `p2p.internal.getCurrentRound`, `getSlotNumber`, `getAttestationRequest`, `postAttestation`, `getOwnLatest` and `getFinalityView` on a link only when the protocol version that the
   link's hello states for the block after the relay's tip is the relay's own for that block. Both
   are read from `protocolVersion` and `next` as the hello reads them: the announced version from its
