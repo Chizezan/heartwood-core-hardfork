@@ -63,7 +63,7 @@
 - A peer is no longer banned for a short time when its request ended in an error of the node itself. The connection still ends.
 - A peer is no longer banned when the node closes its connection to make room for another.
 - An error on a connection that has ended no longer ends the connection made after it, so that the node reaches a healthy peer again sooner.
-- A node that catches up no longer downloads blocks twice when they are large: it asks for as many at a time as fit one reply (#349).
+- A node that catches up downloads large blocks twice much less often: it asks for as many at a time as fit one reply, by the size of those that came before. The first download, and one where the blocks suddenly grow, can still fetch some twice (#349).
 - A forger now attests through every relay in its `relays` that asks, not only through the first one that is ready. When the first relay cannot be reached by other nodes, the validators' attestations leave through the next. The relay used for blocks is chosen as before (#211).
 - A relay that refuses the hello of a validator's key is offered that key again after ten seconds, not several times a second (#392).
 - `heartwood snapshot rollback --height H` works when the relay's newest block is exactly at height H, which is the command the node itself prints after a late update. Before, it was refused with "is not less than the current height". It takes back the blocks of that block's round, as any other height of the round does; the finality anchor is judged as before (#315).
@@ -87,7 +87,7 @@
 - `heartwood update --reinstall` refuses a binary that has no release stamp, also with `--yes`. Before, it installed the newest release in its place (#127).
 - `heartwood update --exit-code` tells by the exit status whether there was an update: 0 nothing to do, 10 a newer release is available (`--check`), 11 a release was installed. Without the flag nothing changes (#259).
 - `heartwood status` shows the version of a node without a supervisor that was started through a symbolic link. Before, it was `unknown` (#339).
-- `heartwood update` names the running nodes of other tokens that go on with the old binary. Before, a node that holds keys was left out (#384).
+- `heartwood update` names the running nodes of other tokens that go on with the old binary. Before, a node that holds keys was left out. A node of another user, or one started by its name alone or by a relative path, is still not named (#384).
 - `start all`, `restart all` and `heartwood update` refuse to start a relay, core or indexer whose peer-to-peer or API address another process holds, and name the address. Before, the answers of another node on that port were taken for the relay's own, and the forger was started (#393).
 - `heartwood doctor` refuses a `--validator` value that is neither an address nor a possible name, with exit status 3. Before, it dropped the value without a word. An address in capital letters is taken, and `forger.signing-record` also answers for a validator given by its registered name (#360).
 - The doctor's `quorum.forging-allowed` answers `unknown` when the level of the forger's log cannot be read. Before, it passed (#361).
