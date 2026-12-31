@@ -3970,6 +3970,128 @@ async fn a_view_within_the_margin_above_the_last_signed_block_is_signed_on() {
     assert_eq!(forger.rig.relay.posted().len(), 1);
 }
 
+/// The forger of `forger` started again over records that `make` gives for each validator.
+fn started_with(
+    forger: &mut ValidatorRig,
+    name: &str,
+    make: impl Fn(&Rig, usize) -> SigningRecordByValidator,
+) {
+    forger.data = Scratch::new(name);
+    let mut records = forger.on_disk();
+    for index in 0..forger.rig.net.validators.len() {
+        let record = make(&forger.rig, index);
+        records.record(record).expect("a seed");
+    }
+    drop(records);
+    forger.restart();
+}
+
+/// `record` as the operator's confirmation leaves it when the tip is at `tip`.
+fn confirmed_at_tip(record: &SigningRecordByValidator, tip: u32) -> SigningRecordByValidator {
+    let facts = ChainFacts {
+        own_latest: 1,
+        tip,
+        expected_mhp: 0,
+    };
+    restart::confirm_record(Some(record), facts, None, None).expect("a confirmation")
+}
+
+/// A block signed while the clock was 450 slots ahead, and the first slot after that block's: the
+/// chain has a block in each slot between, more than the record allows. The confirmation at the
+/// tip lets the validator forge again, up to the fork margin above the confirmed bound.
+#[tokio::test]
+async fn a_confirmed_record_signed_far_ahead_forges_from_the_slot_after_its_own() {
+    let mut forger = forger_over_a_long_chain("rise-confirmed", 450, 2, 1);
+    let tip = forger.rig.relay.round_now().last_block.height;
+    let own_slot = forger.rig.clock_into_slot().timestamp / i64::from(forger.rig.net.block_time());
+    let far = |end: &AttemptEnd, allowed: u32| {
+        let refusal = RestartRefusal::FarAboveRecord {
+            height: tip + 1,
+            allowed,
+        };
+        assert_eq!(*end, AttemptEnd::Unsigned(SignFailure::Restart(refusal)));
+    };
+    // Unconfirmed, the record's height, one slot and the margin.
+    far(&forger.step(true).await, 2 + 1 + 106);
+    // Confirmed so long ago that the next block is 107 above the bound.
+    started_with(&mut forger, "rise-confirmed-early", |rig, index| {
+        confirmed_at_tip(&record_of(rig, index, 2, own_slot - 1, 0), tip - 106)
+    });
+    far(&forger.step(true).await, tip);
+    assert!(forger.rig.relay.posted().is_empty());
+    // Confirmed at the tip.
+    started_with(&mut forger, "rise-confirmed-tip", |rig, index| {
+        confirmed_at_tip(&record_of(rig, index, 2, own_slot - 1, 0), tip)
+    });
+    let who = forger.next_validator();
+    let end = forger.step(true).await;
+    assert!(
+        matches!(end, AttemptEnd::Forged { height, .. } if height == tip + 1),
+        "{end:?}"
+    );
+    assert_eq!(forger.rig.relay.posted().len(), 1);
+    // The record of the block signed is an ordinary one again.
+    let record = forger.on_disk().get(&who).expect("a record").clone();
+    assert_eq!((record.last.height, record.confirmed_at), (tip + 1, None));
+}
+
+/// The block 106 above a confirmed bound is the last one the bound allows.
+#[tokio::test]
+async fn a_block_at_the_margin_above_a_confirmed_bound_is_signed() {
+    let mut forger = forger_over_a_long_chain("rise-margin", 112, 2, 1);
+    let tip = forger.rig.relay.round_now().last_block.height;
+    let own_slot = forger.rig.clock_into_slot().timestamp / i64::from(forger.rig.net.block_time());
+    started_with(&mut forger, "rise-margin-bound", |rig, index| {
+        confirmed_at_tip(&record_of(rig, index, 2, own_slot - 1, 0), tip - 105)
+    });
+    let end = forger.step(true).await;
+    assert!(matches!(end, AttemptEnd::Forged { .. }), "{end:?}");
+}
+
+/// What a record refuses it refuses after a confirmation as well: a slot before its own, its own
+/// slot (its block is sent again, and no other is signed), its own height, and a height at the
+/// confirmed bound.
+#[tokio::test]
+async fn a_confirmation_lets_no_second_block_be_signed_for_a_slot_or_a_height() {
+    let mut forger = forger_over_a_long_chain("confirmed-refuses", 5, 1, 1);
+    let next = forger.rig.relay.round_now().last_block.height + 1;
+    let own_slot = forger.rig.clock_into_slot().timestamp / i64::from(forger.rig.net.block_time());
+    let at_bound = AttemptEnd::Unsigned(SignFailure::Skipped(Skip::PreviousForgedNotBelowHeight {
+        prev: next,
+        height: next,
+    }));
+    let earlier = AttemptEnd::Unsigned(SignFailure::Refused {
+        slot: own_slot,
+        recorded_slot: own_slot + 1,
+    });
+    // The height and slot of the record's block, the tip of the confirmation, and the end.
+    for (case, (height, slot, tip, want)) in [
+        (2, own_slot + 1, next - 1, earlier),
+        (next, own_slot - 1, next - 1, at_bound.clone()),
+        (2, own_slot - 1, next, at_bound),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        started_with(&mut forger, &format!("confirmed-refuses-{case}"), |r, i| {
+            confirmed_at_tip(&record_of(r, i, height, slot, 0), tip)
+        });
+        let before = files_of(forger.on_disk().directory());
+        assert_eq!(forger.step(true).await, want, "case {case}");
+        assert!(forger.rig.relay.posted().is_empty(), "case {case}");
+        assert_eq!(files_of(forger.on_disk().directory()), before);
+    }
+    started_with(&mut forger, "confirmed-refuses-own", |rig, index| {
+        confirmed_at_tip(&record_of(rig, index, next, own_slot, 0), next - 1)
+    });
+    let who = forger.next_validator();
+    let kept = forger.on_disk().get(&who).expect("a record").clone();
+    let end = forger.step(true).await;
+    assert!(matches!(end, AttemptEnd::Resent { .. }), "{end:?}");
+    assert_eq!(forger.rig.relay.posted(), vec![kept.last.bytes.clone()]);
+    assert_eq!(forger.on_disk().get(&who), Some(&kept));
+}
+
 /// The files of a record directory with their contents.
 fn files_of(
     directory: &std::path::Path,

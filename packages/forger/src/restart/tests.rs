@@ -486,3 +486,42 @@ fn the_rise_above_the_record_is_the_slots_since_it_and_the_fork_margin() {
     // Nothing overflows.
     assert_eq!(height_allowed(&rec, i64::MAX), u32::MAX);
 }
+
+/// After a confirmation the limit starts at the confirmed bound where that is higher: the slots
+/// since the record's block are not added to the bound.
+#[test]
+fn the_rise_starts_at_a_confirmed_bound_where_that_is_higher() {
+    // The record's block is at height 100 in slot 50, and the operator confirms at the tip 400.
+    let facts = ChainFacts {
+        own_latest: 100,
+        tip: 400,
+        expected_mhp: 390,
+    };
+    let rec = confirm_record(Some(&record(100, 50, 40)), facts, None, None).unwrap();
+    assert_eq!((rec.last.height, rec.height_bound()), (100, 400));
+    for own_slot in [i64::MIN, 10, 50, 60, 350] {
+        assert_eq!(height_allowed(&rec, own_slot), 506, "slot {own_slot}");
+    }
+    assert_eq!(check_rise(&rec, 506, 60), Ok(()));
+    assert_eq!(
+        check_rise(&rec, 507, 60),
+        Err(RestartRefusal::FarAboveRecord {
+            height: 507,
+            allowed: 506
+        })
+    );
+    // From the slot at which the record's block and the slots since it give more, they count.
+    assert_eq!(height_allowed(&rec, 351), 507);
+    assert_eq!(height_allowed(&rec, i64::MAX), u32::MAX);
+    // The bound lets nothing at or below itself be signed.
+    for height in [100, 101, 399, 400] {
+        assert_eq!(check_rise(&rec, height, 60), Ok(()));
+        assert_eq!(
+            forge_decision(Some(&rec), 100, height, 390),
+            Err(Skip::PreviousForgedNotBelowHeight { prev: 400, height })
+        );
+    }
+    // An operator's higher value is the bound as well.
+    let higher = confirm_record(Some(&rec), facts, Some(450), None).unwrap();
+    assert_eq!(height_allowed(&higher, 60), 556);
+}
