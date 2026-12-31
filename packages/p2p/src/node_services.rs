@@ -377,9 +377,9 @@ pub trait PeerSide: Send + Sync {
     /// The peers, in the repository's order.
     fn peers(&self) -> Vec<Peer>;
 
-    /// The node id the handshake with the peer at `ip` proved ([`crate::repository::PeerRepository::node_id_of`]),
-    /// if it has proved one: getPeers lists it beside the address. A node that has identified no
-    /// peer lists none.
+    /// The node id the last handshake with the peer at `ip` proved (the relay reads the record of
+    /// the verified keys, [`crate::seams::VerifiedKeys`]), if it has proved one: getPeers lists it
+    /// beside the address. A node that has identified no peer lists none.
     fn node_id_of(&self, _ip: IpAddr) -> Option<[u8; 32]> {
         None
     }

@@ -1084,8 +1084,13 @@ where
             .collect()
     }
 
+    /// None while the peer was identified by another key than the last one proven at its address
+    /// (another node behind the same address, or a changed key): the entry would name the
+    /// address of one node with the id of another.
     fn node_id_of(&self, ip: IpAddr) -> Option<[u8; 32]> {
-        proven_node_id(self.keys.as_ref(), ip)
+        let proven = proven_node_id(self.keys.as_ref(), ip)?;
+        let identified = self.repository.node_id_of(ip);
+        identified.is_none_or(|id| id.0 == proven).then_some(proven)
     }
 
     fn remove_validators(&self, validators: &[Address]) {
@@ -2156,6 +2161,12 @@ mod tests {
         assert_eq!(side.peers().len(), 2);
         assert_eq!(side.node_id_of(known), Some([7; 32]));
         assert_eq!(side.node_id_of(ip(2)), None);
+        // The peer was identified by another key than the one the last handshake with its address
+        // proved: it has no id to be listed by until it is identified again.
+        repository.identify(known, NodeId([5; 32]));
+        assert_eq!(side.node_id_of(known), None);
+        repository.identify(known, NodeId([7; 32]));
+        assert_eq!(side.node_id_of(known), Some([7; 32]));
     }
 
     #[test]

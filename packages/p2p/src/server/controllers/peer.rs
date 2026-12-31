@@ -31,11 +31,13 @@ pub async fn get_peers(
     request: &ServerRequest,
 ) -> Result<Vec<u8>, ServerRefusal> {
     // A peer is listed with the id its handshake proved; one with none is left out, as the entry
-    // would carry no id. The caller is not told of itself, by address or by id.
+    // would carry no id. The caller is not told of itself, by address or by id. The id is read
+    // once: a handshake between two reads could name a hidden peer.
     let mut peers: Vec<(Peer, [u8; 32])> = (parts.peers.peers().into_iter())
-        .filter(|peer| peer.ip != request.ip && !parts.hidden.hides(peer.ip))
+        .filter(|peer| peer.ip != request.ip)
         .filter_map(|peer| parts.peers.node_id_of(peer.ip).map(|id| (peer, id)))
         .filter(|(_, id)| request.node_id != Some(*id))
+        .filter(|(peer, id)| !parts.hidden.hides_peer(peer.ip, Some(&hex::encode(id))))
         .collect();
     // A stable sort, as the reference's; a peer the repository holds always has a latency.
     peers.sort_by_key(|(peer, _)| peer.latency.unwrap_or(u32::MAX));
