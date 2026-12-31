@@ -437,7 +437,8 @@ impl SocketOwner<'_> {
 
 /// Which roles this host runs for the instance: a role is present when it runs, or when its run
 /// files (its lock, pid or supervisor state) exist. A key file alone makes no forger present: on a
-/// host where no forger ran, it is a stray key file (`keys.stray`).
+/// host where no forger ran, it is a stray key file (`keys.stray`). The run files of an indexer that
+/// is stopped make none present while the relay of the instance runs, unless `--role indexer` asks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RolePresence {
     /// The relay.
@@ -1036,9 +1037,17 @@ impl View for Gathered<'_> {
                 let running = self.process(role)?.state != RoleState::Stopped;
                 Ok(running || pid || state || (lock && !held))
             };
-            let indexer =
-                self.roles.wants(crate::doctor::seams::Subject::Indexer) && run(Role::Indexer)?;
-            if self.roles == crate::doctor::RoleSelection::Indexer {
+            let asked = self.roles == crate::doctor::RoleSelection::Indexer;
+            // The two never run together: an indexer that is down beside a running relay was
+            // switched off, and could not be started.
+            let switched_off = || -> Result<bool, Unknown> {
+                let down = !self.process(Role::Indexer)?.row.status.is_running();
+                Ok(down && self.process(Role::Relay)?.row.status.is_running())
+            };
+            let indexer = self.roles.wants(crate::doctor::seams::Subject::Indexer)
+                && run(Role::Indexer)?
+                && (asked || !switched_off()?);
+            if asked {
                 return Ok(RolePresence {
                     indexer,
                     ..RolePresence::default()

@@ -1177,6 +1177,86 @@ fn a_lock_held_by_an_indexer_or_a_core_is_no_role_of_its_own() {
     assert_eq!(present, [Role::Relay]);
 }
 
+/// An indexer that was switched off leaves its pid and state files. While a relay of the instance
+/// runs it cannot run, so it is no role of this host then, unless `--role indexer` asks for it.
+#[test]
+fn a_stopped_indexer_is_no_role_of_a_host_whose_relay_runs() {
+    use heartwood_cli::doctor::RoleSelection;
+    use heartwood_cli::doctor::seams::{FileFacts, FileKind, Meta, Subject};
+    use heartwood_cli::{Role, StatusRow, SupervisedStatus};
+    let scope = scope("/nodes/node1");
+    let world = |relay: SupervisedStatus, indexer: SupervisedStatus| {
+        let mut world = FakeWorld::default();
+        for (role, status) in [(Role::Relay, relay), (Role::Indexer, indexer)] {
+            let row = StatusRow {
+                pid: status.is_running().then_some(4242),
+                name: scope.instance(role).name(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                status,
+                uptime: None,
+                restarts: 0,
+                cpu_percent: None,
+                rss_bytes: None,
+            };
+            world.processes.rows.insert(role, (row, None));
+            let instance = scope.instance(role);
+            for path in [
+                instance.lock_path(),
+                instance.pid_path(),
+                instance.state_path(),
+            ] {
+                let own = Meta {
+                    kind: FileKind::File,
+                    mode: 0o600,
+                    uid: 1000,
+                    gid: 1000,
+                    size: 0,
+                    dev: 1,
+                    ino: 2,
+                    nlink: 1,
+                    modified_ms: 0,
+                };
+                let facts = FileFacts {
+                    path: path.clone(),
+                    own,
+                    target: None,
+                    link_target: None,
+                };
+                world.fs.facts.insert(path, Ok(facts));
+            }
+        }
+        world
+    };
+    let found = |world: &FakeWorld, roles: RoleSelection| {
+        let options = DoctorOptions {
+            roles,
+            ..DoctorOptions::default()
+        };
+        let report = run(world, &scope, &options);
+        let of = report.findings.iter();
+        let of = of.filter(|f| f.id.as_str() == "process.roles");
+        let of: Vec<_> = of.map(|f| (f.subject, f.status)).collect();
+        (report.scope.roles, of)
+    };
+    let (relay, indexer) = (Subject::Relay, Subject::Indexer);
+    let (up, down) = (SupervisedStatus::Online, SupervisedStatus::Stopped);
+    // Both stopped: the doctor cannot know which of the two is wanted, and names both.
+    let (roles, of) = found(&world(down, down), RoleSelection::All);
+    assert_eq!(roles, [Role::Relay, Role::Indexer]);
+    assert_eq!(of, [(relay, Status::Fail), (indexer, Status::Fail)]);
+    for down in [down, SupervisedStatus::Errored] {
+        let world = world(up, down);
+        let (_, of) = found(&world, RoleSelection::Indexer);
+        assert_eq!(of, [(indexer, Status::Fail)], "asked for, {down:?}");
+        let (roles, of) = found(&world, RoleSelection::All);
+        assert_eq!(of, [(relay, Status::Pass)], "{down:?}");
+        assert_eq!(roles, [Role::Relay], "{down:?}");
+    }
+    // One that is starting is not switched off.
+    let (_, of) = found(&world(up, SupervisedStatus::Launching), RoleSelection::All);
+    assert!(of.iter().any(|(subject, _)| *subject == indexer), "{of:?}");
+}
+
 #[test]
 fn validator_lookup_checks_the_local_chain_and_the_name_record() {
     use heartwood_cli::doctor::view::{Gathered, View};
