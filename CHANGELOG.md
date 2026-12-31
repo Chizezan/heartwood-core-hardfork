@@ -123,6 +123,8 @@
 - When the indexer's memory for these measurements was full, a validator could be measured from its first day at every new block. The older measurement now stays, and the log says that the memory is full, at most once an hour.
 - A start no longer needs memory for all the stored undo records of the last 5,300 blocks when they are large. It keeps the newest, up to the 256 MiB the running node keeps, and reads older ones from the store when they are needed. Ordinary nodes load the same as before.
 - A relay uses less memory while it passes a new block on to many peers. The messages are the same.
+- A relay warns when its clock and the chain do not fit together: when the new blocks of its peers come half a block time or more from the start of their slots. Before, a host with a wrong clock lost its blocks without a word in the relay's log. `heartwood doctor` finds the line in `clock.symptoms`, which now passes for a relay with a clean log (#326).
+- Blocks for other nodes are read and packed beside the other requests, at most three requests at once; the others wait for their turn.
 
 ## v0.2.3-testnet.1
 
