@@ -290,7 +290,9 @@ network files is published with the
   again until it restarts.
 - An entry of `peers.json` with a `nodeId` is dialled pinned to that node id: a server that presents
   another key is refused before the client signs anything. Give a `nodeId` for every seed you
-  choose yourself.
+  choose yourself. Write one address in `ip`, with no prefix length and no leading zeros. The node reads a
+  part with a leading zero as octal, and does not dial an entry that is no single address: the start's log
+  and the doctor's `config.load` name it, and an indexer whose relay is written so does not start.
 - A variable set in the process's own environment wins over the same name in `.env`.
 - The names of the node's settings begin with `HEARTWOOD_`. A key in `.env` that begins with `CORE_` stops
   the start: either it has a new name (the message says it) or the setting is gone (the message says
@@ -1829,7 +1831,7 @@ These options are also in the `heartwood-p2p` entry of `app.json`; none has an e
 
 | What | Default | Option |
 | --- | --- | --- |
-| The addresses a candidate peer must match to be taken as a peer, as the kernel's address globs (`203.0.113.*`) or addresses in any spelling (`2001:DB8::7`, `::ffff:203.0.113.7`); any other entry (a CIDR block such as `203.0.113.0/24`, a range, a name) matches no one and stops the start. An IPv6 glob is written as the address is written (`2001:db8::*`): one with zeros written out before the first `::` (`2001:db8:0:0:*`), a group with a leading zero (`2001:0db8:*`) or a dotted part (`::ffff:203.0.113.*`, written `203.0.113.*`) matches no one; the node starts with it, and the start's log and the doctor's `config.load` name it in a warning. A `whitelist` that holds only such entries takes no candidate peer; correct them rather than remove them, as an empty list (`[]`) matches every address | every address (`["*"]`) | `whitelist` |
+| The addresses a candidate peer must match to be taken as a peer, as the kernel's address globs (`203.0.113.*`) or addresses in any spelling (`2001:DB8::7`, `[2001:db8::7]`, `::ffff:203.0.113.7`); any other entry (a CIDR block such as `203.0.113.0/24`, a range, a name) matches no one and stops the start. An IPv6 glob is written as the address is written (`2001:db8::*`): one with zeros written out before the first `::` (`2001:db8:0:0:*`), a group with a leading zero (`2001:0db8:*`) or a dotted part (`::ffff:203.0.113.*`, written `203.0.113.*`) matches no one; the node starts with it, and the start's log and the doctor's `config.load` name it in a warning. The glob of a name (`*.example.com`) matches no one either and is named in the same way. A `whitelist` that holds only such entries takes no candidate peer; correct them rather than remove them, as an empty list (`[]`) matches every address | every address (`["*"]`) | `whitelist` |
 | The addresses never taken as a peer, read as `whitelist`. Both lists judge the candidate peers the node would take into its peer list; they do not refuse an incoming connection, which the connection limits and bans govern | none | `blacklist` |
 | How long a new peer's ping may take, and the ping of a full check of the peer list, in milliseconds | 60,000 (60 s) | `verifyTimeout` |
 | How long a `getBlocks` request that names no timeout of its own may take, in milliseconds | 30,000 (30 s) | `getBlocksTimeout` |

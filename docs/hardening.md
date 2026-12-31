@@ -112,7 +112,9 @@ what makes a block valid. Keys not named here keep the defaults of the operating
    (sealed, operating guide section 8). They hold no `validators.json` and host no validator. Give each
    `relayRole: "sentry"` and a `hiddenPeers` list naming the private relay: its address, an address with
    a prefix length, or its node id (64 lowercase hexadecimal digits). A sentry refuses to start with the
-   role and an empty `hiddenPeers`, because it would otherwise name the private relay in its answers.
+   role and an empty `hiddenPeers`, because it would otherwise name the private relay in its answers. When
+   the private relay shares its public address with another node, name it by that address as well as by
+   its node id: the node id alone is not enough there.
 
 ```json
 {
