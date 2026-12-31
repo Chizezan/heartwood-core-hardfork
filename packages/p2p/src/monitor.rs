@@ -1000,7 +1000,7 @@ where
         accept
     }
 
-    /// The `candidates` to connect out to, given the outbound peers `held`: no more than
+    /// The `candidates` to connect out to, given the peers `held`, inbound ones too: no more than
     /// [`OUTBOUND_PER_SUBNET`] peers in one subnet, the emptiest subnets first, so that a block of
     /// addresses cannot be most of the node's outbound peers. A network that allows private ranges
     /// has its peers in a few subnets by design and is not spread; a candidate that is not an
