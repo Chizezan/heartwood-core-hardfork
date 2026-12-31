@@ -96,7 +96,8 @@ the relay's release when it asks for the round that will produce block H.
   `software_version` and, when present, `release` on `/indexer/status`. A warning after an
   upgrade can mean the process still runs the old binary; it can also mean only that the binary's
   owner or mode changed after the start (a `chmod`, a `chown` or a new hard link moves the file's
-  change time, which is what the doctor compares). Follow the
+  change time, which the doctor compares with the time the role's pid file was written, unless it can
+  read which file the process has open). Follow the
   [upgrade order](operating.md#19-upgrades-and-the-version-floor).
 - A build without the scheduled entry cannot tell you its deadline. Check the announcement and
   `heartwood version --verbose` even when the version check passes. A release tag such as

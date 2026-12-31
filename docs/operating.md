@@ -75,7 +75,8 @@ public testnet telemetry.
 If one machine runs both roles, add the figures and still run two processes.
 
 - **Linux, x86-64**, a normal user account (not root), and the `HOME` variable set: the relay and
-  the forger stop at start without it.
+  the forger stop at start without it. Run a node on a Linux server. Windows, including WSL 2, is not
+  supported.
 - **Disk.** A node keeps every block and the database only grows. Use a local SSD or NVMe, never a
   network filesystem. Keep a validator's data directory on local NVMe or SSD, not on
   network-attached block storage (a cloud volume or a storage-area network): the forger's signing
@@ -293,7 +294,8 @@ network files is published with the
 - A variable set in the process's own environment wins over the same name in `.env`.
 - The names of the node's settings begin with `HEARTWOOD_`. A key in `.env` that begins with `CORE_` stops
   the start: either it has a new name (the message says it) or the setting is gone (the message says
-  why).
+  why). A line under another name with the prefix `HEARTWOOD_` stops nothing: the start and
+  `heartwood doctor` name it as not read. To take a line out, delete it in the file.
 - The relay does not need `validators.json` to run, but it reads it when it is there to learn which
   validators it hosts (section 8). A validator that is registered and waits for a seat needs no list on
   its relay: a relay with none admits its forger link and carries its attestation (see "A validator that
@@ -308,7 +310,10 @@ the token's configuration directory holds a complete `crypto` directory (all fou
 built into the release `genesisBlock.json` and `exceptions.json`, since the release carries the other two),
 that network is used by the commands that manage an instance (`start`, `stop`, `restart`, `status`, `log`, `env`, `config`,
 `service`, `checkpoint`, `snapshot rollback`). For `run` commands, give `--network` or name it in
-`config.json`.
+`config.json`. With `--network` alone, the `config.json` in that network's own directory is read first;
+when it names no token, the one in the `heartwood` directory does. With both `--token` and `--network`
+the file is not read, so a broken one does not keep you from stopping a node; `heartwood doctor` names
+it all the same.
 The colon spellings of the earlier node (`relay:start`, `config:forger`) work for every command. This guide
 always names the network.
 
@@ -338,7 +343,7 @@ decimals on every network. It signs 159 signatures, so it takes a moment.
 ```text
 heartwood network generate --network devnet-guide --seed operating-guide --chain-only --out ~/.config/heartwood/devnet-guide
 chmod 700 ~/.config/heartwood/devnet-guide
-heartwood config publish --network devnet-guide --force
+heartwood config publish --network devnet-guide
 ```
 
 The command refuses a directory that is not empty unless you pass `--force`. It writes `validators.json`
@@ -349,8 +354,8 @@ file. This generator refuses `--profile`, `--token`, `--symbol` and `--explorer`
 `network generate` without `--chain-only` (the single-node instance files) is not built: it stops
 with "not yet built". `--chain-only` writes the four files of `crypto/`, `exceptions.json` (exactly `{}`)
 included. The last line writes the template's files (`app.json`, `peers.json`, `.env`, `config.json`) into the
-directory, over any of those names that are already there and leaving every other file (the `crypto`
-files, `validators.json`) as it is; run it only in a directory where you have edited none of them. The
+directory and leaves every other file (the `crypto` files, `validators.json`) as it is; when one of the
+four is already there it refuses (section 12). The
 template's `.env` sets the P2P port 27668 on a development network.
 
 `config publish` is the same command a release uses (section 12) and runs on a release build:
@@ -377,7 +382,10 @@ It also refuses a key that the node's start refuses or skips (a key with a dot, 
 `__proto__`, `prototype` or `constructor`), a variable the node sets itself before it reads the file
 (`HEARTWOOD_PATH_*`, `HEARTWOOD_TOKEN`, `HEARTWOOD_NETWORK_NAME`, `HEARTWOOD_ENV`; the message says where
 to set it instead), and a file that already holds a key the start refuses (a dotted
-key or a name of the earlier node): fix that line by hand first.
+key or a name of the earlier node): fix that line by hand first. It also refuses a name that begins with
+`HEARTWOOD_` and that the node does not read, such as a mistyped one or `HEARTWOOD_API_PORT`, whose
+setting is in `app.json`. Two commands at once wait for each other, for at most five seconds, through
+the file `.env.lock` beside `.env`.
 
 The ports of a network come from its name when `config publish` writes `.env`: 27668 for a
 development network (`devnet`, `devnet-<name>`), 17668 for `testnet`, 7668 for any other name; the API
@@ -631,14 +639,18 @@ another machine, stop the old forger first, then move the keys and the directory
 (section 9, step 1); it signs from the moved files without `--first-start-without-record`.
 
 - **Never signed and no record.** From v0.1.0-testnet.5, install the forger service with
-  `heartwood service install --role forger --never-signed [ADDRESS,...]`. When reinstalling a unit,
+  `heartwood service install --role forger --never-signed [ADDRESS,...]`. For a core whose `app.json`
+  lists the forger, use `--role core` with the same flag. When reinstalling a unit,
   keep its token, network, unit scope and passphrase file. Once the unit is in its manager's directory,
-  run `systemctl --user daemon-reload` and `systemctl --user restart <token>-<network>-forger.service`.
+  run `systemctl --user daemon-reload` and `systemctl --user restart <token>-<network>-forger.service`
+  (`-core.service` for a core).
   For a system unit, run the two `systemctl` commands as root without `--user`.
   You assert that each named validator has never signed on this chain, including blocks that
   never reached it. The relay must report itself synced and show no block for the validator.
   An earlier-layout record blocks this path. Name the intended addresses on a multi-validator
-  forger. With no address, the flag covers every validator it holds. The install refuses an
+  forger. If the configuration was lost and published anew, first check that `HEARTWOOD_PATH_DATA`
+  names the old data directory: a record that is only in another place is not missing, and
+  `--never-signed` would be untrue. With no address, the flag covers every validator it holds. The install refuses an
   address that is not one of the forger's validators on its network; before `validators.json`
   exists it warns that it could not check the addresses. The first signature writes
   the signing record. Once the record exists, reinstall the unit without that validator's
@@ -1149,8 +1161,10 @@ stop` asks the node to shut down in order, the forger first and then the relay.
 network's default P2P port, an `app.json` with the `relay`, `forger`, `core` and `indexer` profiles, an
 empty `peers.json` and `config.json`. It writes no `crypto` file, no `validators.json` and no
 `node-key.json`: the first come with the network's release and the others from the commands below. It
-refuses a configuration that is there unless you pass `--force`; with `--force` it writes the template's
-files over the ones there. Run it as shown in section 5, and see the refusal:
+refuses when one of the four files it writes is there, also as a link, unless you pass `--force`; with
+`--force` it writes the template's files over the ones there. It looks at all four places first; a link
+or a folder in one of them refuses the command and changes nothing. Keys and `crypto` files that are
+there first are no hindrance and stay as they are. Run it as shown in section 5, and see the refusal:
 
 ```sh fails expect="--force"
 heartwood config publish --network testnet
@@ -1474,7 +1488,9 @@ the command writes nothing under `/etc`: it prints a system unit to save as
 `/etc/systemd/system/<unit>`. `--out DIR` writes the unit into a directory of your choice instead, so
 that you can read it and place it yourself. The roles are `relay`, `forger`, `core` and `indexer`.
 Add `--dry-run` to print the unit without creating a directory or replacing a file. Forger
-signing-record warnings go to standard error before the unit is written.
+signing-record warnings go to standard error before the unit is written. When a role that was started
+by hand holds a lock the new unit needs, the command says so and names the command that stops it: the
+relay for a relay's or an indexer's unit, the relay and the forger for a core's.
 
 ```sh expect="heartwood-testnet-relay.service"
 heartwood service install --role relay --network testnet --out ~/units --dry-run
@@ -1573,7 +1589,7 @@ cat ~/units/heartwood-testnet-forger.service
 ```
 
 **First start for a new validator.** From v0.1.0-testnet.5, add `--never-signed ADDRESS` when
-installing the forger unit. This asserts that the validator has never signed on this chain.
+installing the unit of the forger, or of a core that runs one. This asserts that the validator has never signed on this chain.
 The unit keeps the flag across starts, and the forger waits for a synced relay before making
 the first signature. Install without the flag for a validator that already has a signing record.
 If a record was lost, use the recovery procedure in section 7.
@@ -2079,6 +2095,12 @@ start the forger.
   --network N`, and the `--passphrase-file` you give; a forger with a unit file installed is started
   through the unit, unless it runs under the supervisor when the command begins: then it is started
   there again.
+- **An address another process holds.** `start all`, `restart all` and `heartwood update` look at the
+  peer-to-peer and API address of a relay, core or indexer right before they start it. When another
+  process listens there, the role is not started, nor is its forger: `<name>: not started: another
+  process on this host listens on its API address <address>: stop that process, or give each instance
+  on this host its own ports`. Two instances on one host need different ports or addresses. A unit that
+  sets `HEARTWOOD_P2P_*` itself, or reads an environment file, is not checked.
 - **A forger unit that wants a stopped relay.** The forger's unit has `Wants=` on the relay's unit,
   so `systemctl start` of the forger also starts a stopped relay, and does not wait for its sync. A
   run that would start such a forger while that relay does not run, and does not start the relay
@@ -2209,6 +2231,8 @@ heartwood start all --forger --no-wait --network testnet
 | 1 | Refused or failed: any step of `all` or `update`, a sync timeout included |
 | 2 | A usage error: an unknown command or flag, a missing role |
 | 3 | `<role> start` or `<role> restart` under the supervisor: the start is not confirmed yet (see "A node that dies at its start") |
+| 10 | Only `update --check --exit-code`: a newer release is available |
+| 11 | Only `update --exit-code`: a release was installed |
 
 `heartwood doctor` keeps its own codes, 0 to 3 ([the doctor](doctor.md)); `checkpoint verify` exits
 with 2 when it cannot check; a node exits with 70 on a conservation violation. `heartwood top` exits
@@ -2276,7 +2300,9 @@ stops, and `--error` reads the error capture. A capture that does not exist is s
 core role runs, `log` of its relay or forger is refused and names `core log`. You can also read the
 node's own log with ordinary tools, for example `tail -f`. The console level is `HEARTWOOD_LOG_LEVEL` (default
 `info`) and the file's is `HEARTWOOD_LOG_LEVEL_FILE` (default `debug`); the template's `.env` sets both
-to `debug`. The node's own log rotates by date and by size (25 MiB for the live file; the limit is the logger's
+to `debug`. The levels are `emergency`, `alert`, `critical`, `error`, `warning` (or `warn`), `notice`,
+`info` and `debug`, in any case; `off` or `none` turns an output off. Any other text keeps the default,
+with a warning at the start. The node's own log rotates by date and by size (25 MiB for the live file; the limit is the logger's
 `fileRotator.maxLiveBytes` option in `app.json`, 0 for none, and has no environment variable), so with the rotated files it takes
 at most about 150 MiB. A rotation that fails, for lack of room for the compressed file for instance, is
 written to the log as a warning, tried again 30 seconds later, up to 5 times, then at the next midnight, and once more right before a
@@ -2490,7 +2516,7 @@ heartwood update --network testnet --reinstall             download, check and i
 | `--check` | Reads the network's channel file and says `update available: <installed> -> <newest>`, `up to date: <installed>`, or, when the channel's newest release is older than the installed one, `the channel is behind this binary: ...`; changes nothing. It is refused together with `--to` (it always names the newest release) |
 | `--to TAG` | Installs `TAG` (`vX.Y.Z-testnet.N` on the test network, `vX.Y.Z` on mainnet) instead of the newest. A tag older than the installed one is refused unless `--yes` is also given. Without `--to`, a channel whose newest release is older than the installed one installs nothing: the update says `the channel is behind this binary: ...`, as `--check` does, and exits with 0 |
 | `--rollback` | Puts `heartwood.prev` back and restarts as an update does (below) |
-| `--reinstall` | Downloads, checks and installs the installed release again; `heartwood.prev` and the release `--rollback` goes back to stay as they were (none, when the binary in place is not the one `installed.json` names) |
+| `--reinstall` | Downloads, checks and installs the installed release again; `heartwood.prev` and the release `--rollback` goes back to stay as they were (none, when the binary in place is not the one `installed.json` names). A binary without a release stamp is refused, with `--yes` too: `installed binary has no release stamp: --reinstall cannot tell which release to install again`. Name the release with `--to TAG --yes` |
 | `--release-dir DIR` | Reads the release's files and the channel file from `DIR` instead of downloading them (a machine without internet access) |
 | `--yes`, `-y`; `--force` | Skips all update prompts. Choose restarts separately. Never consents to a chain rollback |
 | `--restart` | Restarts running roles on the new binary and starts compatible stopped roles, including forgers. Cannot be combined with `--restart-<role>` |
@@ -2502,6 +2528,7 @@ heartwood update --network testnet --reinstall             download, check and i
 | `--passphrase-file PATH`, `--relay-passphrase-file PATH` | For supervised restarts, `--passphrase-file` overrides the saved path for forgers and cores. `--relay-passphrase-file` overrides it for relays and indexers. Omit either flag to keep that group's saved paths. Supply both to override both groups. Systemd uses the path in the unit regardless of these flags. |
 | `--token T` (repeatable), `--network N` | Which instances' roles may be restarted |
 | `--json`, `--quiet` | The result as JSON; nothing but errors and questions |
+| `--exit-code` | The exit status says what happened: 0 there was nothing to do, 10 `--check` found a newer release, 11 a release was installed. A failure is 1 as always. Without the flag all three are 0. Cannot be combined with `--rollback`. A systemd unit that uses it needs `SuccessExitStatus=11` |
 
 **What it checks, before anything is stopped.**
 
@@ -2519,9 +2546,11 @@ heartwood update --network testnet --reinstall             download, check and i
    a list that someone holds back is an error, not "up to date". `--to TAG` still works then. A tag
    below the lowest supported release is refused. The updater records, per network, when the newest
    channel file it accepted was issued (`<binary>.d/update/channel-seen.json`; `--check` writes it only
-   once an update has made that directory), and refuses an older file, still valid or not, naming the
-   record, both dates and what to do. A missing, damaged or unreadable record never stops an update: it
-   is a warning, and the record is written anew.
+   once an update has made that directory, and only when run by the binary's user), and refuses an
+   older file, still valid or not, naming the record, both dates and what to do. A missing, damaged or
+   unreadable record never stops an update. When it is there and cannot be read, the result says that
+   the date could not be compared: run the check as the binary's user. A damaged record is written
+   anew. `channel-seen.lock` beside it may stay there; it means nothing.
 3. **The installed release** is the binary's release stamp (`version --verbose`, section 3). A binary
    without one (`v0.1.0-testnet.2` and earlier, or one built by hand) cannot be ordered against a
    tag: `update` says `installed binary has no release stamp: cannot tell if <tag> is older` and
@@ -2555,8 +2584,10 @@ heartwood update --network testnet --reinstall             download, check and i
 7. **Each role to restart.** Its restart must run the file being replaced: the program its supervisor
    recorded, or its unit's `ExecStart` program as systemd runs it, drop-ins included (those
    `systemctl show --property=DropInPaths` lists and the `<unit>.d/*.conf` beside the unit file; an
-   empty `ExecStart=` clears the lines before it, and more than one line left is refused). Otherwise
-   the update is refused:
+   empty `ExecStart=` clears the lines before it, and more than one line left is refused; systemd's
+   signs before the path (`-`, `@`, `:`, `+`, `!`, `!!`), quotes of either kind and `%h` are read as
+   systemd reads them; another specifier or a `\` in the path is refused: write the full path).
+   Otherwise the update is refused:
    `<name>: runs <path>, not <file>: restart would start the old file` (install the unit again from the
    binary at its permanent place, section 14). A unit whose files changed since systemd read them
    (`NeedDaemonReload=yes`, a drop-in written by hand) is refused too, with the `daemon-reload` command
@@ -2640,7 +2671,9 @@ bring it back; then start each forger named under `left stopped:` once its relay
 Then it prints `update <installed> -> <tag> (signed by the primary release key)`, the processes that
 use the binary and that it will not restart (`also uses this binary, not restarted: pid ...`), and
 `restart: <names>`, and asks `go on?` unless `--yes` or `--force` is given. Without a terminal and
-without `--yes` it changes nothing (`no terminal to confirm on: pass --yes`).
+without `--yes` it changes nothing (`no terminal to confirm on: pass --yes`). The processes it names
+are your own user's, nodes of other tokens among them. A node that holds keys and was started by its
+name alone (found in `PATH`), or a node of another user, is not named, unless root runs the update.
 
 **The update from `v0.2.0-testnet.1`.** That update is done by the updater of `v0.2.0-testnet.1`,
 which differs from the one described in this section. With `--restart` it restarts only the roles
@@ -2683,10 +2716,16 @@ section 17). A role whose row shows no version is left too, and said
 so. The test does not tell which file a node was started from, and it errs both ways. The version a
 supervisor records is the crate version, not the release: a node of an earlier release with the same
 version number reads as up to date and is left running the old binary, so restart such a role
-yourself. A node with no recorded version (one under a service manager, or run by hand) reads as
-`older` when it started before the file's change time, which a change of the file's mode, its user
-or its links also moves, and its start is worked out from the system clock, which may be set back:
-such a node can be stopped and started once although it runs the installed release. A named relay or core covers its own forger there too: a forger that runs an
+yourself. A node with no recorded version (one under a service manager, or run by hand) is judged by
+the file it has open. Only root can read that of a node that holds keys; for any other user the time
+its pid file was written, right after its start, is compared with the file's change time. Written
+before the change, the node reads as `older`. A change of the file's mode, its user or its links moves
+that time too, so such a node can be stopped and started once although it runs the installed release.
+When the two do not settle it, as for a node started right after the replacement on a machine whose
+clock was set back since, its version is `unknown`: it is left running, and said so. A node started
+through a symbolic link is judged by the file the link leads to; where its pid file decides, it reads
+as `older` when a link on the way was set anew after its start. A node started by a name alone shows
+no version. A named relay or core covers its own forger there too: a forger that runs an
 earlier build is restarted, after the relay's or core's sync when that one runs, even when the relay
 or core is left, and each role a flag covers that is stopped is named
 (`<name> is not running: update leaves it stopped`), such as a forger that an earlier run left
@@ -2745,8 +2784,9 @@ second names of the same files) until the run ends, and a failed restart that pu
 name the path need no change. An update stopped before its end (a kill, a power loss) can leave
 temporary files named after its process beside the binary (`.heartwood.new.<pid>`,
 `.heartwood.prev.<pid>`, `.heartwood.saved.<pid>` and the like, and `.installed.json.saved.<pid>`
-beside the record). The next `heartwood update`
-removes them under its lock before it writes anything. A `.heartwood.saved.<pid>` is the
+beside the record). It can also leave the folder of its download, `<binary>.d/update/<tag>`. The next
+`heartwood update` or `heartwood update --rollback` removes all of these under its lock, also when
+there is nothing to install; `--check` removes nothing. Files with other names are left. A `.heartwood.saved.<pid>` is the
 `heartwood.prev` that the stopped update had set aside: when it, and not `heartwood.prev`, is the
 previous binary that `installed.json` names, it is put back as `heartwood.prev`.
 
@@ -2848,7 +2888,7 @@ These are for recovery only, and act on the relay. None of them touches the forg
 - `heartwood state clear` makes the relay replay its state from its stored blocks, from the genesis
   block, at its next start. `heartwood pool clear` empties the transaction pool at the next start. Both
   ask first; `--yes` (`-y`) skips the question (`--force`, the earlier spelling, still does). Each
-  says what it wrote. Both refuse, with exit status 1, when neither the configuration nor the data
+  names the instance (`instance: <token>-<network>`) before it asks, and says what it wrote. Both refuse, with exit status 1, when neither the configuration nor the data
   directory of the instance exists, as with a mistyped `--token` or `--network`. Both leave a marker in the instance's temporary directory,
   which the relay reads at its next start, under a unit too (section 14). A marker is honoured only when
   it and its directory belong to the user of the relay's data directory, and every directory above
