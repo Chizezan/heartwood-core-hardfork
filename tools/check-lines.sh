@@ -1381,7 +1381,8 @@ CHECKS=(
     # heartwood-cli goes from 20,350 to 20,400 for the lock of .env and the token that config.json names; it measures
     # 20,379, nothing trimmed.
     # heartwood-cli goes from 20,400 to 20,450 for the version and the names of nodes started through a link; it measures 20,417.
-    "heartwood-cli:packages/cli/src !packages/cli/src/bin:20450"
+    # And to 20,550 for the forger's warnings and the validator names that the doctor reads; it measures 20,477.
+    "heartwood-cli:packages/cli/src !packages/cli/src/bin:20550"
     "heartwood-cli supervisor, commands and network generate:packages/cli/src/argv.rs packages/cli/src/instance.rs packages/cli/src/supervisor packages/cli/src/process.rs packages/cli/src/process_table.rs packages/cli/src/network.rs packages/cli/src/lifecycle.rs:"
     "heartwood-cli devnet:packages/cli/src/devnet packages/cli/src/http.rs:"
     "heartwood-cli recovery commands:packages/cli/src/recovery.rs:"

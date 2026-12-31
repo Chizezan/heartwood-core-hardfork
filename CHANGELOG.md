@@ -89,6 +89,12 @@
 - `heartwood status` shows the version of a node without a supervisor that was started through a symbolic link. Before, it was `unknown` (#339).
 - `heartwood update` names the running nodes of other tokens that go on with the old binary. Before, a node that holds keys was left out (#384).
 - `start all`, `restart all` and `heartwood update` refuse to start a relay, core or indexer whose peer-to-peer or API address another process holds, and name the address. Before, the answers of another node on that port were taken for the relay's own, and the forger was started (#393).
+- `heartwood doctor` refuses a `--validator` value that is neither an address nor a possible name, with exit status 3. Before, it dropped the value without a word. An address in capital letters is taken, and `forger.signing-record` also answers for a validator given by its registered name (#360).
+- The doctor's `quorum.forging-allowed` answers `unknown` when the level of the forger's log cannot be read. Before, it passed (#361).
+- The doctor shows the newest lines of a relay's start error. Before, it showed the oldest, which could name a fault that was repaired since (#362).
+- The doctor counts the forger's warnings that a relay could not be linked, refused a validator's link or failed a call for the attestation as link failures, and `quorum.attestation` names each validator whose link was refused. Before, it passed over them, so a host with such a relay can now get a warning (#391).
+- A start error that a node writes in its first moment is no longer left out of the doctor's report (#394).
+- The relay's warning that no peer asks for its status says to list a reachable relay in the forgers' relays as well. It no longer says to list it first, since a forger links to every relay it lists (#211).
 
 ## v0.2.3-testnet.1
 
