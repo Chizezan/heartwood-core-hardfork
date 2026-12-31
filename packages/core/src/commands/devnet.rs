@@ -12,7 +12,7 @@ use heartwood_cli::devnet::{StartOptions, Tools};
 use heartwood_cli::http::LoopbackApi;
 use heartwood_cli::network::NetworkGenerator;
 use heartwood_cli::process::Supervisors;
-use heartwood_cli::{DevnetError, Role, process_table};
+use heartwood_cli::{DevnetError, ProcessError, Role, process_table};
 use heartwood_crypto::genesis::devnet::check_donation_validators;
 use heartwood_crypto::genesis::devnet::{EntrySetting, MAX_FIXTURE_VALIDATORS, NodeOption};
 use heartwood_kernel::SystemClock;
@@ -481,9 +481,13 @@ fn devnet_command(dir: &Path, command: DevnetCommand, tools: &Tools) -> Result<(
                 LogStream::File
             };
             let out = &mut std::io::stdout().lock();
-            match l.follow {
-                true => devnet::follow(dir, &l.nodes.selection(), stream, l.lines, out, &|| false)?,
-                false => devnet::logs(dir, &l.nodes.selection(), stream, l.lines, out)?,
+            let shown = match l.follow {
+                true => devnet::follow(dir, &l.nodes.selection(), stream, l.lines, out, &|| false),
+                false => devnet::logs(dir, &l.nodes.selection(), stream, l.lines, out),
+            };
+            match shown {
+                Err(DevnetError::Process(ProcessError::Output(error))) if error.closed => {}
+                shown => shown?,
             }
         }
         DevnetCommand::StopNode(n) => devnet::stop_node(dir, n.node, n.role, n.kill, tools)?,

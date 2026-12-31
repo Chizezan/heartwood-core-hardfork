@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use crate::output::OutputError;
+
 /// An instance could not be resolved.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum InstanceError {
@@ -117,6 +119,9 @@ pub enum ProcessError {
         /// The system's error.
         message: String,
     },
+    /// The output of `log` could not be written.
+    #[error(transparent)]
+    Output(#[from] OutputError),
     /// A state file is not valid.
     #[error("{} is not a valid state file: {reason}", path.display())]
     State {

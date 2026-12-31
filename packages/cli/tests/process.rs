@@ -89,6 +89,48 @@ fn a_follower_keeps_the_last_lines_before_a_rotation() {
     assert_eq!(String::from_utf8_lossy(&out), "cut\n");
 }
 
+/// An output that fails with this kind of error.
+struct Failing(std::io::ErrorKind);
+
+impl std::io::Write for Failing {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(self.0.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A follower whose output fails names the output and never the log, in the rest of a rotated file
+/// too; one whose log cannot be read names the log's file.
+#[test]
+fn a_followers_failed_output_is_not_taken_for_its_log() {
+    use std::io::ErrorKind::{BrokenPipe, StorageFull};
+    let dir = scratch("follow-output");
+    for (at, rotated) in [false, true].into_iter().enumerate() {
+        let path = dir.join(format!("{at}.log"));
+        fs::write(&path, "one\ntwo\n").unwrap();
+        let mut file = fs::File::open(&path).unwrap();
+        if rotated {
+            fs::rename(&path, dir.join("old.log")).unwrap();
+            fs::write(&path, "").unwrap();
+        }
+        for kind in [BrokenPipe, StorageFull] {
+            let failed = follow_once(&mut file, &path, &mut 4, &mut Failing(kind));
+            let said = failed.unwrap_err().to_string();
+            assert!(said.contains("output"), "{rotated} {kind}: {said}");
+            assert!(!said.contains(".log"), "{rotated} {kind}: {said}");
+        }
+    }
+    // A directory opens and does not read.
+    let mut file = fs::File::open(&dir).unwrap();
+    let failed = follow_once(&mut file, &dir, &mut 0, &mut Vec::new());
+    let said = failed.unwrap_err().to_string();
+    let named = format!("{} cannot be read or written: ", dir.display());
+    assert!(said.starts_with(&named), "{said}");
+}
+
 #[test]
 fn tail_gives_the_last_lines_of_a_file() {
     let dir = scratch("tail");

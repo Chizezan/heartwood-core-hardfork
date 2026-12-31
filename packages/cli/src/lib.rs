@@ -24,6 +24,7 @@
 //! - [`network`]: the file-writing side of `network generate`, with the devnet profile built in.
 //! - [`doctor`]: `heartwood doctor`, read-only diagnostics of an instance, and its MCP server.
 //! - [`open_files`]: a role's limit of open files, raised at its start, and what it needs.
+//! - [`output`]: what a command writes, and what a closed or full output means.
 //! - [`recovery`]: `pool clear` and `state clear`, the reference's markers, and the trust rule the
 //!   relay applies to them at its start.
 //! - `devnet` (feature `devnet`) and [`http`]: the local devnet library, mode B (one loopback
@@ -68,6 +69,7 @@ pub mod lifecycle;
 pub mod network;
 pub mod node_key;
 pub mod open_files;
+pub mod output;
 pub mod process;
 pub mod process_table;
 pub mod recovery;

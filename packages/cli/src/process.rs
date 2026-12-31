@@ -49,6 +49,7 @@ use nix::sys::signal::Signal;
 
 use crate::errors::ProcessError;
 use crate::instance::{path_vars, token_option};
+use crate::output::written;
 use crate::process_table;
 use crate::seams::{Env, Instance, ProcessOps, Role, StatusRow, SupervisedStatus};
 use crate::supervisor::manager::ManagerRecord;
@@ -888,13 +889,15 @@ pub fn log_file(
         instance.name()
     );
     let text = String::from_utf8_lossy(&text);
-    at(path, writeln!(out, "{header}\n{}", text.trim()))?;
-    if !follow {
-        return Ok(());
-    }
-    loop {
+    let mut shown = written(writeln!(out, "{header}\n{}", text.trim()));
+    while follow && shown.is_ok() {
         thread::sleep(FOLLOW);
-        follow_once(&mut file, path, &mut offset, &mut out)?;
+        shown = follow_once(&mut file, path, &mut offset, &mut out);
+    }
+    match shown {
+        // The reader is gone (`| head`): a quiet end, as `tail`'s.
+        Err(ProcessError::Output(error)) if error.closed => Ok(()),
+        shown => shown,
     }
 }
 
@@ -917,17 +920,30 @@ pub fn follow_once(
     // Keep the old file open until the comparison, so its inode cannot be reused.
     if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
         at(path, file.seek(SeekFrom::Start(*offset)))?;
-        at(path, std::io::copy(file, out))?;
+        copy(file, path, out)?;
         *offset = 0;
     } else if after.len() < *offset {
         *offset = 0;
     }
     at(path, next.seek(SeekFrom::Start(*offset)))?;
     let rest = after.len().saturating_sub(*offset);
-    at(path, std::io::copy(&mut (&mut next).take(rest), out))?;
+    copy(&mut (&mut next).take(rest), path, out)?;
     *offset = at(path, next.stream_position())?;
     *file = next;
     Ok(())
+}
+
+/// Copy what is left of `from`, the log at `path`, to `out`: an error of the log names its file, one
+/// of the output the output.
+fn copy(from: &mut impl Read, path: &Path, out: &mut dyn Write) -> Result<(), ProcessError> {
+    loop {
+        let mut part = Vec::new();
+        at(path, from.by_ref().take(64 * 1024).read_to_end(&mut part))?;
+        if part.is_empty() {
+            return Ok(());
+        }
+        written(out.write_all(&part))?;
+    }
 }
 
 /// The last `lines` lines of the file at `path` (found in its last `64 KiB × (lines + 1)`), and

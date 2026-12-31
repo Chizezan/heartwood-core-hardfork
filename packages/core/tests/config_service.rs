@@ -1187,3 +1187,72 @@ fn version_exits_quietly_when_the_pipe_reader_has_already_closed() {
         assert!(output.stderr.is_empty(), "{output:?}");
     }
 }
+
+/// A pipe whose reader is gone.
+fn closed() -> std::io::PipeWriter {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer
+}
+
+/// An output that takes nothing, as a file on a full disk.
+fn full() -> fs::File {
+    fs::File::options().write(true).open("/dev/full").unwrap()
+}
+
+/// What a command whose output is [`full`] says of it.
+const UNWRITTEN: &str = "the output cannot be written: No space left on device (os error 28)";
+
+/// `log` ends quietly when its reader is gone, before the first line or while it follows, names the
+/// output when that fails otherwise, and the log's file only when that cannot be read.
+#[test]
+fn log_tells_its_output_from_the_log_file() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let node = Node::new("log-output");
+    let log = node.root.join("log/heartwood-devnet-relay-out.log");
+    fs::create_dir(log.parent().unwrap()).unwrap();
+    fs::write(&log, "one\ntwo\n").unwrap();
+    let line = ["relay", "log", "--network", "devnet"];
+    let once = [&line[..], &["--no-follow"]].concat();
+
+    let gone = node.command(&once).stdout(closed()).output().unwrap();
+    assert_eq!(gone.status.code(), Some(0), "{}", text(&gone.stderr));
+    assert_eq!(text(&gone.stderr), "");
+    let unwritten = node.command(&once).stdout(full()).output().unwrap();
+    assert_eq!(unwritten.status.code(), Some(1));
+    assert_eq!(text(&unwritten.stderr), format!("{UNWRITTEN}\n"));
+
+    let mut follower = node
+        .command(&line)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = BufReader::new(follower.stdout.take().unwrap()).lines();
+    // The header and the two lines there are; the reader goes with them.
+    let read: Vec<String> = lines.take(3).map(Result::unwrap).collect();
+    assert_eq!(read[1..], ["one", "two"]);
+    let mut more = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    writeln!(more, "three").unwrap();
+    let ended = (0..200).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        follower.try_wait().unwrap().is_some()
+    });
+    if !ended {
+        follower.kill().unwrap();
+    }
+    let follower = follower.wait_with_output().unwrap();
+    assert!(ended, "the follower did not end with its reader");
+    assert_eq!(text(&follower.stderr), "");
+    assert_eq!(follower.status.code(), Some(0));
+
+    // A log that cannot be read, here a directory in its place, is named.
+    fs::remove_file(&log).unwrap();
+    fs::create_dir(&log).unwrap();
+    let unread = node.run(&once);
+    assert_eq!(unread.status.code(), Some(1));
+    let named = format!("{} cannot be read or written: ", log.display());
+    assert!(text(&unread.stderr).starts_with(&named), "{unread:?}");
+}
