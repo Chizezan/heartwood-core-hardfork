@@ -1303,6 +1303,8 @@ If `R` is 0, no voter has an expected share. The sum of the voters' expected sha
 it is never above `owed_k`. An account carries weight for a validator at a snapshot when its share toward
 the validator is above 0, and those accounts are the voters that the measurements count. PROVISIONAL
 (voter-weight): the reference's reading; an account whose share is 0 has no expected share in any case.
+An index holds these weights for a validator that has resigned and still holds a seat only for the rounds
+that opened after its upgrade to 0.2.4; for older rounds `W_r` is 0 unless the index is built anew.
 
 ### 6.5 Receipts, credit and shortfall
 
