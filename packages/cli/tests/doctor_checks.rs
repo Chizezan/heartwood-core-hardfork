@@ -1508,6 +1508,31 @@ fn the_installed_and_relay_advice_says_only_what_the_doctor_can_know() {
     }
 }
 
+/// A role whose supervisor left no record can run in a terminal or under a unit of the operator's
+/// own: the doctor sees neither, so its text says so and gives what holds for each.
+#[test]
+fn the_advice_for_a_role_without_a_known_supervisor_does_not_say_how_it_runs() {
+    let docs = heartwood_cli::doctor::docs::docs().unwrap();
+    let doc = docs.checks.iter().find(|doc| doc.id == "process.roles");
+    let doc = doc.unwrap();
+    for key in ["unsupervised", "unsupervised-forger"] {
+        let text = &doc.advice[key];
+        assert!(!text.contains("this terminal"), "{key}: {text}");
+        for part in [
+            "the doctor cannot tell whether anything restarts it",
+            "Under a service of your own that is fine",
+            "Started in a terminal, it stops when that terminal closes",
+        ] {
+            assert!(text.contains(part), "{key} without {part:?}: {text}");
+        }
+    }
+    let rule = &doc.rules["warn"];
+    assert!(
+        rule.contains("no supervisor that the doctor knows"),
+        "{rule}"
+    );
+}
+
 /// A forger attests through every relay of its list that asks, so the advice for a relay that no
 /// other node holds as a peer says to list a reachable relay as well, which leaves the forger's
 /// block calls where they are. The relay's own warning says so too.
