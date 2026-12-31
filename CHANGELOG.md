@@ -63,6 +63,7 @@
 - A peer is no longer banned for a short time when its request ended in an error of the node itself. The connection still ends.
 - A peer is no longer banned when the node closes its connection to make room for another.
 - An error on a connection that has ended no longer ends the connection made after it, so that the node reaches a healthy peer again sooner.
+- A node that catches up no longer downloads blocks twice when they are large: it asks for as many at a time as fit one reply (#349).
 
 ## v0.2.3-testnet.1
 
