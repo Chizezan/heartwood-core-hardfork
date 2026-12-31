@@ -3281,7 +3281,7 @@ fn the_indexer_catch_up_rolls_back_only_a_store_a_comparing_restore_has_read() {
     let started = at(code, "Indexing::start(&config, prepared)");
     assert!(prepared < started);
     let start = at(code, "pub async fn start(");
-    let caught = at(code, "catch_up_store(config, &index, &mut prepared);");
+    let caught = at(code, "catch_up_store(config, &index, &mut prepared)?;");
     assert!(start < caught);
     let catch_up = &code[at(code, "fn catch_up_store(")..];
     let catch_up = &catch_up[..catch_up.find("\n}\n").expect("the end of the function")];

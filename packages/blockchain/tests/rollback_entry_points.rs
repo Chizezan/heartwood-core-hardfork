@@ -189,13 +189,15 @@ const LOWERING: &[(&str, &[(&str, usize)])] = &[
     // The store's own rollback: the operator's `snapshot rollback` (refused below the finality
     // anchor, `within_anchor`; deleting the file by hand is the documented way below it) and the
     // indexer's catch-up to its index (the indexer keeps no anchor and forges nothing; it warns
-    // below the finalized height and syncs again from its relay). Both call it by its module
+    // below the finalized height and syncs again from its relay). A loopback test of the core
+    // makes an indexer's store shorter than its index with it. All call it by its module
     // path, no file imports it, and every mention of its name is counted (the tests below).
     (
         "rollback::roll_back",
         &[
             ("packages/core/src/commands/snapshot.rs", 1),
             ("packages/core/src/app/indexer.rs", 1),
+            ("packages/core/src/app/loopback/indexer.rs", 1),
         ],
     ),
 ];
@@ -247,11 +249,13 @@ fn mentions(text: &str, name: &str) -> usize {
 
 /// The files of the release that mention the store's rollback `roll_back` by name, and how many
 /// times: the operator's command (its own function of that name, called once, and the store's
-/// rollback, judged first by `rollback::judge`), the indexer's catch-up (keeps no anchor), and the
-/// pool's storage, whose own `roll_back` undoes a pool transaction and lowers no chain.
+/// rollback, judged first by `rollback::judge`), the indexer's catch-up (keeps no anchor), a
+/// loopback test of the core, and the pool's storage, whose own `roll_back` undoes a pool
+/// transaction and lowers no chain.
 const ROLL_BACK: &[(&str, usize)] = &[
     ("packages/core/src/commands/snapshot.rs", 2),
     ("packages/core/src/app/indexer.rs", 1),
+    ("packages/core/src/app/loopback/indexer.rs", 1),
     ("packages/pool/src/pool.rs", 1),
 ];
 
