@@ -27,6 +27,7 @@ use std::io::Read;
 use std::ops::DerefMut;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+use heartwood_crypto::utils::json::name_given_twice;
 use heartwood_primitives::hex;
 use heartwood_primitives::keyid::KeyId;
 use heartwood_primitives::mldsa::{AnyPublicKey, MlDsaSeed};
@@ -414,7 +415,10 @@ pub fn parse_stored(
         return Err(malformed("it is longer than a node key file can be"));
     }
     let mut value = json_document(bytes).ok_or_else(|| malformed("it is not JSON"))?;
-    let key = read(&value, refused_on);
+    let key = match given_twice(bytes) {
+        Some(reason) => Err(reason.into()),
+        None => read(&value, refused_on),
+    };
     wipe_value(&mut value);
     key.map_err(|refusal| match refusal {
         Refusal::Plaintext(network) => NodeKeyError::Plaintext {
@@ -450,6 +454,19 @@ fn json_document(bytes: &[u8]) -> Option<Value> {
     }
     wipe_value(&mut value);
     None
+}
+
+/// Why `bytes`, a JSON document, is refused when it gives a member of the file twice (the parser
+/// keeps the last, which may name another key than a reader from the top sees). [`read`] refuses
+/// any other name.
+fn given_twice(bytes: &[u8]) -> Option<&'static str> {
+    match name_given_twice(std::str::from_utf8(bytes).ok()?)?.as_str() {
+        "format" => Some("it gives format twice"),
+        "seed" => Some("it gives seed twice"),
+        "keyId" => Some("it gives keyId twice"),
+        "keystore" => Some("it gives keystore twice"),
+        _ => None,
+    }
 }
 
 /// The key of the JSON `value`, or the key file it names. A seed in the document is refused

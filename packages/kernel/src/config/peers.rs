@@ -111,7 +111,7 @@ fn load_with(built_in: Option<&str>, config_dir: &Path) -> Result<PeersFile, Pee
 /// The `peers.json` text `text`.
 pub fn parse(text: &str) -> Result<PeersFile, PeersError> {
     let schema = |detail: String| PeersError::Schema { detail };
-    let json: Value = serde_json::from_str(text).map_err(|error| schema(error.to_string()))?;
+    let json = heartwood_crypto::utils::json::parse(text).map_err(schema)?;
     let peer = |entry: &Value| {
         let entry = only(entry, &["ip", "port", "nodeId"])?;
         let ip = entry.get("ip")?.as_str().filter(|ip| is_ip(ip))?.to_owned();
@@ -288,6 +288,29 @@ mod tests {
                 assert!(error.contains(part), "{part} of {text}: {error}");
             }
         }
+    }
+
+    #[test]
+    fn a_name_given_twice_is_refused_with_the_name() {
+        let entry = r#"{"ip":"192.0.2.1","port":1}"#;
+        for (text, name) in [
+            (format!(r#"{{"list":[{entry}],"list":[]}}"#), "list"),
+            (
+                r#"{"list":[{"ip":"192.0.2.1","port":1,"port":2}]}"#.into(),
+                "port",
+            ),
+        ] {
+            let error = peers(&text).expect_err(name).to_string();
+            let said = format!("the name {name:?} is given twice in one object");
+            assert_eq!(error, format!("peers.json is not valid: {said}"));
+        }
+        assert_eq!(
+            peers(&format!(r#"{{"list":[{entry},{entry}]}}"#))
+                .unwrap()
+                .list
+                .len(),
+            2
+        );
     }
 
     #[test]

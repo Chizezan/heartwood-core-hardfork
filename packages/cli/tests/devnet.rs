@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use heartwood_cli::config_forger;
 use heartwood_cli::devnet::{
     self, Consistency, Failover, InitOptions, LogStream, Manifest, NodeSelection, Tools,
 };
@@ -323,7 +324,7 @@ fn node_id_of(k: usize) -> String {
 
 /// A file of the devnet as JSON.
 fn json_file(bench: &Bench, path: &str) -> Value {
-    serde_json::from_str(&bench.file(path)).unwrap()
+    heartwood_crypto::utils::json::parse(&bench.file(path)).unwrap()
 }
 
 /// Node 3's `peers.json` in a five-node devnet: the other four with their node ids.
@@ -410,6 +411,10 @@ fn init_writes_five_validators_with_the_split_the_files_and_the_manifest() {
         validators_file(23, 33)
     );
     assert_eq!(mode(&bench, "node3/config/validators.json"), 0o600);
+    // The checks before a forger's start take the generated file.
+    let keys = bench.root.join("node3/config");
+    let shown = config_forger::describe_for_start(&keys, "devnet", "node3").unwrap();
+    assert_eq!(shown.len(), 11);
     // The node key is the first hosted validator's node seed, and the manifest names its id.
     let key = json_file(&bench, "node3/config/node-key.json");
     assert_eq!(key["format"], "heartwood-node-key/1");

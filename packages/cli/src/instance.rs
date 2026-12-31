@@ -23,7 +23,6 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use heartwood_kernel::paths::{Paths, resolve_paths};
-use serde_json::Value;
 
 use crate::errors::InstanceError;
 pub use crate::seams::{Instance, Role};
@@ -217,7 +216,7 @@ pub fn read_config(
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             read => read.map_err(|e| invalid(e.to_string()))?,
         };
-        let value: Value = serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;
+        let value = heartwood_crypto::utils::json::parse(&text).map_err(invalid)?;
         if !value.is_object() {
             return Err(invalid("not a JSON object".into()));
         }

@@ -306,6 +306,59 @@ fn a_file_of_another_format_is_not_changed_and_a_missing_file_is_named() {
     assert!(message(absent).contains("validators.json does not exist"));
 }
 
+/// A parser keeps the last of two values, and a command that writes the file back would drop the
+/// first: the file is refused, with the name and without a value.
+#[test]
+fn a_file_that_gives_a_name_twice_is_refused_with_the_name_and_not_changed() {
+    let dir = dir("name-twice");
+    let given = |n: u8, seed: &str| ValidatorFlags {
+        consensus_seed: Some(seed.repeat(32)),
+        ..flags(n)
+    };
+    v::write(&dir, &[given(1, "0b"), given(2, "0c")], false).unwrap();
+    let file = read(&dir);
+    let (own, other) = (
+        file["validators"][0]["consensus"].to_string(),
+        file["validators"][1]["consensus"].to_string(),
+    );
+    let whole = file.to_string();
+    for (from, to, name) in [
+        (
+            format!(r#""consensus":{own}"#),
+            format!(r#""consensus":{other},"consensus":{own}"#),
+            "consensus",
+        ),
+        (
+            format!(r#""seed":"{}""#, "0b".repeat(32)),
+            format!(
+                r#""seed":"{}","seed":"{}""#,
+                "0d".repeat(32),
+                "0b".repeat(32)
+            ),
+            "seed",
+        ),
+        (
+            r#""validators":"#.into(),
+            r#""validators":[],"validators":"#.into(),
+            "validators",
+        ),
+    ] {
+        let text = whole.replacen(&from, &to, 1);
+        assert_ne!(text, whole);
+        fs::write(v::path(&dir), &text).unwrap();
+        let said = format!("the name {name:?} is given twice in one object");
+        for refused in [
+            v::describe(&dir).err(),
+            v::load(&dir).err(),
+            add_next_consensus_seed(&dir, &address(1), None).err(),
+        ] {
+            let error = message(refused.expect(name));
+            assert_eq!(error, format!("validators.json: {said}"));
+        }
+        assert_eq!(fs::read_to_string(v::path(&dir)).unwrap(), text);
+    }
+}
+
 #[test]
 fn a_write_whole_or_absent_leaves_no_temporary_file() {
     let dir = dir("whole");

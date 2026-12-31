@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use heartwood_crypto::utils::json::{given_twice, name_given_twice};
 use heartwood_primitives::address::{Address, Hrp};
 use heartwood_primitives::hex;
 use heartwood_primitives::keyid::KeyId;
@@ -631,6 +632,11 @@ fn open(file: &Path) -> Result<Wiped, ConfigError> {
         read => read.map_err(|error| crate::config::io(file, error))?,
     };
     let document = Wiped(json_document(&text).ok_or_else(invalid)?);
+    // The parser keeps the last: the forger would use, and a command write back, another key than
+    // the one a reader from the top sees.
+    if let Some(name) = name_given_twice(&text) {
+        return Err(keys(format!("{FILE_NAME}: {}", given_twice(&name))));
+    }
     let formatted = document.get("format").and_then(Value::as_str) == Some(FORMAT);
     if !formatted || !document.get("validators").is_some_and(Value::is_array) {
         return Err(invalid());

@@ -322,6 +322,24 @@ fn a_config_json_that_is_not_valid_is_refused() {
     assert_eq!(accepted.name(), "heartwood-devnet-relay");
 }
 
+/// A parser keeps the last of two values: every command without `--network` would act on another
+/// network than the one a person who reads the file from the top sees.
+#[test]
+fn a_config_json_that_gives_a_name_twice_is_refused_with_the_name() {
+    let home = scratch("twice");
+    let config = home.join("config");
+    let config_dir = config.to_str().unwrap().to_owned();
+    let env = env(&[("HEARTWOOD_PATH_CONFIG", &config_dir)]);
+    write_config(&config, r#"{"network": "testnet", "network": "devnet"}"#);
+    let refused = resolve(Role::Relay, &flags(None, None), &env, &home, &home).unwrap_err();
+    assert!(
+        matches!(&refused, InstanceError::Config { path, .. } if *path == config.join("config.json")),
+        "{refused:?}"
+    );
+    let said = r#"the name "network" is given twice in one object"#;
+    assert!(refused.to_string().contains(said), "{refused}");
+}
+
 /// Both flags answer all that `config.json` is read for, so a broken one keeps no command from its
 /// instance. With one flag or none it is still refused, with its path.
 #[test]

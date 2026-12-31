@@ -233,6 +233,8 @@ fn the_template_is_one_for_any_network_and_the_node_loads_it() {
         let config = &instance.paths.config;
         let json = fs::read_to_string(config.join("config.json")).unwrap();
         assert!(json.contains(network), "{json}");
+        let named = heartwood_cli::instance::read_config(&[config.join("config.json")]).unwrap();
+        assert_eq!(named.1.as_deref(), Some(network));
         let text = fs::read_to_string(config.join(".env")).unwrap();
         let vars = env::parse(&text);
         let var = |key: &str| vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());

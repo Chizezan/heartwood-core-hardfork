@@ -181,6 +181,64 @@ fn each_file_must_be_json() {
     }
 }
 
+/// A parser keeps the last of two values: the file would be read as other values than a person who
+/// reads it from the top sees.
+#[test]
+fn a_name_given_twice_in_a_file_is_refused_with_the_file_and_the_name() {
+    let named = |refused: CryptoFilesError| match refused {
+        CryptoFilesError::Json { file, detail } => (file, detail),
+        other => panic!("{other:?}"),
+    };
+    let twice = |name: &str| format!("the name {name:?} is given twice in one object");
+    let mut texts = devnet();
+    texts.network = Some(NETWORK.replacen('{', r#"{"chainId": 7,"#, 1));
+    assert_eq!(named(refusal(&texts)), ("network.json", twice("chainId")));
+    let mut texts = devnet();
+    let milestones = texts.milestones.expect("a text");
+    texts.milestones = Some(milestones.replacen(
+        r#""feeBasisPoints":"#,
+        r#""feeBasisPoints":0,"feeBasisPoints":"#,
+        1,
+    ));
+    assert_eq!(
+        named(refusal(&texts)),
+        ("milestones.json", twice("feeBasisPoints"))
+    );
+    let mut texts = devnet();
+    texts.genesis = Some(r#"{"height": 1, "height": 1}"#.into());
+    assert_eq!(
+        named(refusal(&texts)),
+        ("genesisBlock.json", twice("height"))
+    );
+    // The genesis manifest beside them.
+    let files = crypto::parse(&devnet()).expect("the texts load");
+    let manifest = manifest_of(&devnet()).replacen('{', r#"{"format": "x","#, 1);
+    let dir = config_dir("twice", Some(&manifest));
+    let refused = crypto::check_manifest(&dir, &files).expect_err("a repeated name");
+    assert_eq!(named(refused), ("genesis-manifest.json", twice("format")));
+}
+
+/// The networks, the templates and the fixtures of the repository, and what the tests hold.
+#[test]
+fn no_json_file_of_the_packages_gives_a_name_twice() {
+    let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")];
+    let mut read = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).expect("a directory") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|end| end == "json") {
+                let text = fs::read_to_string(&path).expect("a text");
+                let refused = heartwood_crypto::utils::json::parse(&text).err();
+                assert_eq!(refused, None, "{}", path.display());
+                read += 1;
+            }
+        }
+    }
+    assert!(read >= 10, "only {read} files");
+}
+
 #[test]
 fn unknown_keys_are_refused_at_every_level() {
     let cases = [

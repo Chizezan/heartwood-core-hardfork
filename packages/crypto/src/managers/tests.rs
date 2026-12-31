@@ -407,6 +407,51 @@ fn canonical_for_test(map: &Map<String, Value>, values: &Values) -> String {
     config::canonical_text(map, values)
 }
 
+/// A parser keeps the last of two values, so a file would not say what a reader from the top sees.
+#[test]
+fn a_name_given_twice_in_a_file_is_refused_with_the_name() {
+    let network = |more: &str| {
+        let text = format!(
+            r#"{{"name": "d", "chainId": 5, "hrp": "tice", "epoch": "2026-01-01T00:00:00Z"{more}}}"#
+        );
+        Network::load(&text).map(|network| network.chain_id)
+    };
+    let milestones = |more: &str| {
+        let text = format!(r#"{{"milestones": [{{"height": 1, "feeBasisPoints": 9000{more}}}]}}"#);
+        Milestones::load(&text, Hrp::Tice).map(|file| file.entries().len())
+    };
+    let checkpoint = |more: &str| {
+        let id = "ab".repeat(32);
+        let text = format!(r#"{{"height": 9, "blockId": "{id}", "finalizedHeight": 9{more}}}"#);
+        Checkpoint::load(&text).map(|checkpoint| checkpoint.height)
+    };
+    assert_eq!(
+        (network(""), milestones(""), checkpoint("")),
+        (Ok(5), Ok(1), Ok(9))
+    );
+    let refusals = [
+        (network(r#", "chainId": 7"#).err(), "chainId"),
+        (
+            milestones(r#", "feeBasisPoints": 0"#).err(),
+            "feeBasisPoints",
+        ),
+        (checkpoint(r#", "height": 5"#).err(), "height"),
+        // The same name, spelt with an escape.
+        (checkpoint(r#", "h\u0065ight": 5"#).err(), "height"),
+    ];
+    for (refusal, name) in refusals {
+        let refusal = refusal.expect(name);
+        assert_eq!(refusal.code, ConfigCode::BadJson, "{name}");
+        assert_eq!(
+            refusal.detail,
+            format!("the name {name:?} is given twice in one object")
+        );
+    }
+    // The same name in two entries is no repeat.
+    let text = r#"{"milestones": [{"height": 1}, {"height": 2}]}"#;
+    assert!(Milestones::load(text, Hrp::Tice).is_ok());
+}
+
 #[test]
 fn network_scope_keys_do_not_change_a_fingerprint() {
     let base = |extra: Value| {
