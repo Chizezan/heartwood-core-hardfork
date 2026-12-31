@@ -10,8 +10,9 @@
 //! running, and it asks only the relay of the forger's own options.
 //!
 //! The command rewrites an existing record: the block the record holds stays, the two bounds are
-//! raised, `confirmedAt` is the tip. A validator with no record has no block to keep, and the
-//! command says so and writes nothing.
+//! raised, `confirmedAt` is the tip. While that block's slot is still ahead of this host's clock
+//! the command says until when the validator signs nothing new. A validator with no record has no
+//! block to keep, and the command says so and writes nothing.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +36,7 @@ use tokio::runtime::Builder;
 
 use super::forger::{ForgerError, activations, check_keys_in_dir, component, config, held};
 use crate::VERSION;
-use crate::commands::forger::{ForgerConfirmRecord, ForgerRun, confirmation_text};
+use crate::commands::forger::{ForgerConfirmRecord, ForgerRun, confirmation_text, slot_ahead_text};
 use crate::config::ForgerConfig;
 use crate::lock::{self, ProcessLock};
 use crate::unlock::Unlocker;
@@ -117,6 +118,14 @@ pub fn run(args: &ForgerConfirmRecord) -> Result<(), ForgerError> {
         "{}",
         confirmation_text(&args.validator, current, facts, &confirmed)
     );
+    let milestones = &forger.crypto.milestones;
+    let block_time = milestones.at(facts.tip.saturating_add(1)).block_time;
+    let now_ms = heartwood_kernel::Clock::now_ms(&heartwood_kernel::SystemClock);
+    let epoch_ms = i64::from(forger.crypto.network.epoch_seconds).saturating_mul(1000);
+    let ahead = |time| slot_ahead_text(&confirmed, now_ms, epoch_ms, u64::from(time));
+    if let Some(ahead) = block_time.and_then(ahead) {
+        println!("\n{ahead}");
+    }
     if !args.yes {
         println!("Nothing was written. Run the command again with --yes to write the record.");
         return Ok(());
