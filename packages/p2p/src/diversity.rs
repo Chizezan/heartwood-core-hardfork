@@ -159,8 +159,9 @@ pub fn round_robin<T>(items: Vec<T>, count: usize, address: impl Fn(&T) -> IpAdd
 /// The most outbound peers one subnet holds, unless the caller says otherwise.
 pub const OUTBOUND_PER_SUBNET: usize = 2;
 
-/// At most `count` of `candidates` to connect out to, given the outbound peers already `held`:
-/// a subnet that holds `per_subnet` outbound peers already takes no more, and one that holds fewer
+/// At most `count` of `candidates` to connect out to, given the peers already `held`, those that
+/// connected to the node among them:
+/// a subnet that holds `per_subnet` peers already takes no more, and one that holds fewer
 /// takes at most the room it has; the subnets that hold the fewest are served first, and within the
 /// same number held the order in which the subnets first appear decides. Candidates of one subnet
 /// keep their order. Peers the node must connect to whatever their subnet (seeds, the operator's

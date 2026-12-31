@@ -210,7 +210,9 @@ provisional defaults and will be tuned using public testnet flood and sentry tel
 
 A node picks the peers it connects out to so that no address block holds more than a few of its outbound
 links, and the emptiest blocks are served first, so that an attacker who controls one block cannot be most
-of a node's outbound peers. The spread is by block (/24 for IPv4, /48 for IPv6). It does not spread by
+of a node's outbound peers. Every peer the node holds counts for its block, one that connected to the node
+too: while a block holds two peers, discovery connects out to no further one there.
+The spread is by block (/24 for IPv4, /48 for IPv6). It does not spread by
 hosting provider: the table of address blocks to providers does not exist yet, and a provider is an open
 item. Two measures are yours: choose seeds in more than one block and more than one provider
 (`peers.json`), and run your failover relays at different providers. Provider-level outbound spread remains

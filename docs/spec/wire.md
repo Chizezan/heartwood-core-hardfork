@@ -105,7 +105,7 @@ hello's `nodeId` must equal it (`node_id_mismatch`). The TLS profile is unchange
   total; inbound connections are
   capped per subnet (a development network may raise the cap for loopback). A connection that fails
   the post-handshake check, the hello or the validator check is closed and the peer is scored.
-- **Outbound peers** are spread across subnets, up to 2 per /24 (IPv4) or /48 (IPv6), except when private IP ranges are allowed. A relay may run privately behind
+- **Outbound peers** are spread across subnets, up to 2 per /24 (IPv4) or /48 (IPv6), except when private IP ranges are allowed. Every peer held counts towards the 2, inbound peers too. A relay may run privately behind
   sentries, public relays that carry no validator identity.
 - **Misbehaviour** accumulates in a score; the peer is banned when the score crosses a limit.
 - **Finality conflicts.** A peer whose chain conflicts with the node's finality (`docs/finality.md` section 7) is

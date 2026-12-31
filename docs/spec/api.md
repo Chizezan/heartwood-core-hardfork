@@ -1070,7 +1070,7 @@ W` as bytes, or `{ "transaction": object }`, the typed form of section 6. Respon
 | Field | Value |
 |---|---|
 | `accepted` | List of `TransactionIdentifier`: the transactions admitted to the pool, in request order |
-| `broadcast` | The accepted transactions that were forwarded to peers |
+| `broadcast` | The accepted transactions that the relay queued to be announced to its peers. The announcement follows later and is best effort, so this is no proof that a peer has received one |
 | `excess` | List of `{ "transaction_identifier", "reason" }` for transactions that found no room in the pool: `reason` is `pool_full` (the pool is full) or `sender_pool_limit` (the sender's share of the pool is full); retry later. The room does not depend on the sender's pending transactions, so for a transaction at its sender's next nonce it is judged before the sender's view is built (after the witness check of `operations.md` section 3), and such a transaction was not shown to be valid; any other transaction in the list was valid |
 | `invalid` | List of `{ "index": number, "transaction_identifier": optional, "error": Error }`; `index` is the submission's position, `transaction_identifier` is present when the transaction could be decoded, `error` is code 3000 with the refusal in `details.refusal` |
 
