@@ -83,6 +83,12 @@
 - The references for the indexer and its measurements take rounds from the slot where a network does, and the stored answers cover such a chain (#371).
 - One test vector was added for a block header with a nonzero `max_height_previously_forged`, and the note of an existing vector was corrected; no expected answer changed (#372).
 - The model of the asset layer answers a repeated first transaction and unusual characters in an offer file's address as the specification and the node do, with vectors for both (#373).
+- `heartwood update` and `heartwood update --rollback` remove the files that a broken-off update left, also when there is nothing to install. A rollback after such an update no longer refuses because `heartwood.prev` was still set aside (#97).
+- `heartwood update --reinstall` refuses a binary that has no release stamp, also with `--yes`. Before, it installed the newest release in its place (#127).
+- `heartwood update --exit-code` tells by the exit status whether there was an update: 0 nothing to do, 10 a newer release is available (`--check`), 11 a release was installed. Without the flag nothing changes (#259).
+- `heartwood status` shows the version of a node without a supervisor that was started through a symbolic link. Before, it was `unknown` (#339).
+- `heartwood update` names the running nodes of other tokens that go on with the old binary. Before, a node that holds keys was left out (#384).
+- `start all`, `restart all` and `heartwood update` refuse to start a relay, core or indexer whose peer-to-peer or API address another process holds, and name the address. Before, the answers of another node on that port were taken for the relay's own, and the forger was started (#393).
 
 ## v0.2.3-testnet.1
 

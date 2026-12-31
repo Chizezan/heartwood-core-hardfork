@@ -1207,7 +1207,8 @@ CHECKS=(
     # node's own id; it measures 14,782, nothing trimmed.
     # heartwood-core goes from 14,850 to 14,900 for the warnings of the log levels and the check of the names given by flags;
     # it measures 14,854, nothing trimmed.
-    "heartwood-core:packages/core/src !packages/core/src/harness.rs !packages/core/src/selftest_seams.rs:14900"
+    # heartwood-core goes from 14,900 to 15,000 for the look at a taken address before a start and the exit status of an update; it measures 14,990.
+    "heartwood-core:packages/core/src !packages/core/src/harness.rs !packages/core/src/selftest_seams.rs:15000"
     "heartwood-core test support (difftest only):packages/core/src/harness.rs packages/core/src/selftest_seams.rs:"
     # The secret memory crate (new): 280 measured; the one unsafe file is listed apart.
     "heartwood-memlock:packages/memlock/src:300"
@@ -1379,7 +1380,8 @@ CHECKS=(
     # unit's command, of the role's instance and of a running node's version that follow.
     # heartwood-cli goes from 20,350 to 20,400 for the lock of .env and the token that config.json names; it measures
     # 20,379, nothing trimmed.
-    "heartwood-cli:packages/cli/src !packages/cli/src/bin:20400"
+    # heartwood-cli goes from 20,400 to 20,450 for the version and the names of nodes started through a link; it measures 20,417.
+    "heartwood-cli:packages/cli/src !packages/cli/src/bin:20450"
     "heartwood-cli supervisor, commands and network generate:packages/cli/src/argv.rs packages/cli/src/instance.rs packages/cli/src/supervisor packages/cli/src/process.rs packages/cli/src/process_table.rs packages/cli/src/network.rs packages/cli/src/lifecycle.rs:"
     "heartwood-cli devnet:packages/cli/src/devnet packages/cli/src/http.rs:"
     "heartwood-cli recovery commands:packages/cli/src/recovery.rs:"
