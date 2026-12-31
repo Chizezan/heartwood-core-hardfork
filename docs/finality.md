@@ -1224,7 +1224,8 @@ says 41, and skips at height 101 when the view says 39 (PrevotedDecreased).
 
 Each release carries `{height, blockId, finalizedHeight}` from its build time. A node syncing from
 genesis, and a node restarting after being offline, checks that its chain at `height` carries
-`blockId`; a mismatch is fatal and names the height. The checkpoint is an assertion, never a
+`blockId`; a mismatch is fatal and names the height. The message names the way back
+([operating.md](operating.md), section 21). The checkpoint is an assertion, never a
 starting state: the node still validates every block. It is the defence against histories signed
 with old keys: a node carrying a checkpoint newer than a posterior key compromise cannot be
 fooled by it, and a node without one has no such protection.

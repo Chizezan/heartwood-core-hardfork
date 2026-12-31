@@ -296,7 +296,7 @@ The fixed bounds of the API (the 4,194,304-byte body, the page bounds, the 40 tr
 submission) are not options; they are in `api.md`, section 1. The relay's own edge has three more
 fixed bounds: one client (an IPv4 address or an IPv6 /64 prefix) holds at most 16 connections, a
 connection lives at most 600 seconds (it is closed when it is idle between two requests after
-that), and the relay holds at most 64 MiB of request bodies in memory at once. Its per-client shares
+that; an answer that waits for its client at that time goes on for 60 seconds at the most), and the relay holds at most 64 MiB of request bodies in memory at once. Its per-client shares
 of the requests in flight, of the heavy routes and of the node's submission places are in `api.md`,
 section 1.
 
@@ -356,7 +356,7 @@ not started. The base path is `/api` and is not an option (`indexer.md`, section
 | Wait for a heavy read permit | 2 seconds | When both permits of the server are taken, a heavy read waits this long for one, holding its client's request in flight and heavy read permit, then is answered `unavailable` (503) |
 | Time budget of one read | 10 seconds | A read still running after it is stopped and answered `unavailable` (503) |
 | Request read window | 60 seconds | The clock starts on the first read that supplies bytes. A later read that supplies bytes at or after the deadline fails. Starting the response write clears the clock |
-| Connection life | 600 seconds | The connection closes when idle between requests after this age. A request being served or an open event stream keeps it busy |
+| Connection life | 600 seconds | The connection closes when idle between requests after this age. A request being served or an open event stream keeps it busy. An answer that waits for its client at this age goes on for 60 seconds at the most |
 | Buffered request bodies | 64 MiB across the listener, 8 MiB per counted client | The initial reservation is the declared `Content-Length` clamped to 1 byte through 64 KiB, or 1 byte if absent. It grows as body bytes arrive. A request over budget is answered `unavailable` (503) |
 | Large answers held | 256 MiB across the listener, 32 MiB per counted client | An answer of more than 256 KiB is counted from when it is finished until the client has taken it. One over either bound is answered `unavailable` (503); a bound of which nothing is held lets one answer of any size through |
 | Answer pace | 4,096 bytes a second, judged from 60 seconds on | The average since the answer started. The connection of a client that takes an answer more slowly is closed at the next write. An event stream is not judged |

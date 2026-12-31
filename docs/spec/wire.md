@@ -172,6 +172,10 @@ Blocks and transactions travel as opaque bytes in the formats of `blocks.md` and
 Public routes carry protobuf messages and internal routes carry JSON; the field-level schema of those
 messages is the codec's and is frozen with the wire gate, not here.
 
+A node that keeps no pool, such as an indexer, answers a peer's `getUnconfirmedTransactions` with pool
+size 0 and no transactions, and a peer's `postTransactions` with none accepted. It answers a forger's
+`getUnconfirmedTransactions` with an error, because an empty list would become an empty block.
+
 > **PROVISIONAL (hello-layout).** The names of the two attestation routes of the forger link and
 > the long-poll shape are this specification's proposal, because the forger has no listener and the
 > relay must ask it.

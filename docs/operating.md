@@ -1445,7 +1445,10 @@ nothing else in the data directory, and start it again: it rebuilds its history 
 an instance do not depend on its role, so a relay or core of the same token keeps its store in that same
 `<data>/database`: for an indexer that shares its token with one, deleting it also deletes that store, which the
 relay or core then syncs again from the network (section 19, A store of an earlier release), and the forger's
-signing record in the same data directory must stay.
+signing record in the same data directory must stay. A damaged index file is reported with "the index
+database: database disk image is malformed" and the same way out; check the disk first. To copy an
+index, stop the indexer first, and copy or replace `index.sqlite`, `index.sqlite-wal` and
+`index.sqlite-shm` together.
 
 An index that is behind the indexer's own store (a halt left blocks the index never saved, or the file is an older
 copy) is caught up at the start: the store goes back to the last block of the round before the index's tip, read
@@ -1454,6 +1457,18 @@ that stand on different branches (the indexer ended hard while its chain switche
 the same way, from the last block the two hold alike, by id; the index then goes back to the store. The indexer keeps no
 finality anchor file; when that rollback goes below the finalized height of its store it says so in a warning and
 goes on.
+
+When the index cannot be read or written for a moment (an I/O error, a full disk, a file that another
+program keeps locked, no memory), the indexer ends with an error that begins with "the index
+database:", and its supervisor or service manager starts it again. It then follows from where its index
+stands. You see this as restarts in `heartwood status`. While the disk stays full it ends again at one
+of the next blocks. systemd gives up after 20 starts in 21 minutes (180 with a systemd older than 254):
+make room, then start the indexer. Under the built-in supervisor it is started again without a limit.
+An indexer that is `halted` in `/indexer/status` does not end: it goes on serving the history it has,
+until you restart it.
+
+A start that cannot read a block id of the index or of the indexer's own copy of the chain, or cannot
+take that copy back, ends with the error and takes no block back.
 
 ## 13. Joining the genesis ceremony
 
@@ -2918,12 +2933,14 @@ These are for recovery only, and act on the relay. None of them touches the forg
   and does not read the marker. The relay's start clears the transaction pool the same way: it removes
   `pool.sqlite` and its `-shm` and `-wal` files (one that is not there is already gone) and the marker last. If a file
   cannot be removed, the start stops with an error that names the file, and the marker stays, so the next start clears
-  again. A `pool.sqlite` that SQLite does not accept, or one with a row that cannot be read, also stops the start; the
-  error names the file (and the row) and says to run `heartwood pool clear` or delete the file with its `-shm` and
+  again. A `pool.sqlite` that SQLite does not accept, one with a damaged page, or one with a row that cannot be read,
+  also stops the node, at the start or when it meets the damage; the error names the file (and the row) and says to run `heartwood pool clear` or delete the file with its `-shm` and
   `-wal` files, because the file only mirrors the pool.
 - `heartwood snapshot rollback --height H` rolls a stopped relay's store back to the last block of the
   round before height `H` (`--number N` counts N blocks down from the tip); the relay syncs the rest
-  from its peers. The command reads the network identity and judges the rollback before opening the
+  from its peers. `H` may be the height of the tip itself: the blocks of the tip's round are then taken
+  back. A height above the tip is refused. The command names the instance (`instance: <token>-<network>`)
+  first. The command reads the network identity and judges the rollback before opening the
   writer. An accepted rollback can upgrade a version 3 store, so back it up first.
   On a chain whose rounds are counted by slot the round of each stored block is read
   from its slot. The target is that landing block, not `H`: a `--height` at the anchor's height, or anywhere in
@@ -3173,6 +3190,27 @@ cd "${HEARTWOOD_PATH_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/heartwood/testnet
   version 3).
 - "the database has schema version 3 but no table recovery_decisions" (or `finality_changes`): an earlier build of this release made the
   store; delete `<data>/database` and nothing else, and start again to sync from the network (section 19).
+- "SQLite: database disk image is malformed: check the disk first ..." or "the store failed its checks:
+  ...": the chain store is damaged, by a failing disk or by a copy that was cut off. Check the disk
+  first. Then stop the node, delete `<data>/database` and nothing else (the forger's signing record and
+  `<data>/finality-anchor.json` stay), and start it again: it syncs the chain again from the network
+  (section 19, A store of an earlier release). "the index database: database disk image is malformed" is
+  the same for the indexer's index: for an indexer whose token is its own, stop it, delete
+  `<data>/indexer` and `<data>/database` and nothing else, and start it again (section 12).
+- "cannot use the database <file>: ...: check the owner and the permissions ...": the node's user may not
+  write `<data>/database/blockchain.db`, or the `-wal` or `-shm` file beside it, or may not make files in
+  that directory. A store that was put back by another user is the usual cause. Give the directory and
+  every file in it to the node's user, writable by it (`chmod 600` on the files), and start again.
+  Changing `blockchain.db` alone may not be enough: SQLite makes the other two with the permissions that
+  the store had.
+- "the stored chain differs from the release checkpoint at height H: the start stops", or a node that ends
+  with "the release checkpoint at height H cannot be reached": the node follows another chain than the
+  release. Stop the node, move `<data>/database` aside, delete `<data>/finality-anchor.json` and
+  `<data>/finality-anchor.owed` if they are there, and nothing else: keep the keys, the configuration and
+  the forger's signing record. Then start it again: it syncs the chain again from its peers. Without the
+  anchor deleted, the relay stands still below the anchor's height. `heartwood snapshot rollback
+  --height H` is enough only where the block it lands on, the last of the round before `H`, is on the
+  release's chain; it is refused where the finality anchor is above that block.
 - "cannot read .../.env": create the file in the configuration directory; it may be empty.
 - The run directory is refused: it must belong to you and must not be a symbolic link.
 - "the self-test refused the start: the variable ... is set": unset `OPENSSL_ia32cap` or
