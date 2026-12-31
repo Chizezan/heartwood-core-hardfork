@@ -139,7 +139,8 @@ pub struct Database {
 
 impl Database {
     /// Open the database of `settings`, creating the file, its directory and the schema when the
-    /// file does not exist or is empty. A file of another schema version is refused ([`DatabaseError::SchemaVersion`]).
+    /// file does not exist or is empty. A file of another schema version is refused ([`DatabaseError::SchemaVersion`]),
+    /// and so is one that this user may not write ([`DatabaseError::Access`]).
     pub fn open(settings: &Settings) -> Result<Database, DatabaseError> {
         Database::open_with(settings, LogPolicy::default())
     }
@@ -177,7 +178,15 @@ impl Database {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let connection = Connection::open_with_flags(&settings.path, flags).map_err(open_error)?;
+        let named = |error| open_error(&settings.path, error);
+        let connection = Connection::open_with_flags(&settings.path, flags).map_err(named)?;
+        // SQLite opens a file it may only read without an error, and refuses the first write.
+        if connection.is_readonly("main").map_err(named)? {
+            return Err(DatabaseError::Access {
+                path: settings.path.clone(),
+                detail: "SQLite could open it only for reading".to_owned(),
+            });
+        }
         if activation.is_some()
             && connection.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |r| {
                 r.get::<_, u32>(0)
@@ -185,12 +194,14 @@ impl Database {
         {
             connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         }
-        let mode = configure(&connection).map_err(open_error)?;
+        let mode = configure(&connection).map_err(named)?;
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(DatabaseError::Sqlite(format!(
                 "the file cannot use WAL mode (journal mode {mode})"
             )));
         }
+        // A log or a shared memory file that may only be read shows at the first write lock.
+        (connection.execute_batch("BEGIN IMMEDIATE; ROLLBACK")).map_err(named)?;
         // Every statement of the store stays prepared: they are fewer than this.
         connection.set_prepared_statement_cache_capacity(STATEMENTS);
         let mut database = Database {
@@ -440,16 +451,21 @@ pub(crate) fn configure(connection: &Connection) -> rusqlite::Result<String> {
     Ok(mode)
 }
 
-/// An error of opening the file: a file that is not an SQLite database is not a node's database
-/// either.
-fn open_error(error: rusqlite::Error) -> DatabaseError {
-    if error.sqlite_error_code() == Some(ErrorCode::NotADatabase) {
-        DatabaseError::SchemaVersion {
+/// An error of opening the file at `path`: a file that is not an SQLite database is not a node's
+/// database either, and one that this user may not use is named.
+pub(crate) fn open_error(path: &Path, error: rusqlite::Error) -> DatabaseError {
+    match error.sqlite_error_code() {
+        Some(ErrorCode::NotADatabase) => DatabaseError::SchemaVersion {
             found: "none (the file is not an SQLite database)".to_owned(),
             expected: SCHEMA_VERSION,
+        },
+        Some(ErrorCode::ReadOnly | ErrorCode::CannotOpen | ErrorCode::PermissionDenied) => {
+            DatabaseError::Access {
+                path: path.to_path_buf(),
+                detail: error.to_string(),
+            }
         }
-    } else {
-        DatabaseError::from(error)
+        _ => DatabaseError::from(error),
     }
 }
 

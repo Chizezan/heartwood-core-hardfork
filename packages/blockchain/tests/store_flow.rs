@@ -520,6 +520,46 @@ fn a_start_that_stops_on_a_damaged_store_says_what_to_do() {
     assert!(by_sqlite > 0 && by_checks > 0, "{by_sqlite} {by_checks}");
 }
 
+/// A store that this user may read and not write is refused before the node serves: the message
+/// names the file and the two beside it. SQLite makes those two with the mode of the store, so the
+/// mode of the store given back alone is not enough, and with that of all three the start goes on.
+#[test]
+fn a_start_on_a_store_it_may_not_write_is_refused_and_names_the_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let net = Net::new(3, 4, Limits::default());
+    let scratch = Scratch::new("read-only-start");
+    drop(start(&net, &scratch));
+    let settings = scratch.settings();
+    let files = ["blockchain.db", "blockchain.db-wal", "blockchain.db-shm"]
+        .map(|name| settings.path.with_file_name(name));
+    let set = |file: &std::path::Path, mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(file, mode).expect("the mode");
+    };
+    let refused = || {
+        let opened = heartwood_blockchain::restore::open_for_restore(
+            &settings,
+            &net,
+            &net.pinned,
+            &net.genesis.bytes,
+        );
+        let text = opened.expect_err("the start stops").to_string();
+        for file in &files {
+            assert!(text.contains(&file.display().to_string()), "{text}");
+        }
+        assert!(text.contains("the owner and the permissions"), "{text}");
+    };
+    set(&files[0], 0o444);
+    refused();
+    set(&files[0], 0o600);
+    assert!(files[2].exists());
+    refused();
+    for file in &files {
+        set(file, 0o600);
+    }
+    drop(start(&net, &scratch));
+}
+
 /// The same network under another milestone file or another chain id.
 struct Otherwise<'a> {
     net: &'a Net,

@@ -1,6 +1,6 @@
 //! Error types of the crate.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
@@ -16,6 +16,15 @@ pub enum DatabaseError {
     /// SQLite found the file damaged. The text says what the operator does.
     #[error("SQLite: {}: {}", .0, DAMAGED)]
     Damaged(String),
+    /// This user may not write the database file or a file beside it, or make one in their
+    /// directory. The text names the files.
+    #[error("cannot use the database {}: {detail}: the node reads and writes this file and the files {} and {} beside it, and makes those two where they are missing: check the owner and the permissions of each of them and of their directory", path.display(), beside(path, "-wal"), beside(path, "-shm"))]
+    Access {
+        /// The database file.
+        path: PathBuf,
+        /// What SQLite answered.
+        detail: String,
+    },
     /// The directory of the database file could not be created.
     #[error("cannot create {}: {detail}", path.display())]
     Directory {
@@ -69,6 +78,11 @@ pub enum DatabaseError {
     /// or a [`crate::Snapshot`] is past its lifetime cap (the caller drops it and asks again).
     #[error("every reader of the pool is in use, or the snapshot was open too long")]
     Busy,
+}
+
+/// The path of the file SQLite keeps beside `path` under `suffix`.
+fn beside(path: &Path, suffix: &str) -> String {
+    format!("{}{suffix}", path.display())
 }
 
 /// What an operator does with a store this build does not read: delete the store and let the node
