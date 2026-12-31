@@ -368,6 +368,7 @@ mod tests {
         #[test]
         fn push_pop_roundtrip_invariants(
             heights in proptest::collection::vec(2u32..500, 1..20),
+            // Positive count limits only: Journal::trim drops the last record at limit 0.
             limit in 1usize..25,
             budget in 5_000usize..1_000_000,
         ) {
@@ -377,16 +378,28 @@ mod tests {
             if sorted.is_empty() { return Ok(()); }
 
             let mut journal = Journal::bounded(limit, budget);
-            for (i, height) in sorted.iter().enumerate() {
-                journal.push(*height, record((i % 256) as u8, 1));
-                prop_assert_eq!(journal.newest().map(|(h, _)| h), Some(*height));
+            let pushed: Vec<(u32, BlockUndo)> = sorted
+                .iter()
+                .enumerate()
+                .map(|(i, height)| (*height, record((i % 256) as u8, 1)))
+                .collect();
+
+            for (height, undo) in &pushed {
+                journal.push(*height, undo.clone());
             }
 
-            let mut remaining = journal.len();
-            while let Some((height, _)) = journal.newest() {
-                prop_assert!(journal.pop(height).is_some());
-                prop_assert_eq!(journal.len(), remaining - 1);
-                remaining -= 1;
+            // Expected retained entries: newest `limit` entries that fit the byte budget,
+            // with the newest always kept.
+            let weight = pushed[0].1.approx_bytes();
+            let by_budget = (budget / weight).max(1);
+            let keep = pushed.len().min(limit).min(by_budget);
+            prop_assert_eq!(journal.len(), keep);
+
+            // Compare popped heights and records with the expected retained entries in reverse.
+            let retained = &pushed[pushed.len() - keep..];
+            for (height, undo) in retained.iter().rev() {
+                let popped = journal.pop(*height).expect("pop of newest must succeed");
+                prop_assert_eq!(popped, undo.clone());
             }
             prop_assert!(journal.is_empty());
         }
@@ -405,11 +418,10 @@ mod tests {
             for (i, height) in sorted.iter().enumerate() {
                 journal.push(*height, record((i % 256) as u8, 1));
             }
-            let len_before = journal.len();
+            let before = journal.clone();
             let wrong = if wrong == tip { wrong.wrapping_add(1) } else { wrong };
             prop_assert!(journal.pop(wrong).is_none());
-            prop_assert_eq!(journal.len(), len_before);
-            prop_assert_eq!(journal.newest().map(|(h, _)| h), Some(tip));
+            prop_assert_eq!(journal, before);
         }
     }
 }
