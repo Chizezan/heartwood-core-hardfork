@@ -105,6 +105,9 @@
 - The doctor no longer fails for an indexer that was switched off while the relay of the same instance runs. `--role indexer` still reports it (#395).
 - A forger now takes its next relay in the same slot when it cannot sign on what the first one answers. Before, it stayed with the first relay and left its slots empty.
 - A forger with more than one relay no longer stays with a relay that answers too slowly for a block to be made. It says so in the log, once for each slot lost, uses another relay that is ready, and comes back when the first one is quick again.
+- An indexer whose index cannot be read or written for a moment (a full disk, an I/O error, a locked file) ends with an error, and its supervisor or service manager starts it again. Before, it stopped following until somebody restarted it, while `heartwood status` still showed it online. You will see such restarts now. An indexer that refuses a block, or whose index does not fit its chain, still halts and goes on serving its history.
+- An indexer that cannot read a block id at its start, or cannot take its own copy of the chain back, ends with the error. Before, a failed read counted as another block, and the indexer went back and fetched blocks again that it already had.
+- An indexer answers a relay that asks it for transactions or offers it some: it holds none and takes none. Before, it answered with an internal error and ended the connection, again and again.
 
 ## v0.2.3-testnet.1
 
