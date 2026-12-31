@@ -19,7 +19,8 @@
 //!   reads a little now and then keeps a large answer in the memory of the server;
 //! - the life rule: a connection older than [`MAX_CONNECTION_AGE`] is closed when it is idle
 //!   between two requests, so a client that asks one cheap question per idle time does not hold
-//!   its place for ever (it opens a new connection, which waits in the system's queue).
+//!   its place for ever (it opens a new connection, which waits in the system's queue). An answer
+//!   that waits for its client at that age goes on for one request time at the most.
 //!
 //! A request that was read in full and is being served is not idle: the handler holds a [`Busy`]
 //! mark of its connection while it works, and an event stream holds one for as long as it is open.
@@ -214,6 +215,8 @@ pub struct Limited {
     request: Duration,
     /// When the request being read started; none between an answer and the next request.
     request_started: Option<Instant>,
+    /// Whether the last write waits for the client: an answer is on its way.
+    writing: bool,
     /// When the answer being written started and the bytes of it written; none for a stream.
     answer_started: Option<(Instant, u64)>,
     /// The requests served when it started: another number is another answer.
@@ -248,6 +251,7 @@ impl Limited {
             idle: times.idle,
             request: times.request,
             request_started: None,
+            writing: false,
             answer_started: None,
             answer_of: 0,
             answer: times.answer,
@@ -316,17 +320,26 @@ impl Limited {
         self.timer.as_mut().reset(idle_end.min(age_end));
     }
 
-    /// Whether the timer that fired means the connection must go: the idle time has passed, or
-    /// the connection is past its life and no request is half read. Otherwise the timer is set
-    /// to the next time that can matter.
+    /// Whether the timer that fired means the connection must go: the idle time has passed, the
+    /// connection is past its life and no request is half read and no answer on its way, or an
+    /// answer is still on its way one request time after the end of that life. Otherwise the timer
+    /// is set to the next time that can matter.
     fn expired(&mut self) -> bool {
         let now = Instant::now();
-        let idle_over = now >= self.last_progress.checked_add(self.idle).unwrap_or(now);
-        let old = now >= self.opened.checked_add(self.max_age).unwrap_or(now);
-        if idle_over || (old && self.request_started.is_none()) {
+        let idle_end = self.last_progress.checked_add(self.idle).unwrap_or(now);
+        let life_end = self.opened.checked_add(self.max_age).unwrap_or(now);
+        let answer_end = life_end.checked_add(self.request).unwrap_or(now);
+        let over = match self.writing {
+            true => now >= answer_end,
+            false => now >= life_end && self.request_started.is_none(),
+        };
+        if now >= idle_end || over {
             return true;
         }
-        let next = self.last_progress.checked_add(self.idle).unwrap_or(now);
+        let next = match self.writing {
+            true => idle_end.min(answer_end),
+            false => idle_end,
+        };
         self.timer.as_mut().reset(next);
         false
     }
@@ -371,7 +384,11 @@ impl Limited {
             }
             Poll::Pending if std::mem::take(&mut self.was_busy) => {
                 self.progressed();
-                let _ = self.timer.as_mut().poll(cx);
+                // A connection past its life has no time left: this task looks at it again at
+                // once, when the answer has been started.
+                if self.timer.as_mut().poll(cx).is_ready() {
+                    cx.waker().wake_by_ref();
+                }
                 Poll::Pending
             }
             Poll::Pending if self.timer.as_mut().poll(cx).is_ready() => {
@@ -418,6 +435,7 @@ impl AsyncWrite for Limited {
         let polled = Pin::new(&mut this.stream).poll_write(cx, data);
         // The answer has started: the request was read.
         let fresh = this.request_started.take().is_some();
+        this.writing = polled.is_pending();
         if this.busy.active() {
             this.answer_started = None;
             if polled.is_pending() {
