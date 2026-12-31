@@ -167,12 +167,12 @@ by height and to the version floor. The store records and checks each entry's fi
 as soon as its configured height is reached, even inside an open round. The alternatives, to key milestones by round
 number or to halt until a round start lands on `H`, were considered and not taken.
 
-Under rounds by slot the block time is the first milestone entry's `blockTime` for the life of the
-chain (the loader refuses a file by slot in which another entry sets one), so the slot of a block
+The block time is the first milestone entry's `blockTime` for the life of the
+chain, by slot and by height (the loader refuses a file in which another entry sets another one), so the slot of a block
 never depends on which entry is in force. A block is judged in this order: its parent and height,
 then its slot (whether it opens a round follows from the slot alone), then the values of the entry in
 force for the round it opens or belongs to; an activation `H` is read after the slot. A change of
-the block time under rounds by slot would be a designed activation of its own, not a milestone edit.
+the block time would be a designed activation of its own, not a milestone edit.
 
 For the election milestone let A be the actual opening height at or above H. Through A−1 the
 previous rules apply, including to evidence in the unfinished round. A uses the new values from

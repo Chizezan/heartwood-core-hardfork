@@ -2562,7 +2562,10 @@ heartwood update --network testnet --reinstall             download, check and i
    older file, still valid or not, naming the record, both dates and what to do. A missing, damaged or
    unreadable record never stops an update. When it is there and cannot be read, the result says that
    the date could not be compared: run the check as the binary's user. A damaged record is written
-   anew. `channel-seen.lock` beside it may stay there; it means nothing.
+   anew. `channel-seen.lock` beside it may stay there; it means nothing. A channel file may be dated up
+   to a day ahead. It is taken, but its date is recorded only by the first run after that date, so that
+   it does not get the file in force today refused. Until then an older file that is still valid is
+   taken too.
 3. **The installed release** is the binary's release stamp (`version --verbose`, section 3). A binary
    without one (`v0.1.0-testnet.2` and earlier, or one built by hand) cannot be ordered against a
    tag: `update` says `installed binary has no release stamp: cannot tell if <tag> is older` and

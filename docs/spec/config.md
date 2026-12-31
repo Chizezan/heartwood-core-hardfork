@@ -173,11 +173,13 @@ entries: the first entry's height must be 1 (`bad_value`) and heights must be st
 that sets `finality.roundsBySlot` to `false` after an earlier entry set it to `true` is refused
 (`rounds_by_slot_reverted`). In every file, by slot or by height, the round length is the first entry's
 `activeValidators` (1 when it sets none), so an entry that sets another value is refused
-(`active_validators_changed`; `blocks.md`: no milestone changes it); likewise the block time of a chain by slot is the first
+(`active_validators_changed`; `blocks.md`: no milestone changes it); likewise the block time is, in every file, the first
 entry's `blockTime`, so an entry that sets another value is refused (`block_time_changed`; when the first
-entry sets none, an entry that sets one is refused), because a change of the block time under rounds by
-slot is a designed activation of its own and not a milestone edit. In a file with no entry that sets the
-key to `true`, a changing `blockTime` loads as before. Then the three rules of
+entry sets none, an entry that sets one is refused). A slot number is the time divided by the block time,
+so a change moves the number of every later slot, and a longer block time takes them below the slots the
+validators have signed; a change of the block time is a designed activation of its own and not a milestone
+edit. An entry that the chain has not reached loses the key; for a chain that already has blocks from such
+an entry on, no edit helps, because a store refuses an applied entry that was changed. Then the three rules of
 `finality.fieldsFrom`, in this order. The switch goes one way: an entry that sets `finality.fieldsFrom` to
 `false` after an earlier entry set it to `true` is refused (`fields_from_reverted`). In a file whose rounds
 are by slot (some entry sets `finality.roundsBySlot` to `true`) only the first entry turns the switch on:
