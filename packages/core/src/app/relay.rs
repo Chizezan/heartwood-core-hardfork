@@ -78,7 +78,7 @@ use super::seed_start::{self, SeedRefresh};
 use super::services::{BlockSources, Links, MonitorSide, NodeCalls, RelayServices};
 use super::transport::{KnownIds, NodeTransport, TransportParts, compose, operator_pins};
 use crate::commands::relay::RelayRun;
-use crate::config::{Package, RelayConfig};
+use crate::config::{Package, RelayConfig, seed_ip};
 use crate::lock::{self, ProcessLock};
 use crate::signals::Signals;
 use crate::signals::StopFlag;
@@ -383,7 +383,7 @@ pub fn prepare_with(
     p2p.version = VERSION.to_owned();
     p2p.seeds = (relay.peers.list.iter())
         .map(|peer| PeerAddress {
-            ip: peer.ip.clone(),
+            ip: seed_ip(peer).map_or_else(|| peer.ip.clone(), |ip| ip.to_string()),
             port: peer.port,
         })
         .collect();
@@ -449,7 +449,7 @@ pub fn prepare_with(
     operator_pins(&p2p.pinned_peers).map_err(config)?;
     let known = Arc::new(KnownIds::new());
     for peer in &relay.peers.list {
-        if let (Ok(ip), Some(id)) = (peer.ip.parse::<IpAddr>(), peer.node_id) {
+        if let (Some(ip), Some(id)) = (seed_ip(peer), peer.node_id) {
             known.list(ip, heartwood_p2p::node_id::NodeId(id));
         }
     }
@@ -1972,6 +1972,45 @@ mod tests {
             heartwood_blockchain::RestorePath::FromRecords
         );
         assert_eq!(again.restored.state, *tree.genesis.state);
+    }
+
+    /// Every way to write the address of a seed that the dial takes gives one seed and keeps its
+    /// node id; an entry that is no single address keeps the start going, named in one warning.
+    #[test]
+    fn a_seed_is_pinned_and_listed_by_the_address_the_dial_reads_however_it_is_written() {
+        let tree = Tree::new("prepare-spellings");
+        heartwood_cli::node_key::generate(&tree.config(), false).unwrap();
+        let listed = identity(5).node_id();
+        let prepared_with = |ip: &str| {
+            tree.peers(&[serde_json::json!({"ip": ip, "port": 27668, "nodeId": listed.to_hex()})]);
+            let relay = tree.load();
+            let prepared = prepare(&relay, &RelayRun::default()).expect("a relay in order");
+            let named = (relay.warnings.iter()).filter(|w| w.contains(&format!("{ip:?}")));
+            let [seed] = prepared.p2p.seeds.as_slice() else {
+                panic!("{ip}: {:?}", prepared.p2p.seeds);
+            };
+            let known = prepared.known.get("203.0.113.5".parse().unwrap());
+            (known, seed.ip.clone(), named.count())
+        };
+        let pinned = Some((listed, crate::app::transport::Source::Listed));
+        let mut wrong = Vec::new();
+        for ip in [
+            "203.0.113.5",
+            "203.0.113.005",
+            "203.000.113.5",
+            "::ffff:203.0.113.5",
+            "::203.0.113.5",
+            "::FFFF:cb00:7105",
+        ] {
+            let found = prepared_with(ip);
+            if found != (pinned, "203.0.113.5".to_owned(), 0) {
+                wrong.push((ip, found));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        for ip in ["203.0.113.5/32", "203.0.113.09"] {
+            assert_eq!(prepared_with(ip), (None, ip.to_owned(), 1), "{ip}");
+        }
     }
 
     /// The relay's instance of `relay`, as `heartwood state clear` resolves it, with its run

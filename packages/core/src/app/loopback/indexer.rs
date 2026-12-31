@@ -956,6 +956,46 @@ fn an_indexer_follows_exactly_one_relay_with_its_node_id() {
     assert!(check_one_relay(&tree.load_as(ProfileRole::Indexer)).is_err());
 }
 
+/// The indexer knows its relay by the address the dial reads, however the entry writes it, and does
+/// not start with an entry that is no single address, which it could never dial.
+#[test]
+fn an_indexer_knows_its_relay_however_its_address_is_written() {
+    let relay = Ipv4Addr::new(127, 0, 0, 31);
+    let id = "ab".repeat(32);
+    let (tree, _) = indexer_tree(
+        "indexer-spellings",
+        &iso(now_seconds() - 1),
+        &Shape::default(),
+        (relay, 1, &id),
+    );
+    let written = |ip: &str| {
+        tree.peers(&[serde_json::json!({"ip": ip, "port": 1, "nodeId": id})]);
+        tree.load_as(ProfileRole::Indexer)
+    };
+    let mut wrong = Vec::new();
+    for ip in [
+        "127.0.0.31",
+        "127.0.0.037",
+        "127.000.0.31",
+        "::ffff:127.0.0.31",
+        "::127.0.0.31",
+        "::ffff:7f00:1f",
+    ] {
+        let config = written(ip);
+        assert!(check_one_relay(&config).is_ok(), "{ip}");
+        let read = crate::app::indexer::relay_ip(&config);
+        if read != Some(relay.into()) {
+            wrong.push((ip, read));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+    for ip in ["127.0.0.31/32", "127.0.0.08"] {
+        let refused = check_one_relay(&written(ip)).expect_err(ip).to_string();
+        assert!(refused.contains(&format!("{ip:?}")), "{refused}");
+        assert!(refused.contains("write one address"), "{refused}");
+    }
+}
+
 /// The indexer keeps the instance's chain store and its start runs the relay's: the marker that
 /// `heartwood state clear` writes for the instance (whose directories the command resolves from
 /// the token and the network, for every role) is honoured by the indexer's start as by a relay's:

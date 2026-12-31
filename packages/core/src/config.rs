@@ -13,6 +13,7 @@
 //! knows.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,6 +28,7 @@ use serde_json::{Map, Value, json};
 use heartwood_cli::instance::{check_flags, check_name};
 use heartwood_crypto::transactions::registry::SeedbedFeature;
 use heartwood_p2p::P2pOptions;
+use heartwood_p2p::utils::is_valid_peer;
 
 use crate::app::RelayError;
 use crate::commands::forger::ForgerRun;
@@ -234,6 +236,17 @@ const UNHONOURED: [&str; 2] = ["HEARTWOOD_ENV", "NODE_ENV"];
 /// The forger's component name in `app.json`.
 pub const FORGER_PACKAGE: &str = "heartwood-forger";
 
+/// What to write in place of an entry of `peers.json` that is no single address.
+pub(crate) const ONE_ADDRESS: &str =
+    "write one address, with no prefix length and no leading zeros";
+
+/// The address of `peer`, an entry of `peers.json`, read as the dial reads it (a part with a leading
+/// zero is octal, an IPv4-mapped address is its IPv4 address); none for an entry that is no single
+/// address, which is never dialled.
+pub(crate) fn seed_ip(peer: &peers::PeerData) -> Option<IpAddr> {
+    is_valid_peer::process(&peer.ip)?.parse().ok()
+}
+
 impl RelayConfig {
     /// The configuration of a relay run with the flags `run`, over the process's variables
     /// `process`, for the user whose home directory is `home`, in the working directory `cwd`.
@@ -329,6 +342,12 @@ impl RelayConfig {
             _ => peers::load_for(&network, &paths.config),
         }
         .map_err(|error| config(error.to_string()))?;
+        for peer in peers.list.iter().filter(|peer| seed_ip(peer).is_none()) {
+            warnings.push(format!(
+                "the entry {:?} of peers.json is no single address and is not dialled: {ONE_ADDRESS}",
+                peer.ip
+            ));
+        }
         heartwood_p2p::seeds::check_sources(&peers.sources)
             .map_err(|error| config(error.to_string()))?;
         let crypto = load_node_crypto(&network, &paths.config).map_err(config)?;

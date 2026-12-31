@@ -44,7 +44,7 @@ use super::relay::{
 };
 use super::services::copy_of;
 use crate::commands::indexer::IndexerRun;
-use crate::config::{Package, RelayConfig};
+use crate::config::{ONE_ADDRESS, Package, RelayConfig, seed_ip};
 use crate::lock::{self, ProcessLock};
 use crate::signals::Signals;
 use crate::unlock::Unlocker;
@@ -82,7 +82,13 @@ pub fn index_path(data: &std::path::Path) -> std::path::PathBuf {
 pub fn check_one_relay(config: &RelayConfig) -> Result<(), IndexerError> {
     let peers = &config.peers;
     match peers.list.as_slice() {
-        [only] if only.node_id.is_some() && peers.sources.is_empty() => Ok(()),
+        [only] if only.node_id.is_some() && peers.sources.is_empty() => match seed_ip(only) {
+            Some(_) => Ok(()),
+            None => Err(IndexerError::Config(format!(
+                "the indexer follows one relay: its entry {:?} in peers.json is no single address: {ONE_ADDRESS}",
+                only.ip
+            ))),
+        },
         [_] => Err(IndexerError::Config(
             "the indexer follows one relay: its entry in peers.json needs its nodeId, and a seed source is not read"
                 .to_owned(),
@@ -96,7 +102,7 @@ pub fn check_one_relay(config: &RelayConfig) -> Result<(), IndexerError> {
 
 /// The address of the one relay the indexer follows.
 pub fn relay_ip(config: &RelayConfig) -> Option<std::net::IpAddr> {
-    config.peers.list.first()?.ip.parse().ok()
+    seed_ip(config.peers.list.first()?)
 }
 
 /// The chain the index is bound to, from the network's files.
