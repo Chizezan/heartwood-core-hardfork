@@ -876,7 +876,9 @@ CHECKS=(
     # peers left alone and the parked branch; it measures 13,425, nothing trimmed.
     # heartwood-blockchain goes from 13,450 to 13,550 for the time a peer is left alone counted by its good part and the
     # order that puts a peer whose last branch failed after the others; it measures 13,499, nothing trimmed.
-    "heartwood-blockchain:packages/blockchain/src !packages/blockchain/src/difftest.rs:13550"
+    # heartwood-blockchain goes from 13,550 to 13,600 for the undo records a start keeps in memory, up to the journal's
+    # bytes, and the view's reads of the older ones from the store; it measures 13,578, nothing trimmed.
+    "heartwood-blockchain:packages/blockchain/src !packages/blockchain/src/difftest.rs:13600"
     "heartwood-blockchain storage and restart:packages/blockchain/src/commit.rs packages/blockchain/src/rows.rs packages/blockchain/src/restore.rs packages/blockchain/src/milestones.rs packages/blockchain/src/online.rs:"
     # The processor goes from 1,200 to 1,350 for the same judgement; it measures 1,306, nothing trimmed.
     "heartwood-blockchain processor:packages/blockchain/src/processor:1350"

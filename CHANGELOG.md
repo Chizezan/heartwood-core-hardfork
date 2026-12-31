@@ -121,6 +121,7 @@
 - The refusal of a wrong address in `validators.json` or `--never-signed` names the place and the address, before the forger or the core starts. A name in `validators.json` that is not known, such as a mistyped `pendingConsensus`, is a warning at the start (#381).
 - The indexer answered `/validator/snapshot`, `/validator/sharing` and `/validator/sharing/voters` slowly at a block just below the newest one, and more slowly with every day. It now keeps a second measurement for each validator, 50 to 100 blocks older, and starts from it.
 - When the indexer's memory for these measurements was full, a validator could be measured from its first day at every new block. The older measurement now stays, and the log says that the memory is full, at most once an hour.
+- A start no longer needs memory for all the stored undo records of the last 5,300 blocks when they are large. It keeps the newest, up to the 256 MiB the running node keeps, and reads older ones from the store when they are needed. Ordinary nodes load the same as before.
 
 ## v0.2.3-testnet.1
 
