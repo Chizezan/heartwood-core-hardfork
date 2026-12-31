@@ -80,6 +80,10 @@ struct Held {
     asleep: bool,
     /// It has waited since the last [`SocketBytes::was_kept_waiting`].
     kept: bool,
+    /// How long it has waited since the last [`SocketBytes::kept_for`], up to `looked`: when it was
+    /// last found waiting.
+    kept_for: Duration,
+    looked: Option<Instant>,
     /// It was told to end.
     ended: bool,
     signals: Arc<Signals>,
@@ -223,6 +227,8 @@ impl ReceiveBudget {
             turn: None,
             asleep: false,
             kept: false,
+            kept_for: Duration::ZERO,
+            looked: None,
             ended: false,
             signals: Arc::clone(&signals),
         };
@@ -299,18 +305,22 @@ impl SocketBytes {
     /// Whether the socket has to wait, after the turns are given.
     fn waits(&self) -> bool {
         let mut state = self.budget.state();
-        let (used, limit) = (state.used, state.limit);
+        let (used, limit, now) = (state.used, state.limit, Instant::now());
         let Some(held) = state.sockets.get_mut(&self.id) else {
             return false;
         };
         let wait = held.waits(used, limit);
+        if let Some(looked) = std::mem::replace(&mut held.looked, wait.then_some(now)) {
+            let more = now.saturating_duration_since(looked).min(LOOK);
+            held.kept_for = held.kept_for.saturating_add(more);
+        }
         let slept = std::mem::replace(&mut held.asleep, wait);
         held.kept |= wait;
         state.asleep = (state.asleep)
             .saturating_add(usize::from(wait))
             .saturating_sub(usize::from(slept));
         if wait {
-            state.settle(Instant::now());
+            state.settle(now);
         }
         (state.sockets.get(&self.id)).is_some_and(|held| held.asleep)
     }
@@ -319,6 +329,13 @@ impl SocketBytes {
     pub(super) fn was_kept_waiting(&self) -> bool {
         let mut state = self.budget.state();
         (state.sockets.get_mut(&self.id)).is_some_and(|held| std::mem::take(&mut held.kept))
+    }
+
+    /// How long the node has not read the socket since the last call.
+    pub(super) fn kept_for(&self) -> Duration {
+        let mut state = self.budget.state();
+        let held = state.sockets.get_mut(&self.id);
+        held.map_or(Duration::ZERO, |held| std::mem::take(&mut held.kept_for))
     }
 
     /// Wait until the socket is to end for its unfinished message.

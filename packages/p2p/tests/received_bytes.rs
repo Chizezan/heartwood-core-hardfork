@@ -10,10 +10,12 @@
 
 mod server_support;
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use heartwood_p2p::connector::Connector;
+use heartwood_p2p::errors::SessionError;
 use heartwood_p2p::node_services::QueueState;
 use heartwood_p2p::server::ServerOptions;
 use heartwood_p2p::server::session::SessionEnd;
@@ -541,6 +543,169 @@ async fn a_peer_the_node_does_not_read_can_be_closed_to_make_room_and_is_not_ban
     assert!(post.await.unwrap().is_none(), "the newest socket ended");
     blameless(&bench, [peer(2)]);
     assert!(held(&bench) + 512 * 1024 < before, "its bytes came back");
+}
+
+/// Eight strangers whose posts of transactions are answered after `until`, and which hold more than
+/// the budget until then: no large message of another stranger is read meanwhile. They have it after
+/// 0.1 s.
+async fn full_until(bench: &Bench, until: Duration) {
+    // Synced long ago: a socket that closes with no request made is banned otherwise.
+    let long_ago = START_MS - 600_000;
+    bench.fakes.node.set_first_synced(Some(long_ago));
+    limit(bench, BUDGET);
+    let slow = StubAnswer::After(until, Vec::new());
+    (bench.fakes.handlers).answer(RouteId::PostTransactions, slow);
+    let post = Message::request(2, RouteId::PostTransactions, transactions(1_200 * 1024));
+    let post = Arc::new(binary(&post));
+    for last in 10..18 {
+        let raw = helloed(bench, peer(last)).await;
+        tokio::spawn(answered(raw, Arc::clone(&post), 2));
+    }
+    sleep(ms(100)).await;
+}
+
+/// The payload of a post of a block of `size` bytes.
+fn block_payload(size: usize) -> Vec<u8> {
+    let request = PostBlockRequest {
+        block: Some(vec![7; size]),
+        ..PostBlockRequest::default()
+    };
+    request.encode()
+}
+
+/// A post of a block of `size` bytes from `client`, the node's own, given up after `wait`.
+async fn posted(client: &Connector, size: usize, wait: Duration) -> Result<(), SessionError> {
+    let (server, payload) = (SocketAddr::new(peer(1), 4002), block_payload(size));
+    let answer = client.emit(server, RouteId::PostBlock, payload, wait, 0);
+    answer.await.map(|_| ())
+}
+
+/// When a peer's post of 1 MiB begins and when the node reads it, in ms after the server's start,
+/// from which its heartbeats of 15 s count: waits of 12, 50 and 200 s, and waits that begin with a
+/// heartbeat's answer behind the post and end shortly before the next heartbeat.
+const WAITS: [(u64, u64); 6] = [
+    (100, 12_100),
+    (100, 50_100),
+    (100, 200_100),
+    (14_900, 29_500),
+    (14_900, 59_500),
+    (14_900, 209_500),
+];
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_kept_waiting_is_answered_and_keeps_its_socket() {
+    for (from, until) in WAITS {
+        let bench = Bench::new().await;
+        full_until(&bench, ms(until)).await;
+        sleep(ms(from - 100)).await;
+        let client = Connector::with_dial(bench.dial(peer(2)));
+        let (start, wait) = (Instant::now(), ms(until - from));
+        let answer = posted(&client, MIB, NEVER).await;
+        assert_eq!(answer, Ok(()), "kept waiting for {wait:?}");
+        assert!(start.elapsed() + ms(200) > wait, "the node read on");
+        sleep(ms(100_000)).await;
+        assert!(!closed(&bench, peer(2)), "kept waiting for {wait:?}");
+        assert_eq!(posted(&client, 1024, ms(10_000)).await, Ok(()));
+        blameless(&bench, [peer(2)]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_gave_up_its_message_while_kept_waiting_is_not_banned() {
+    for (from, until) in WAITS {
+        for again in [false, true] {
+            let bench = Bench::new().await;
+            full_until(&bench, ms(until)).await;
+            sleep(ms(from - 100)).await;
+            let client = Connector::with_dial(bench.dial(peer(2)));
+            // As a relay posts: it waits 10 s for the answer.
+            let gave_up = posted(&client, MIB, ms(10_000)).await;
+            assert_eq!(gave_up, Err(SessionError::Timeout));
+            if again {
+                let _ = posted(&client, MIB, ms(10_000)).await;
+            }
+            sleep(ms(until)).await;
+            blameless(&bench, [peer(2)]);
+            // It answers late, for which the client ends the connection; the next one serves it.
+            assert_eq!(
+                bench.fakes.handlers.requests().len(),
+                9 + usize::from(again)
+            );
+            assert_eq!(posted(&client, MIB, ms(10_000)).await, Ok(()));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_left_while_kept_waiting_and_came_back_is_answered() {
+    for (from, until) in WAITS {
+        let bench = Bench::new().await;
+        full_until(&bench, ms(until)).await;
+        sleep(ms(from - 100)).await;
+        let client = Connector::with_dial(bench.dial(peer(2)));
+        let gave_up = posted(&client, MIB, ms(10_000)).await;
+        assert_eq!(gave_up, Err(SessionError::Timeout));
+        client.disconnect(peer(1));
+        assert_eq!(posted(&client, MIB, NEVER).await, Ok(()));
+        sleep(ms(100_000)).await;
+        blameless(&bench, [peer(2)]);
+        assert_eq!(bench.server.sessions_of(peer(2)).len(), 1);
+    }
+}
+
+/// A peer that the node keeps waiting from 0.1 s to 50.1 s, for three heartbeats, and that sends
+/// `pings` behind its message; whether its socket ended by 55 s.
+async fn pings_behind(bench: &Bench, pings: usize) -> (Raw, bool) {
+    full_until(bench, ms(50_100)).await;
+    let mut raw = helloed_over(bench, peer(2), 4 * MIB).await;
+    let mut sent = block_post(2, MIB);
+    for id in 3..3 + pings {
+        sent.extend(binary(&Message::ping(u32::try_from(id).unwrap())));
+    }
+    raw.bytes(&sent).await;
+    sleep(ms(54_900)).await;
+    (raw, closed(bench, peer(2)))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_kept_waiting_may_send_no_more_pings_than_it_was_asked_for() {
+    // The first ping is in its time, and the three heartbeats of the wait excuse three more.
+    let bench = Bench::new().await;
+    let (mut raw, ended) = pings_behind(&bench, 4).await;
+    assert!(!ended);
+    blameless(&bench, [peer(2)]);
+    // They are used up: the next two at once are too many, as at any other time.
+    let two = [binary(&Message::ping(20)), binary(&Message::ping(21))];
+    raw.bytes(&two.concat()).await;
+    sleep(ms(10)).await;
+    let limit = Some("Exceeded ping limit".to_owned());
+    assert_eq!(bench.server.ban_reason(peer(2)), limit);
+    // One more behind the message.
+    let bench = Bench::new().await;
+    assert!(pings_behind(&bench, 5).await.1);
+    assert_eq!(bench.server.ban_reason(peer(2)), limit);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pings_that_come_too_fast_end_the_socket_without_a_wait_and_long_after_one() {
+    let limit = Some("Exceeded ping limit".to_owned());
+    let two = [binary(&Message::ping(20)), binary(&Message::ping(21))].concat();
+    let bench = Bench::new().await;
+    let mut raw = helloed(&bench, peer(2)).await;
+    raw.bytes(&two).await;
+    sleep(ms(10)).await;
+    assert_eq!(bench.server.ban_reason(peer(2)), limit);
+    let bench = Bench::new().await;
+    let (mut raw, ended) = pings_behind(&bench, 1).await;
+    assert!(!ended);
+    for id in 5..8 {
+        sleep(ms(15_000)).await;
+        raw.bytes(&binary(&Message::ping(id))).await;
+    }
+    sleep(ms(5_000)).await;
+    raw.bytes(&two).await;
+    sleep(ms(10)).await;
+    assert_eq!(bench.server.ban_reason(peer(2)), limit);
 }
 
 #[tokio::test(start_paused = true)]

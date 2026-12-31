@@ -32,7 +32,9 @@
 //!   ([`super::listener::NODE_BACKLOG`]). While they pass half of it, a socket with more than
 //!   that unwritten is read for no new request. One is also dropped whose large message does not
 //!   come in its turn, when all sockets together hold too many received bytes
-//!   ([`super::received`]); one the node keeps waiting is neither idle nor without a request.
+//!   ([`super::received`]); one the node keeps waiting is neither idle nor without a request, and
+//!   the pings that came meanwhile are read one right after the other: as many are excused for it
+//!   as the node sent heartbeats, for as long after the wait as it took.
 //!   The reference keeps such sockets,
 //!   and their unwritten messages, without a bound.
 //! - A message over the payload limit of its route is answered as such as soon as its first bytes
@@ -243,6 +245,13 @@ pub struct ServerSession {
     pinged: bool,
     in_flight: usize,
     last_ping: Option<Instant>,
+    /// The node has kept the socket waiting since the last heartbeat.
+    waited: bool,
+    /// The heartbeats sent while the node kept the socket waiting, and the first one after: so many
+    /// pings, less those excused already, may come within [`PING_LIMIT`] of the one before.
+    excused: u32,
+    /// Until when they are excused.
+    excused_until: Option<Instant>,
     /// When the messages after the hello of the last second came.
     recent: VecDeque<Instant>,
     /// The busy answers of the pool since it last served the socket.
@@ -261,6 +270,9 @@ impl ServerSession {
             pinged: true,
             in_flight: 0,
             last_ping: None,
+            waited: false,
+            excused: 0,
+            excused_until: None,
             recent: VecDeque::new(),
             busy_pool: None,
         }
@@ -296,6 +308,11 @@ impl ServerSession {
                     break Stop::Terminate(None);
                 }
                 () = sleep_until(beat) => {
+                    if received.was_kept_waiting() {
+                        self.request_waited();
+                    }
+                    let waited = std::mem::take(&mut self.waited);
+                    self.excused = self.excused.saturating_add(u32::from(waited));
                     send(&writer, &Message::ping(1));
                     check = beat.checked_add(HEARTBEAT_TIMEOUT);
                     beat = beat.checked_add(HEARTBEAT_INTERVAL).unwrap_or(beat);
@@ -434,7 +451,7 @@ impl ServerSession {
     /// The node had no room for the request the socket is sending: the socket is not idle, and it
     /// has made a request.
     fn request_waited(&mut self) {
-        (self.pinged, self.requested) = (true, true);
+        (self.pinged, self.requested, self.waited) = (true, true, true);
         (self.parts.plugins).request_waited(self.parts.ip, self.parts.id);
     }
 
@@ -514,12 +531,16 @@ impl ServerSession {
         }
         self.pinged = true;
         let now = Instant::now();
+        let kept_for = received.kept_for();
+        if !kept_for.is_zero() {
+            self.excused_until = self.excused_until.max(now.checked_add(kept_for));
+        }
         match message.kind {
             Kind::Ping => {
                 let last = self.last_ping.replace(now);
                 let limit = last.and_then(|last| last.checked_add(PING_LIMIT));
                 limit
-                    .filter(|limit| now < *limit)
+                    .filter(|limit| now < *limit && !self.excuse_ping(now))
                     .and(end("Exceeded ping limit"))
             }
             Kind::Hello => self.hello(&message, writer),
@@ -556,6 +577,14 @@ impl ServerSession {
                 None
             }
         }
+    }
+
+    /// Whether a ping at `now`, too soon after the last one, is excused: the node kept the socket
+    /// waiting, and the peer's answers to the heartbeats of that time come together.
+    fn excuse_ping(&mut self, now: Instant) -> bool {
+        let excused = self.excused > 0 && self.excused_until.is_some_and(|until| now < until);
+        self.excused = self.excused.saturating_sub(u32::from(excused));
+        excused
     }
 
     /// The hello (`_processHello`).
