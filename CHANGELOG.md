@@ -64,6 +64,8 @@
 - A peer is no longer banned when the node closes its connection to make room for another.
 - An error on a connection that has ended no longer ends the connection made after it, so that the node reaches a healthy peer again sooner.
 - A node that catches up no longer downloads blocks twice when they are large: it asks for as many at a time as fit one reply (#349).
+- A forger now attests through every relay in its `relays` that asks, not only through the first one that is ready. When the first relay cannot be reached by other nodes, the validators' attestations leave through the next. The relay used for blocks is chosen as before (#211).
+- A relay that refuses the hello of a validator's key is offered that key again after ten seconds, not several times a second (#392).
 
 ## v0.2.3-testnet.1
 
