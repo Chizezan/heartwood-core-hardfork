@@ -39,6 +39,21 @@ pub(crate) fn path_vars(paths: &Paths) -> impl Iterator<Item = (&'static str, &P
     .into_iter()
 }
 
+/// The variables a library of the node reads for itself, which the supervisor and a unit set beside
+/// the directories: each with its value and the names that keep the supervisor from setting it when
+/// one of them is there, empty or not, as the operator's own word.
+///
+/// SQLite puts its temporary files (up to about 170 MB for the largest block) into the first folder
+/// it can write of `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp` and `/tmp`. A system's folder
+/// may be small or full, and the block is then not stored: the data directory is the node's own,
+/// private, and there before a store is opened.
+pub(crate) fn start_vars(
+    paths: &Paths,
+) -> impl Iterator<Item = (&'static str, &Path, &'static [&'static str])> {
+    let unless: &[&str] = &["SQLITE_TMPDIR", "TMPDIR"];
+    [("SQLITE_TMPDIR", paths.data.as_path(), unless)].into_iter()
+}
+
 /// The token when neither `--token` nor `config.json` names one.
 pub const DEFAULT_TOKEN: &str = "heartwood";
 

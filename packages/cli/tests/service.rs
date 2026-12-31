@@ -1053,6 +1053,32 @@ fn a_unit_names_every_directory_of_the_instance_it_was_installed_for() {
 }
 
 #[test]
+fn a_unit_keeps_sqlites_temporary_files_with_the_data_also_in_place_of_an_earlier_versions_unit() {
+    let root = scratch("sqlite-folder");
+    let mut relay = instance(&root, Role::Relay);
+    relay.paths.data = root.join("ssd data/100% \"fast\"\\db");
+    let (role, binary, dir) = (Role::Relay, Path::new(BINARY), root.join("units"));
+    for manager in [Manager::SystemdUser, Manager::SystemdSystem] {
+        let text = render_unit(&relay, role, manager, binary, None).unwrap();
+        let vars = unit_environment(&text, "node1-devnet-relay.service");
+        let folder = vars.get("SQLITE_TMPDIR").map(String::as_str);
+        assert_eq!(folder, relay.paths.data.to_str(), "{text}");
+    }
+    // The unit of an earlier version, which has no such line: an install puts the new one in its
+    // place and keeps it beside it.
+    let manager = Manager::SystemdUser;
+    let done = install(&relay, role, manager, binary, None, Some(&dir)).unwrap();
+    let new = fs::read_to_string(&done.path).unwrap();
+    let without = |line: &&str| !line.contains("SQLITE_TMPDIR=");
+    let earlier: String = new.split_inclusive('\n').filter(without).collect();
+    assert_ne!(earlier, new);
+    fs::write(&done.path, &earlier).unwrap();
+    let again = install(&relay, role, manager, binary, None, Some(&dir)).unwrap();
+    assert_eq!(fs::read_to_string(&again.path).unwrap(), new);
+    assert_eq!(fs::read_to_string(again.kept.unwrap()).unwrap(), earlier);
+}
+
+#[test]
 fn no_unit_hides_the_shared_temporary_directory_from_its_node() {
     let root = scratch("private-tmp");
     let relay = instance(&root, Role::Relay);

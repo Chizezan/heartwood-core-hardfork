@@ -16,7 +16,8 @@
 //! manager restarts it, stops it with SIGINT and gives it 30 s. It names the five directories of
 //! the instance as `service install` resolved them (`HEARTWOOD_PATH_*`), so the node under the unit
 //! and the commands run where `service install` ran use one data directory, one lock and one
-//! signing record, whatever the manager's own environment holds. A system unit runs as the
+//! signing record, whatever the manager's own environment holds. It also sets the variables of
+//! `start_vars`, such as the folder of SQLite's temporary files. A system unit runs as the
 //! account that ran `service install` (`User=`), whose directories those are. With
 //! `--passphrase-file`, the unit's command carries it, for a node whose key files are sealed: the
 //! path must be absolute (the unit runs in another directory), and it is quoted as systemd reads
@@ -427,6 +428,11 @@ fn render_with(
     );
     for (name, dir) in crate::instance::path_vars(&instance.paths) {
         unit += &environment(name, dir)?;
+    }
+    // Whatever this command's own environment holds, which is not the unit's: an operator's own
+    // value goes into a drop-in, whose line for the same name wins.
+    for (name, value, _) in crate::instance::start_vars(&instance.paths) {
+        unit += &environment(name, value)?;
     }
     if !user {
         // A name of letters, digits and `._-` only, or the account's uid: nothing to quote.

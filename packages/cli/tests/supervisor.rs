@@ -575,6 +575,45 @@ fn the_node_runs_with_the_callers_environment_and_the_instance_directories() {
 }
 
 #[test]
+fn the_node_is_told_to_keep_sqlites_temporary_files_with_its_data_unless_the_caller_says_where() {
+    use heartwood_cli::supervisor::SuperviseArgs;
+    let data = |node: &Node| node.0.paths.data.display().to_string();
+    // What the node sees with `set` in the caller's environment, which has neither variable
+    // besides. An empty value is the caller's word too: SQLite then takes the system's folder.
+    let seen = |test: &str, set: &[(&str, &str)]| {
+        let node = Node::new(test);
+        let child = argv(&["env", "SQLITE_TMPDIR", "TMPDIR", "HEARTWOOD_PATH_DATA"]);
+        let mut supervisor = Command::new(CHILD)
+            .args(SuperviseArgs::command_line(&node.0, &child, false))
+            .env_remove("SQLITE_TMPDIR")
+            .env_remove("TMPDIR")
+            .envs(process::path_env(&node.0))
+            .envs(set.iter().copied())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for("the environment lines", Duration::from_secs(10), || {
+            node.out().contains("HEARTWOOD_PATH_DATA=")
+        });
+        let out = node.out();
+        process::stop(&node.0).unwrap();
+        supervisor.wait().unwrap();
+        let line = out.lines().find_map(|l| l.strip_prefix("SQLITE_TMPDIR="));
+        (line.unwrap().to_owned(), data(&node))
+    };
+    let (folder, data) = seen("sqlite-folder", &[]);
+    assert_eq!(folder, data);
+    for (test, set, wanted) in [
+        ("sqlite-folder-own", ("SQLITE_TMPDIR", "/own"), "/own"),
+        ("sqlite-folder-empty", ("SQLITE_TMPDIR", ""), ""),
+        ("sqlite-folder-tmpdir", ("TMPDIR", "/own"), ""),
+        ("sqlite-folder-tmpdir-empty", ("TMPDIR", ""), ""),
+    ] {
+        assert_eq!(seen(test, &[set]).0, wanted, "{set:?}");
+    }
+}
+
+#[test]
 fn a_second_supervisor_of_one_instance_refuses_to_run() {
     let node = Node::new("second");
     node.start(&["run"], &[]);

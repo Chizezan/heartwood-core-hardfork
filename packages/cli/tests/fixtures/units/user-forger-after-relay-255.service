@@ -25,6 +25,7 @@ Environment=HEARTWOOD_PATH_DATA=/srv/node/.local/share/node1/devnet
 Environment=HEARTWOOD_PATH_CACHE=/srv/node/.cache/node1/devnet
 Environment=HEARTWOOD_PATH_LOG=/srv/node/.local/state/node1/devnet
 Environment=HEARTWOOD_PATH_TEMP=/tmp/node/node1/devnet
+Environment=SQLITE_TMPDIR=/srv/node/.local/share/node1/devnet
 SystemCallArchitectures=native
 RestrictRealtime=yes
 RestrictNamespaces=yes
