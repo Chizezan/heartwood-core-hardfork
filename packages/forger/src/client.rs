@@ -14,7 +14,9 @@
 //!   order and takes the first where some key's session is ready; every relay it passes whose
 //!   sessions are missing, or not ready after the connection timeout, gets new ones; the relays
 //!   after the chosen one are left as they are. A session still inside its connection attempt is
-//!   not replaced by the next sweep, since a handshake takes more than one sweep on a slow path.
+//!   not replaced by the next sweep, since a handshake takes more than one sweep on a slow path,
+//!   and a key whose hello the relay refused (for another reason than the protocol version) is
+//!   offered again only after 10 s.
 //!   No ready relay after the sweeps is [`RelayError::HostNoResponse`]. The attestation routes
 //!   select per key ([`KeyLink`]): a key whose sessions are down on the relay the others use moves
 //!   to the next relay alone. Only these routes pass a relay over after a failed call
@@ -103,6 +105,11 @@ const FALLBACK_SWEEP: u32 = 2;
 const DEMOTION: Duration = Duration::from_secs(30);
 /// How often the operator is told again that a relay cannot be linked.
 const WARN_EVERY: Duration = Duration::from_secs(300);
+/// How long a relay that refused the hello of a key's link is left alone before that key is
+/// offered again: a little more than a block, since the answer changes with a block at the
+/// earliest, or with the forger's files. A hello refused for its protocol version is not held back
+/// here, since the next one states another version.
+const LINK_PAUSE: Duration = Duration::from_secs(10);
 /// The code of a relay that refuses a hello for its protocol version (`wire.md`).
 const INCOMPATIBLE: &str = "incompatible_protocol";
 /// How many times the first plain call of a link is tried at the short pause; after that it is
@@ -191,6 +198,9 @@ struct Link {
     /// Whether the first attempt has ended, with a link or without: a session that is not ready
     /// then is gone, since it never connects again by itself.
     settled: Arc<AtomicBool>,
+    /// Whether the relay refused the hello for another reason than its protocol version: the link
+    /// is not made again before [`LINK_PAUSE`].
+    refused: Arc<AtomicBool>,
     /// Whether the relay answered the hello and it was accepted.
     accepted: Arc<AtomicBool>,
     /// Whether a call on the link was answered: an accepted hello does not say that the relay
@@ -451,7 +461,8 @@ impl Client {
     }
 
     /// New sessions at `relay` for the keys of `only` whose session is missing, or is not ready
-    /// after its connection attempt had its time. The check and the replacement are one step under
+    /// after its connection attempt had its time, or after [`LINK_PAUSE`] when the relay refused the
+    /// key's hello. The check and the replacement are one step under
     /// the lock, and none is made once the client is disposed of, so concurrent selections never
     /// replace each other's new sessions and none outlives `dispose`.
     fn connect_missing(&self, relay: usize, only: Option<usize>) {
@@ -468,7 +479,12 @@ impl Client {
             };
             let stale = slot.as_ref().is_none_or(|link| {
                 let gone = link.settled.load(Ordering::Acquire);
-                !link.session.is_ready() && (gone || link.opened.elapsed() >= OPEN_TIMEOUT)
+                let wait = match link.refused.load(Ordering::Acquire) {
+                    true => LINK_PAUSE,
+                    false if gone => Duration::ZERO,
+                    false => OPEN_TIMEOUT,
+                };
+                !link.session.is_ready() && link.opened.elapsed() >= wait
             });
             if !stale || self.facts.held_off(relay) {
                 continue;
@@ -534,6 +550,8 @@ impl Client {
             Session::connect_hello(address, options, Some(exchange), on_error, dial);
         let settled = Arc::new(AtomicBool::new(false));
         let ended = Arc::clone(&settled);
+        let refused = Arc::new(AtomicBool::new(false));
+        let held = Arc::clone(&refused);
         let accepted = Arc::new(AtomicBool::new(false));
         let judged = Arc::clone(&accepted);
         let answered = Arc::new(AtomicBool::new(false));
@@ -551,6 +569,10 @@ impl Client {
         // The first attempt's end is where a refused hello lands; no other hook sees it.
         tokio::spawn(async move {
             let attempt = connected.await;
+            // Before the attempt is told as ended, so that no sweep between the two makes the link.
+            if let Err(SessionError::HelloRefusedByPeer(refusal)) = &attempt {
+                held.store(refusal.code() != INCOMPATIBLE, Ordering::Release);
+            }
             ended.store(true, Ordering::Release);
             match attempt {
                 Ok(()) => {
@@ -617,6 +639,7 @@ impl Client {
             quiet,
             opened: Instant::now(),
             settled,
+            refused,
             accepted,
             answered,
         })
