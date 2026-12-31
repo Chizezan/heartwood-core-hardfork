@@ -327,6 +327,40 @@ fn five_unstable_runs_in_the_first_seconds_mark_the_role_errored() {
     process::stop(&node.0).unwrap();
 }
 
+/// The start time is taken before the node runs: a node that fails at once has written its error by
+/// the time its start is over, and the doctor reads only what was written since the start. Many
+/// supervisors at once, since the order of the two shows only now and then.
+#[test]
+fn the_start_time_is_never_after_the_nodes_own_first_look_at_the_clock() {
+    let nodes: Vec<Node> = (0..24).map(|n| Node::new(&format!("clock-{n}"))).collect();
+    let instances: Vec<Instance> = nodes.iter().map(|node| node.0.clone()).collect();
+    thread::scope(|scope| {
+        for instance in &instances {
+            scope.spawn(|| process::start(instance, &argv(&["clock"]), &Default::default(), true));
+        }
+    });
+    let mut late = Vec::new();
+    for node in &nodes {
+        wait_for("the supervisor's exit", Duration::from_secs(20), || {
+            !is_locked(&node.0.supervisor_lock_path()).unwrap()
+        });
+        let out = node.out();
+        let mut looks = out
+            .lines()
+            .filter_map(|line| line.strip_prefix("test-child: started at "));
+        let last: i64 = looks
+            .next_back()
+            .expect("a look at the clock")
+            .parse()
+            .unwrap();
+        let started = node.state().started_at_ms.expect("a start time");
+        if started > last {
+            late.push(started - last);
+        }
+    }
+    assert!(late.is_empty(), "started after the node by {late:?} ms");
+}
+
 #[test]
 fn a_stop_sends_sigint_and_the_state_file_follows_every_change() {
     let node = Node::new("stop");

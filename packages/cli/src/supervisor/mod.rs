@@ -530,6 +530,8 @@ impl Supervisor {
             message,
         };
         self.line(&format!("starting {}", self.state.argv.join(" ")));
+        // Before the node runs: what it writes at once is then written since its start.
+        let started_at_ms = SystemClock.now_ms();
         let (node, out, err) = match spawn(&self.state.argv, self.own_group) {
             Ok(spawned) => spawned,
             // The first start's failure is told to its caller; a later one is tried again.
@@ -546,7 +548,7 @@ impl Supervisor {
             let _ = exits.send(Instant::now());
         });
         let pumps = [pump(out, &self.out), pump(err, &self.err)];
-        self.state.started_at_ms = Some(SystemClock.now_ms());
+        self.state.started_at_ms = Some(started_at_ms);
         let pid = node.as_raw().unsigned_abs();
         self.set(SupervisedStatus::Online, Some(pid));
         let (mut interrupted, mut killed) = (None::<Instant>, false);

@@ -34,6 +34,9 @@ pub const MAX_RUN: u64 = 32 * 1024 * 1024;
 pub const MAX_EXCERPT: usize = 512;
 /// How far a line's time may run backwards against the line before it and still count.
 pub const BACKWARDS_MS: i64 = 1_000;
+/// How far before a role's start its error capture may be written and still count: a file's time is
+/// that of the system's last clock tick, which lies a little back.
+pub const CAPTURE_SLACK_MS: i64 = 100;
 
 /// Why a role's start failed, from the start errors the relay and the forger print (their error
 /// capture, and the relay's own log at error level). The kinds are the node's own error types.
@@ -821,9 +824,9 @@ pub fn read_log(context: &LogContext<'_>) -> Result<LogWindow, Unknown> {
 }
 
 /// The role's error capture from `since_ms` (its last start, or for a role that keeps restarting
-/// a while before it) on. The capture has no times: a file last written before that holds nothing
-/// since it, and otherwise its end is read whole, so a start error of an earlier start may still be
-/// in it.
+/// a while before it) on. The capture has no times: a file last written more than
+/// [`CAPTURE_SLACK_MS`] before that holds nothing since it, and otherwise its end is read whole, so
+/// a start error of an earlier start may still be in it.
 pub fn read_capture(
     context: &LogContext<'_>,
     since_ms: Option<i64>,
@@ -831,9 +834,9 @@ pub fn read_capture(
     let source = Source::ErrorCapture;
     let file = readable(context, &context.files.error_capture(), source)?;
     let facts = context.fs.facts(file.path()).ok();
-    let stale = since_ms
-        .zip(facts)
-        .is_some_and(|(since, facts)| facts.own.modified_ms < since);
+    let stale = since_ms.zip(facts).is_some_and(|(since, facts)| {
+        facts.own.modified_ms < since.saturating_sub(CAPTURE_SLACK_MS)
+    });
     let mut window = CaptureWindow::default();
     if stale {
         return Ok(window);
