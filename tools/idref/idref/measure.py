@@ -19,7 +19,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple
 
 DAY = 86_400
 SEVEN_DAYS = 7 * DAY
@@ -36,8 +36,8 @@ SPEC_POINTS = {
     3: "funded_voters counts the directly funded addresses that carry weight (a share above 0) toward the "
        "validator at the snapshot",
     4: "a validator that is not ranked at a snapshot (resigned) has vote weight 0 at it, so its self-funded share "
-       "there is 0 and it has no expected shares for the snapshot (6.4 says so; the provisional sentence of section 7 "
-       "(funding-edges) carries it to the funding route)",
+       "there is 0 (the provisional sentence of section 7 (funding-edges)); for the expected shares of the snapshot "
+       "it has weight 0 only when it holds no seat of the round either (6.4)",
     5: "an account carries weight for a validator at a snapshot when its share toward the validator is above 0; "
        "the voters of a validator are those accounts",
 }
@@ -147,7 +147,8 @@ class Snap:
     """The ranking of one round (votes.md section 4), as the measurements read it.
 
     `weights[v][voter]` is the share toward validator `v` of every voter that carries weight; only ranked
-    validators (active ones) have an entry.  `rank` and `seated` are those of the ranked validators."""
+    validators (active ones) have an entry.  `rank` and `seated` are those of the ranked validators.
+    `seat_weights` are the same shares toward the validators that are not ranked and hold a seat of the round."""
 
     round: int
     height: int          # the block after which the snapshot was taken
@@ -155,9 +156,14 @@ class Snap:
     weights: Dict[str, Dict[str, int]] = field(default_factory=dict)
     rank: Dict[str, int] = field(default_factory=dict)
     seated: Dict[str, bool] = field(default_factory=dict)
+    seat_weights: Dict[str, Dict[str, int]] = field(default_factory=dict)
 
     def total(self, v: str) -> int:
         return sum(self.weights.get(v, {}).values())
+
+    def shares(self, v: str) -> Dict[str, int]:
+        """The shares a reward is divided by (6.4): those of a validator that is ranked or holds a seat."""
+        return self.weights.get(v, self.seat_weights.get(v, {}))
 
 
 @dataclass
@@ -210,6 +216,7 @@ class SnapState:
     votes: Dict[str, List[Tuple[str, int]]]               # account -> [(validator name, basis points)] in body order
     validators: Dict[str, Tuple[str, int, bytes]]         # validator account -> (name, status 0|1|2, address bytes)
     names: Dict[str, str]                                 # validator name -> holder account
+    seated: FrozenSet[str] = frozenset()                  # the accounts that hold a seat of the round
 
 
 def _split(balance: int, bps: Sequence[int]) -> List[int]:
@@ -222,6 +229,7 @@ def _split(balance: int, bps: Sequence[int]) -> List[int]:
 def snapshot_of(state: SnapState, round_no: int, height: int, time: int) -> Snap:
     threshold = state.supply * state.threshold_bp // 10_000
     weights: Dict[str, Dict[str, int]] = {v: {} for v, (_, status, _a) in state.validators.items() if status == 0}
+    seats: Dict[str, Dict[str, int]] = {v: {} for v in state.validators if v in state.seated and v not in weights}
     for voter, entries in state.votes.items():
         if not entries:
             continue
@@ -235,11 +243,12 @@ def snapshot_of(state: SnapState, round_no: int, height: int, time: int) -> Snap
             holder = state.names.get(name)
             if holder is None or holder not in state.validators or share == 0:
                 continue                                # SPEC POINT 5
-            if holder in weights:                       # a validator that is not ranked carries no weight
-                weights[holder][voter] = weights[holder].get(voter, 0) + share
+            toward = weights.get(holder, seats.get(holder))
+            if toward is not None:                      # neither ranked nor seated: no weight
+                toward[voter] = toward.get(voter, 0) + share
     totals = {v: sum(w.values()) for v, w in weights.items()}
     ranked = sorted(weights, key=lambda v: (-totals[v], state.validators[v][2]))
-    snap = Snap(round_no, height, time, weights)
+    snap = Snap(round_no, height, time, weights, seat_weights=seats)
     for index, v in enumerate(ranked):
         snap.rank[v] = index + 1
         snap.seated[v] = index < state.seats
@@ -368,10 +377,11 @@ def measure(chain: Chain, validator: str, height: int) -> List[dict]:
         if r > 0:
             ratio: Dict[str, Fraction] = {}
             for sn in inside:
-                total = sn.total(validator)
+                shares = sn.shares(validator)
+                total = sum(shares.values())
                 if total == 0:
                     continue
-                for voter, w in sn.weights.get(validator, {}).items():
+                for voter, w in shares.items():
                     ratio[voter] = ratio.get(voter, Fraction(0)) + Fraction(w, total)
             for voter, x in ratio.items():
                 share = (owed * x / r)
@@ -445,7 +455,8 @@ def payouts(chain: Chain, validator: str, height: int, intervals: Sequence[dict]
     for iv in closed:
         inside = _snaps_in(snaps, iv["start_seconds"], iv["end_seconds"])
         if inside:
-            weight_days += Fraction(sum(sn.total(validator) for sn in inside), len(inside)) * iv["terms"]["interval_days"]
+            held = sum(sum(sn.shares(validator).values()) for sn in inside)
+            weight_days += Fraction(held, len(inside)) * iv["terms"]["interval_days"]
     wd = weight_days.numerator // weight_days.denominator
     expected = sum(iv["expected"] for iv in closed)
     credited = sum(iv["credited"] for iv in closed)

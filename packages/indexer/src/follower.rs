@@ -413,7 +413,9 @@ impl Ingest {
     /// by slot it is the state after the parent of the block that opened the round, and a round no
     /// block opened has no rows. The rows are
     /// those of `/validator/rounds` (`indexer.md`, section 2.9), with what each voter gives each
-    /// ranked validator (section 6.4), and the ranking of every registered validator on the same
+    /// validator that is ranked or holds a seat of the round (section 6.4: under enforced finality a
+    /// validator that has resigned keeps its seat until the election check takes it, and produces
+    /// blocks until then), and the ranking of every registered validator on the same
     /// snapshot (the ranking of the election check of enforced finality, `docs/finality.md` 11).
     pub fn round_rows(&self, state: &State, first: u32) -> Result<RoundRows, String> {
         let last = state.round().number();
@@ -432,6 +434,7 @@ impl Ingest {
         } else {
             None
         };
+        let seated = state.round().seated().to_vec();
         let back;
         let (state, first) = if by_slot && state.height() > 1 {
             back = before_opener(state)
@@ -455,8 +458,12 @@ impl Ingest {
             .collect();
         // The accounts that carried weight: not over the threshold, not a validator account
         // (unless the validator resigned for good), holding ROOT, and with a share above zero of
-        // their balance on a ranked validator.
-        let accounts_of: std::collections::BTreeMap<&str, [u8; 32]> = ranked
+        // their balance on a validator that is ranked or seated.
+        let resigned = all
+            .iter()
+            .filter(|entry| seated.contains(&entry.account) && !ranked.contains(entry));
+        let weighed: Vec<&RankedValidator> = ranked.iter().chain(resigned).collect();
+        let accounts_of: std::collections::BTreeMap<&str, [u8; 32]> = weighed
             .iter()
             .map(|entry| (entry.name.as_str(), *entry.account.as_bytes()))
             .collect();
@@ -502,7 +509,7 @@ impl Ingest {
         }
         // The voters of a validator carry what the snapshot holds for it: a difference means the
         // indexer's reading of the vote rules is not the state's, and what it would save is wrong.
-        for entry in &ranked {
+        for entry in &weighed {
             let (sum, _) = counts
                 .get(entry.account.as_bytes())
                 .copied()
@@ -541,8 +548,8 @@ impl Ingest {
     }
 }
 
-/// The rows of a round's snapshot, what each voter gives each ranked validator, and the ranking of
-/// every registered validator ([`Ingest::round_rows`]).
+/// The rows of a round's snapshot, what each voter gives each ranked or seated validator, and the
+/// ranking of every registered validator ([`Ingest::round_rows`]).
 pub type RoundRows = (Vec<RoundRow>, Vec<WeightRow>, Vec<RankedValidator>);
 
 /// What the block that left the chain at `state` derived for the finality tables of a network that

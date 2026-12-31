@@ -215,8 +215,8 @@ pub struct BlockRecord {
     pub rounds: Vec<RoundRow>,
     /// Status changes at the round opening and in the block's `VALIDATOR_RESIGN` transactions.
     pub statuses: Vec<StatusRow>,
-    /// What each voter gave each ranked validator at the snapshot the block started (empty when
-    /// the block started no round).
+    /// What each voter gave each ranked or seated validator at the snapshot the block started
+    /// (empty when the block started no round).
     pub weights: Vec<WeightRow>,
     /// What the block derived for the finality tables, on a network that enforces finality only.
     pub finality: Option<crate::finality::FinalityParts>,

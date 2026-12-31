@@ -200,6 +200,30 @@ class Rules(unittest.TestCase):
         iv = MS.measure(c, "V", 3)[1]
         self.assertEqual((iv["snapshots"], iv["owed"], iv["voters"]["X"]["expected"]), (2, 500, 250))
 
+    def test_a_resigned_validator_that_holds_a_seat_keeps_the_shares_of_its_voters(self):
+        def snap(round_no, time, status, seated):
+            votes = {"X": [("namev", 10_000)], "Y": [("namev", 5_000), ("nameo", 5_000)]}
+            state = MS.SnapState(10**9, 10_000, 1, {"X": 30, "Y": 20}, votes,
+                                 {"V": ("namev", status, b"v"), "O": ("nameo", 0, b"o")}, {"namev": "V", "nameo": "O"})
+            state.seated = frozenset(seated)
+            return MS.snapshot_of(state, round_no, 2, time)
+
+        blocks = [MS.BlockFact(2, 2 * D + 10, "V", 1000), tip_block(3, 6 * D)]
+        decls = [MS.Decl(0, 2, 0, 5000, 1, "P")]
+        for status in (1, 2):
+            seat = facts(blocks, [MS.Snap(1, 1, 0), snap(2, 2 * D + 5, status, ("V", "O"))], decls=decls)
+            ivs = MS.measure(seat, "V", 3)
+            self.assertEqual({k: v["expected"] for k, v in ivs[1]["voters"].items()}, {"X": 375, "Y": 125})
+            self.assertEqual(MS.payouts(seat, "V", 3, ivs)["weight_days"], 40)
+            # The ranking and what is read from it stay those of the active validators.
+            self.assertEqual((seat.snaps[1].rank, seat.snaps[1].seated), ({"O": 1}, {"O": True}))
+            self.assertEqual(seat.snaps[1].total("V"), 0)
+            self.assertEqual(MS.funding(seat, "V", 3)["vote_weight"], 0)
+            # Without a seat a resigned validator carries nothing: the snapshot is a sample of zero.
+            none = facts(blocks, [MS.Snap(1, 1, 0), snap(2, 2 * D + 5, status, ("O",))], decls=decls)
+            iv = MS.measure(none, "V", 3)[1]
+            self.assertEqual((iv["snapshots"], iv["owed"], iv["expected"]), (1, 500, 0))
+
     def test_window_edges(self):
         snaps = [MS.Snap(1, 1, 0), MS.Snap(2, 2, 2 * D + 5, weights={"V": {"X": 1}})]
         blocks = [MS.BlockFact(2, 2 * D + 10, "V", 1000), tip_block(3, 6 * D)]

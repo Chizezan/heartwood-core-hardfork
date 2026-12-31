@@ -112,8 +112,9 @@ def _snap_state(w: W.World, st: M.State, shorts: Dict[bytes, str]) -> MS.SnapSta
     votes = {short(a): [(n.decode("ascii"), bp) for n, bp in acct.vote] for a, acct in st.accounts.items() if acct.vote}
     validators = {short(a): (v.name.decode("ascii"), v.status, a) for a, v in st.validators.items()}
     names = {n.decode("ascii"): short(rec.holder) for n, rec in st.names.items() if rec.holder in st.validators}
+    seated = frozenset(short(a) for a in st.round.seated)
     return MS.SnapState(M.supply_now(st), w.cfg.supply_threshold_bp, w.cfg.active_validators, balances, votes, validators,
-                        names)
+                        names, seated)
 
 
 def _fresh(spec: dict) -> Tuple[W.World, ScriptSigner]:
