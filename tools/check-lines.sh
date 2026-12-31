@@ -1235,7 +1235,9 @@ CHECKS=(
     # heartwood-update goes from 1,600 to 1,650 for the fixes joined in one tree: the copy made before anything stops
     # and the earlier record kept under a second name beside the channel record, the reinstall and the broken-off
     # rollback; together it measures 1,645, nothing trimmed.
-    "heartwood-update:packages/update/src:1650"
+    # heartwood-update goes from 1,650 to 1,700 for the lock of the channel record and the limit each file has in the
+    # download; it measures 1,679, nothing trimmed.
+    "heartwood-update:packages/update/src:1700"
     # The start check of the key file and the holder of a node key's seed take heartwood-forger from
     # 4,000 to 4,150 (3,991 before, 4,113); nothing trimmed.
     # heartwood-forger goes from 4,150 to 4,400 for the block building and signing of header version 1 and the

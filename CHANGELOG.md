@@ -56,6 +56,10 @@
 - `heartwood env get` refuses a key that no line of the file can hold, with the words of `env set`, instead of saying that it does not exist (#402).
 - The peer-to-peer server holds the bytes of unfinished messages and unanswered requests to a budget for the whole node: 384 MiB for unknown peers and 384 MiB for known ones. Above it, large messages are read in turn and have 10 seconds each; no peer is banned for it.
 - A message over the size limit of its route is refused as soon as its first bytes show the route.
+- `heartwood update --check` and `heartwood update` say when the date of the channel file could not be compared with the newest one accepted on this machine, because the record of it cannot be read, also beside "up to date". With `--json` the sentence is on standard error.
+- When a check and an update run at the same time, the record of the newest channel file accepted keeps the later date. A check never keeps an update waiting for more than a second.
+- `heartwood update --check` run by another user than the binary's, root included, leaves no files in the update directory.
+- `heartwood update` refuses a channel file, checksum file or signature that is announced as too large before it downloads it.
 
 ## v0.2.3-testnet.1
 
