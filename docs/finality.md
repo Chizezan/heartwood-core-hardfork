@@ -1124,7 +1124,9 @@ non-seated validator in the top 53 is 50, which enters.
   forger then waits until the relay is synced and refuses if the tip moves while it reads, rebuilds
   the record from the validator's latest block on the chain, and writes the record before its first
   signature, never after. The risk this flag takes is that a block the validator signed and the
-  chain never received is not in the rebuilt record. Under this flag a validator the relay shows no
+  chain never received is not in the rebuilt record. The block is also read from one relay: a relay that
+  is behind or dishonest shows an older block, and the rebuilt record is then too low, so the operator
+  compares the height with a second relay first. Under this flag a validator the relay shows no
   block for is refused: the relay's "no block" never starts a validator. A validator that has never
   signed on this chain (the genesis start) is started with `--never-signed`, naming its address, or
   with no address for every validator the forger holds. That flag is the operator's statement that

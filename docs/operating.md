@@ -665,7 +665,9 @@ another machine, stop the old forger first, then move the keys and the directory
   `heartwood forger run --first-start-without-record` once. This flag is unscoped and can rebuild
   a record for any hosted validator whose record is missing. The forger requires the validator's
   latest on-chain block and writes the rebuilt record before signing. The rebuilt record cannot
-  account for signed blocks that never reached the chain.
+  account for signed blocks that never reached the chain. The block comes from one relay: a relay that
+  is behind or dishonest shows an older block, and the rebuilt record is then too low. Before you use
+  the flag, compare the chain's height and the validator's latest block with a second relay.
 
 The signature on the latest on-chain block must verify under a consensus key the forger holds
 for that validator. If a retired key signed that block, list the retired key file with the
