@@ -65,7 +65,8 @@ pub const SEEN_NAME: &str = "channel-seen.json";
 
 /// When the newest channel file accepted here was issued, per network. A channel file issued
 /// before it is refused ([`SeenChannels::admit`]), so an older file that is still valid cannot
-/// hide the releases a newer one named.
+/// hide the releases a newer one named. The update command notes a file dated ahead only once its
+/// date has come.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeenChannels {

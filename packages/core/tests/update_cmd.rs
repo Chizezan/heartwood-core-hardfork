@@ -853,7 +853,14 @@ fn a_run_keeps_the_later_date_that_another_run_noted_meanwhile() {
         .unwrap();
     let seen = home.update_dir().join("channel-seen.json");
     let later = format!(r#"{{"issued": {{"testnet": "{}"}}}}"#, utc(now() - 3600));
-    for args in [&["--check"][..], &[][..]] {
+    // The run's own file is older than that date, or dated ahead and so not noted yet.
+    for (args, issued) in [
+        (&["--check"][..], -86_400),
+        (&[][..], -86_400),
+        (&["--check"][..], 12 * 3600),
+        (&[][..], 12 * 3600),
+    ] {
+        home.channel(TAG, issued, 180);
         // The run reads an empty record from a pipe; the later date is in place before it ends.
         let _ = fs::remove_file(&seen);
         assert!(
@@ -906,6 +913,93 @@ fn hold_channel_record(home: &Home) -> fs::File {
         .unwrap();
     lock.try_lock().unwrap();
     lock
+}
+
+#[test]
+fn a_channel_file_dated_ahead_is_taken_and_noted_only_once_its_date_has_come() {
+    let home = Home::new("dated-ahead");
+    home.good_release();
+    drop(hold_channel_record(&home));
+    let seen = home.update_dir().join("channel-seen.json");
+    let taken = |args: &[&str]| {
+        let out = home.update(args);
+        match args.is_empty() {
+            true => refused(&out, 1, "no release stamp"),
+            false => assert!(ok(&out).contains("update available")),
+        }
+        assert!(!text(&out.stderr).contains("warning"), "{out:?}");
+    };
+    let older = |issued: i64| {
+        home.channel(TAG, issued, 180);
+        for args in [&["--check"][..], &[][..]] {
+            let out = home.update(args);
+            refused(&out, 1, "before the channel file already accepted here");
+        }
+    };
+    // Twelve hours ahead: taken by a check and by an update, and not noted.
+    for args in [&["--check"][..], &[][..]] {
+        home.channel(TAG, 12 * 3600, 180);
+        taken(args);
+        assert!(!seen.exists(), "{args:?}: {:?}", fs::read_to_string(&seen));
+        // The older valid file is taken after it, and noted.
+        home.channel(TAG, -86_400, 180);
+        taken(args);
+        let noted = fs::read_to_string(&seen).unwrap();
+        // The file dated ahead leaves that date as it is, which refuses what it refused before.
+        home.channel(TAG, 12 * 3600, 180);
+        taken(args);
+        assert_eq!(fs::read_to_string(&seen).unwrap(), noted, "{args:?}");
+        older(-2 * 86_400);
+        fs::remove_file(&seen).unwrap();
+    }
+    // Once its date has come the same file is noted, and the older one refused. The first check
+    // must end before that date, so a slow machine gets a later one.
+    for ahead in [5, 20, 80, 320] {
+        home.channel(TAG, ahead, 180);
+        let come = now() + u64::try_from(ahead).unwrap();
+        taken(&["--check"]);
+        if now() >= come {
+            let _ = fs::remove_file(&seen);
+            continue;
+        }
+        assert!(!seen.exists(), "{:?}", fs::read_to_string(&seen));
+        while now() <= come {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        taken(&["--check"]);
+        older(-86_400);
+        break;
+    }
+    assert!(seen.exists());
+    // A record that holds a date still to come stays, and goes on refusing what is before it.
+    let ahead = format!(r#"{{"issued": {{"testnet": "{}"}}}}"#, utc(now() + 3600));
+    fs::write(&seen, &ahead).unwrap();
+    older(-86_400);
+    home.channel(TAG, 7200, 180);
+    taken(&["--check"]);
+    assert_eq!(fs::read_to_string(&seen).unwrap(), ahead);
+    // A damaged record is said to be written anew only by a run that writes it.
+    fs::write(&seen, "not json").unwrap();
+    let out = home.update(&["--check"]);
+    assert!(ok(&out).contains(NOT_COMPARED));
+    assert!(!text(&out.stderr).contains("written anew"), "{out:?}");
+    assert_eq!(fs::read_to_string(&seen).unwrap(), "not json");
+}
+
+#[test]
+fn an_update_with_a_file_dated_ahead_needs_no_record_that_another_run_holds() {
+    let home = Home::new("dated-ahead-beside");
+    home.good_release();
+    home.channel(TAG, 12 * 3600, 180);
+    let held = hold_channel_record(&home);
+    let seen = home.update_dir().join("channel-seen.json");
+    // It has nothing to write, so it waits for no lock and says nothing of the record.
+    let out = home.update(&["--yes"]);
+    ok(&out);
+    let said = text(&out.stderr);
+    assert!(!said.contains("not remembered"), "{said}");
+    assert!(!seen.exists());
+    drop(held);
 }
 
 #[test]

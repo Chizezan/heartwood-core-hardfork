@@ -43,7 +43,7 @@ use heartwood_cli::update_run::{self, Mark, Restart, UpdateOps};
 use heartwood_crypto::managers::config::SEALING_HEIGHT;
 use heartwood_database::{Reader, Settings};
 use heartwood_kernel::{Clock, SystemClock};
-use heartwood_update::channel::Channel;
+use heartwood_update::channel::{Channel, parse_utc};
 use heartwood_update::decide::{self, Installed, Step};
 use heartwood_update::record::{InstalledRecord, SEEN_NAME, SeenChannels};
 use heartwood_update::staging::{self, DirSource, Source, StagedRelease};
@@ -397,7 +397,9 @@ impl Run {
     /// cannot be read is a warning ([`NOT_COMPARED`]), and the note given beside the channel says so
     /// in the result's line; one that is damaged or missing is written anew. `--check` writes it only
     /// where an update has made the private directories, and not at all while another run holds it or
-    /// when run by another user than the binary's. Writing it never stops the run.
+    /// when run by another user than the binary's. A file dated ahead is taken, and its date noted
+    /// only once it has come: noted before, it would have the file in force today refused. Writing
+    /// the record never stops the run.
     fn channel(&self) -> Result<(Channel, String), String> {
         let mut source = self.source("channel")?;
         let channel = Channel::fetch(source.as_mut(), &self.keys, &self.network, now());
@@ -423,7 +425,9 @@ impl Run {
         };
         let check = self.update.check;
         let wait = if check { Duration::ZERO } else { RECORD_WAIT };
+        let come = parse_utc(&channel.issued).is_some_and(|issued| issued <= now());
         let written = changed
+            && come
             && (!check || private())
             && match SeenChannels::note(&dir, &channel, wait) {
                 Ok(written) if written || check => written,
