@@ -97,6 +97,12 @@
 - The relay's warning that no peer asks for its status says to list a reachable relay in the forgers' relays as well. It no longer says to list it first, since a forger links to every relay it lists (#211).
 - **A milestones file that sets a different `blockTime` in a later entry is refused on every network** (`block_time_changed`), also on one that counts its rounds by height. A private network whose chain has reached such an entry must not update; before that, take the key out of the entry. The public testnet is not affected. One recorded case of the configuration loader moved from accepted to refused, line 2 of `config-cases.jsonl`.
 - `heartwood update` records the date of a channel file that is dated ahead only once that date has come. Before, such a file made it refuse the channel file in force for up to a day.
+- The doctor no longer says that a role with no known supervisor stops when the terminal closes. It says that it cannot tell what restarts the role: under a service of your own that is fine (#230).
+- The doctor's `config.load` fails for an option of the pool, the database or the blockchain that the relay or the indexer refuses at its start, and names the refused file. Before, it passed (#364).
+- The doctor's `keys.file` also looks at `node-key.json` and at the `*.key` files in the configuration directory, by their metadata only. It fails for one that group or others can reach or that is a link, and for a missing `node-key.json`, as the node does at its next start. `heartwood doctor` can therefore end with exit status 2 where it ended with 0 (#385).
+- When the doctor prints a command, its text report ends with the `--token` and `--network` to add. The advice says to stop a role started by hand before it is started again, not to start a forger whose validators forge on another machine, and what to do when a restart still runs the old version (#386).
+- The doctor's `peers.height` no longer warns a healthy relay of a fork of its own: it allows for peers' heights that are up to 150 seconds old. Before, it allowed for 60 (#390).
+- The doctor no longer fails for an indexer that was switched off while the relay of the same instance runs. `--role indexer` still reports it (#395).
 
 ## v0.2.3-testnet.1
 
