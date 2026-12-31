@@ -1017,6 +1017,19 @@ fn an_update_installs_the_release_and_keeps_the_old_binary_for_a_rollback() {
     );
 }
 
+#[test]
+fn an_unstamped_binary_is_not_replaced_by_the_newest_when_asked_to_reinstall() {
+    let home = Home::new("reinstall-unstamped");
+    home.good_release();
+    let old = home.inode(&home.bin());
+    for args in [&["--reinstall"][..], &["--reinstall", "--yes"]] {
+        refused(&home.update(args), 1, "--reinstall cannot tell which");
+        assert_eq!(home.inode(&home.bin()), old, "{args:?}");
+    }
+    ok(&home.update(&["--to", TAG, "--yes"]));
+    assert_ne!(home.inode(&home.bin()), old);
+}
+
 /// `heartwood update --rollback --yes` of the home's binary, run by the built binary (the file in
 /// place is the release's script; a test build is told which file it replaces).
 fn rollback(home: &Home) -> Output {
@@ -2405,7 +2418,7 @@ fn wrapper(release: &str) -> String {
 /// Install the release of `TAG` that `binary` is, over the home's binary, restarting nothing.
 fn install(home: &Home, binary: &str) {
     home.publish(binary, &home.key);
-    ok(&built(home, &["--yes", "--no-restart", "--reinstall"]));
+    ok(&built(home, &["--yes", "--no-restart"]));
 }
 
 #[test]

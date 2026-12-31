@@ -99,6 +99,11 @@ pub enum UpdateError {
     /// The installed binary carries no release stamp, so its age cannot be told.
     #[error("installed binary has no release stamp: cannot tell if {0} is older (pass --yes)")]
     Unstamped(String),
+    /// `--reinstall` of a binary that has no release stamp, with `--yes` or without.
+    #[error(
+        "installed binary has no release stamp: --reinstall cannot tell which release to install again (name it with --to TAG --yes, or leave --reinstall out for the newest)"
+    )]
+    ReinstallUnstamped,
     /// The staged binary does not say what the release says it is.
     #[error("staged binary: {0}")]
     Staged(String),
