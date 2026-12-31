@@ -527,11 +527,14 @@ impl RelayServices {
                 .collect();
             // A peer's posts are the pool's per peer; the node's own API and CLI are its own.
             let source = from.map_or(PoolSource::Local, PoolSource::Peer);
-            let result = unavailable(
-                self.node
-                    .post_transactions_as(source, entries.clone())
-                    .await,
-            );
+            let result = (self.node)
+                .post_transactions_as(source, entries.clone())
+                .await;
+            let result = unavailable(match result {
+                // A node with no pool (an indexer's) takes none of a peer's transactions.
+                Err(NodeError::PoolDisabled) if from.is_some() => Ok(BatchResult::default()),
+                result => result,
+            });
             if from.is_some() {
                 note_pool_busy(&result, PoolCaller::Post, self.clock.monotonic_ms());
             }
@@ -799,7 +802,12 @@ impl NodeServices for RelayServices {
     ) -> BoxFuture<'_, Result<Collation, NodeUnavailable>> {
         Box::pin(async move {
             let exclude = exclude.into_iter().map(|id| id.0).collect();
-            let transactions = unavailable(self.node.collate(validate, exclude).await);
+            let transactions = unavailable(match self.node.collate(validate, exclude).await {
+                // A node with no pool holds nothing for a peer. The forger's request fails: an
+                // empty list would become an empty block.
+                Err(NodeError::PoolDisabled) if !validate => Ok(Vec::new()),
+                transactions => transactions,
+            });
             let caller = if validate {
                 PoolCaller::Forger
             } else {
@@ -1127,6 +1135,18 @@ mod tests {
         below_anchor: Option<u32>,
         /// Refuse every block handed over, as a full queue does.
         refuse_blocks: std::sync::atomic::AtomicBool,
+        /// Why every pool call fails, when it does.
+        no_work: Mutex<Option<NodeError>>,
+    }
+
+    impl FakeNode {
+        fn worked<T>(&self, result: T) -> BoxFuture<'_, Result<T, NodeError>>
+        where
+            T: Send + 'static,
+        {
+            let failed = self.no_work.lock().unwrap().clone();
+            Box::pin(async { failed.map_or(Ok(result), Err) })
+        }
     }
 
     impl NodeCalls for FakeNode {
@@ -1150,7 +1170,7 @@ mod tests {
             &self,
             _entries: Vec<Entry>,
         ) -> BoxFuture<'_, Result<BatchResult, NodeError>> {
-            Box::pin(async { Ok(self.batch.lock().unwrap().clone()) })
+            self.worked(self.batch.lock().unwrap().clone())
         }
 
         fn post_transactions_as(
@@ -1159,7 +1179,7 @@ mod tests {
             _entries: Vec<Entry>,
         ) -> BoxFuture<'_, Result<BatchResult, NodeError>> {
             self.sources.lock().unwrap().push(source);
-            Box::pin(async { Ok(self.batch.lock().unwrap().clone()) })
+            self.worked(self.batch.lock().unwrap().clone())
         }
 
         fn collate(
@@ -1168,7 +1188,7 @@ mod tests {
             exclude: Vec<[u8; 32]>,
         ) -> BoxFuture<'_, Result<Vec<Vec<u8>>, NodeError>> {
             self.collated.lock().unwrap().push((validate, exclude));
-            Box::pin(async { Ok(self.pool.lock().unwrap().clone()) })
+            self.worked(self.pool.lock().unwrap().clone())
         }
 
         fn below_anchor(&self) -> Option<u32> {
@@ -1214,6 +1234,36 @@ mod tests {
 
     fn ip(n: u8) -> IpAddr {
         format!("203.0.113.{n}").parse().unwrap()
+    }
+
+    /// An indexer's node keeps no pool. Its peers are told that it takes and holds nothing; its
+    /// forger is not, since an empty list would become an empty block. A stopped node is no
+    /// answer to anyone.
+    #[tokio::test]
+    async fn a_node_with_no_pool_answers_its_peers_that_it_holds_nothing_and_its_forger_not() {
+        let node = node("no-pool");
+        let calls = Arc::new(FakeNode::default());
+        let services = services(&node, &calls);
+        let post = || services.post_transactions_from(ip(1), vec![vec![1]]);
+        let ask = |validate| services.collate(validate, Vec::new());
+        let stopped = Err(NodeUnavailable::Stopped);
+
+        *calls.no_work.lock().unwrap() = Some(NodeError::PoolDisabled);
+        let posted = post().await.expect("a post is answered");
+        assert_eq!((posted.accepted.len(), posted.failures.len()), (0, 0));
+        assert_eq!(services.announce.offered(), 0);
+        let listed = ask(false).await.expect("a request is answered");
+        assert_eq!((listed.pool_size, listed.transactions.len()), (0, 0));
+        assert_eq!(ask(true).await.map(drop), stopped);
+        let own = services.post_transactions_charged(vec![vec![1]]).await;
+        assert_eq!(own.map(drop), stopped, "the node's own post");
+
+        *calls.no_work.lock().unwrap() =
+            Some(NodeError::Stopped(heartwood_blockchain::NodeStopped));
+        assert_eq!(post().await.map(drop), stopped);
+        for validate in [false, true] {
+            assert_eq!(ask(validate).await.map(drop), stopped, "{validate}");
+        }
     }
 
     #[test]

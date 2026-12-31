@@ -716,6 +716,54 @@ async fn a_start_that_cannot_read_or_write_a_store_ends_and_takes_no_block_back(
     chain.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_asks_an_indexer_for_transactions_and_offers_it_one_keeps_its_connection() {
+    use heartwood_p2p::node_services::{NodeServices, NodeUnavailable};
+    let poll = Duration::from_millis(300);
+    let chain = followed("indexer-asked", (87, 88), Some(poll)).await;
+    let indexing = chain.start().await;
+    chain.caught_up(&indexing).await;
+    let server = &indexing.serving.relay.server;
+    let relay = std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 87));
+    let sessions = || server.sessions_of(relay);
+    until("the relay's connection to the indexer", 60, || {
+        !sessions().is_empty()
+    })
+    .await;
+    let before = sessions();
+    // Ten times the interval at which the relay asks.
+    tokio::time::sleep(poll * 10).await;
+    assert_eq!(sessions(), before, "the relay asked for transactions");
+    let next = chain.a.handle.committed().tip.height + 1;
+    let transaction = super::transactions::transfer(&chain._tree_a, 0, 1, next, None);
+    let (status, answer) = super::api_post(
+        chain.a.api_addr().expect("the relay serves its API"),
+        "/api/transaction/submit",
+        &serde_json::json!({
+            "network_identifier": super::network_identifier(&chain.config),
+            "transactions": [{ "signed_transaction": hex::encode(&transaction) }],
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    let offers = &chain.a.relay.services.announce;
+    until("the offer to the indexer", 20, || offers.offered() >= 1).await;
+    tokio::time::sleep(poll * 10).await;
+    assert_eq!(sessions(), before, "the relay offered a transaction");
+    assert_eq!(server.ban_reason(relay), None);
+    let id = chain.a.relay.transport.node_id.0;
+    assert_eq!(server.node_ban_reason(id), None);
+
+    // The question of a forger still fails: it must not read an empty list as an empty pool.
+    let services = &indexing.serving.relay.services;
+    let asked = services.collate(true, Vec::new()).await;
+    assert_eq!(asked.map(drop), Err(NodeUnavailable::Stopped));
+    let asked = services.collate(false, Vec::new()).await.expect("answered");
+    assert_eq!((asked.pool_size, asked.transactions.len()), (0, 0));
+    indexing.stop(Ok(())).await.expect("a clean stop");
+    chain.stop().await;
+}
+
 #[test]
 fn a_start_saves_the_genesis_block_once_and_takes_blocks_the_node_never_kept_back() {
     use heartwood_blockchain::CommitObserver;
