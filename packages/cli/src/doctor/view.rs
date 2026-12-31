@@ -359,6 +359,8 @@ pub enum NodeFile {
     ConfigParent,
     /// The forger's key file, `<config>/validators.json`: metadata only.
     KeyFile,
+    /// The node key file of the relay and the indexer, `<config>/node-key.json`: metadata only.
+    NodeKey,
     /// `<data>/run`.
     RunDir,
     /// `<data>/forger/signing-record-by-key.json`: the marker of the key files.
@@ -391,6 +393,7 @@ impl NodeFile {
             NodeFile::Dir(NodeDir::Temp) => paths.temp.clone(),
             NodeFile::ConfigParent => paths.config.parent()?.to_path_buf(),
             NodeFile::KeyFile => paths.config.join("validators.json"),
+            NodeFile::NodeKey => paths.config.join("node-key.json"),
             NodeFile::RunDir => paths.data.join("run"),
             NodeFile::SigningRecord => paths.data.join("forger").join("signing-record-by-key.json"),
             NodeFile::SigningRecordDir => paths.data.join("forger"),
@@ -495,6 +498,10 @@ pub trait View {
     fn fs_stats(&self, dir: NodeDir) -> Result<FsStats, Unknown>;
     /// The metadata of one of the instance's files; `None` when it does not exist.
     fn file(&self, file: NodeFile) -> Result<Option<FileFacts>, Unknown>;
+    /// The metadata of the sealed key files, `<config>/*.key`. None is opened, nor is the file
+    /// that names them; not while the configuration directory is writable by others, who could
+    /// choose the names.
+    fn sealed_keys(&self) -> Result<Vec<FileFacts>, Unknown>;
     /// Every TCP socket, IPv4 and IPv6.
     fn sockets(&self) -> Result<&[SocketRow], Unknown>;
 
@@ -934,7 +941,7 @@ impl View for Gathered<'_> {
             return known.clone();
         }
         let source = match file {
-            NodeFile::KeyFile => Source::KeyFiles,
+            NodeFile::KeyFile | NodeFile::NodeKey => Source::KeyFiles,
             _ => Source::Files,
         };
         let facts = self.time(source).and_then(|()| {
@@ -949,6 +956,32 @@ impl View for Gathered<'_> {
         });
         self.cells.files.borrow_mut().insert(file, facts.clone());
         facts
+    }
+
+    fn sealed_keys(&self) -> Result<Vec<FileFacts>, Unknown> {
+        self.time(Source::KeyFiles)?;
+        self.loaders_allowed()?;
+        let unknown = |error: FsError| Unknown::from_fs(Source::KeyFiles, &error);
+        let dir = &self.scope.paths.config;
+        let readable = crate::doctor::seams::Readable::new(dir, &self.roots)
+            .map_err(|refused| unknown(FsError::Refused(refused)))?;
+        let names = match self.world.fs().list(&readable) {
+            Err(FsError::Io(ErrorKind::NotFound)) => return Ok(Vec::new()),
+            names => names.map_err(unknown)?,
+        };
+        let mut keys = Vec::new();
+        for name in names
+            .iter()
+            .filter(|n| n.as_encoded_bytes().ends_with(b".key"))
+        {
+            self.time(Source::KeyFiles)?;
+            match self.world.fs().facts(&dir.join(name)) {
+                Ok(facts) => keys.push(facts),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(unknown(FsError::Io(error.kind()))),
+            }
+        }
+        Ok(keys)
     }
 
     fn sockets(&self) -> Result<&[SocketRow], Unknown> {

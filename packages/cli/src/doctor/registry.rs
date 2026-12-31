@@ -238,7 +238,7 @@ pub static ENTRIES: [CheckEntry; 50] = [
     CheckEntry { id: "config.load", area: Area::Config, subjects: &[RELAY, FORGER, Subject::Indexer], sources: &[S::Config], statuses: &[P, W, F, U, K], profiles: DEFAULT, run: checks::config::load },
     CheckEntry { id: "config.log-level", area: Area::Config, subjects: &[RELAY, FORGER], sources: &[S::Config], statuses: &[P, W, U, K], profiles: DEFAULT, run: checks::config::log_level },
     CheckEntry { id: "config.run-dir", area: Area::Config, subjects: &[HOST], sources: &[S::Files, S::Proc], statuses: &[P, W, F, U], profiles: DEFAULT, run: checks::config::run_dir },
-    CheckEntry { id: "keys.file", area: Area::Config, subjects: &[FORGER], sources: &[S::KeyFiles, S::Proc], statuses: &[P, W, F, U, K], profiles: DEFAULT, run: checks::config::keys_file },
+    CheckEntry { id: "keys.file", area: Area::Config, subjects: &[RELAY, FORGER, Subject::Indexer, HOST], sources: &[S::KeyFiles, S::Proc], statuses: &[P, W, F, U, K], profiles: DEFAULT, run: checks::config::keys_file },
     CheckEntry { id: "keys.dir", area: Area::Config, subjects: &[HOST], sources: &[S::Files, S::Proc], statuses: &[P, F, U], profiles: DEFAULT, run: checks::config::keys_dir },
     CheckEntry { id: "keys.stray", area: Area::Config, subjects: &[RELAY], sources: &[S::KeyFiles, S::Process, S::Files], statuses: &[P, W, U, K], profiles: DEFAULT, run: checks::config::keys_stray },
     // Versions.

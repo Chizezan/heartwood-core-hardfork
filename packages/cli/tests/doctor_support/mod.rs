@@ -77,6 +77,7 @@ pub struct FakeView {
     pub block_devices: BTreeMap<(u32, u32), Result<BlockDevice, Unknown>>,
     pub fs_stats: BTreeMap<NodeDir, Result<FsStats, Unknown>>,
     pub files: BTreeMap<NodeFile, Result<Option<FileFacts>, Unknown>>,
+    pub sealed_keys: Result<Vec<FileFacts>, Unknown>,
     pub sockets: Result<Vec<SocketRow>, Unknown>,
     pub roles_present: Result<RolePresence, Unknown>,
     pub processes: BTreeMap<Role, Result<ProcessFacts, Unknown>>,
@@ -134,6 +135,7 @@ impl FakeView {
             block_devices: BTreeMap::new(),
             fs_stats: BTreeMap::new(),
             files: BTreeMap::new(),
+            sealed_keys: unset(Source::KeyFiles),
             sockets: unset(Source::Sockets),
             roles_present: unset(Source::Process),
             processes: BTreeMap::new(),
@@ -223,6 +225,9 @@ impl View for FakeView {
     }
     fn file(&self, file: NodeFile) -> Result<Option<FileFacts>, Unknown> {
         keyed(&self.files, &file, Source::Files).cloned()
+    }
+    fn sealed_keys(&self) -> Result<Vec<FileFacts>, Unknown> {
+        self.sealed_keys.clone()
     }
     fn sockets(&self) -> Result<&[SocketRow], Unknown> {
         get(&self.sockets).map(Vec::as_slice)

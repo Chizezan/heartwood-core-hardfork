@@ -176,9 +176,59 @@ pub fn run_dir(input: &CheckInput<'_>) -> Vec<Finding> {
     }]
 }
 
-/// `keys.file`: the key file's metadata, never its contents.
+/// Whether the node refuses a sealed key file or `node-key.json` with these facts, as its readers
+/// judge the path itself: a link wherever it leads, and any permission for group or others.
+/// `Some(true)` for a file whose permissions alone are wrong, `Some(false)` for one that is no
+/// regular file, `None` for one that it takes.
+fn refused_key(facts: &FileFacts) -> Option<bool> {
+    let open = facts.own.mode & 0o077 != 0;
+    (facts.own.kind != FileKind::File || open).then_some(facts.own.kind == FileKind::File)
+}
+
+/// `keys.file` about `<config>/node-key.json`, which a relay and an indexer do not start without.
+fn node_key(input: &CheckInput<'_>, subject: Subject) -> Finding {
+    let finding = |status, key, values| found(input, subject, (status, Basis::System), key, values);
+    match input.view.file(NodeFile::NodeKey) {
+        Err(unknown) => Finding::unknown(input.id(), subject, &unknown),
+        Ok(None) => finding(Fail, "node-missing", vec![path(input, NodeFile::NodeKey)]),
+        Ok(Some(facts)) => {
+            let (status, key) = match refused_key(&facts) {
+                Some(true) => (Fail, "node-open"),
+                Some(false) => (Fail, "node-not-file"),
+                None => (Pass, "private"),
+            };
+            finding(status, key, path_mode(facts.path, facts.own.mode))
+        }
+    }
+}
+
+/// `keys.file` about the sealed key files beside them: a finding for those that others can reach
+/// and one for those that are no regular file, each naming the first. Which role names a file
+/// stands in files that the doctor does not open, so these are about the host.
+fn sealed_keys(input: &CheckInput<'_>) -> Vec<Finding> {
+    let keys = match input.view.sealed_keys() {
+        Err(unknown) => return vec![Finding::unknown(input.id(), Subject::Host, &unknown)],
+        Ok(keys) => keys,
+    };
+    let about = |(open, key)| {
+        let mut bad = keys.iter().filter(|key| refused_key(key) == Some(open));
+        let first = bad.next()?;
+        let mut values = path_mode(first.path.clone(), first.own.mode);
+        let more = bad.count().try_into().unwrap_or(i64::MAX);
+        values.push(("more", Fact::Int(more)));
+        let row = (Fail, Basis::System);
+        Some(found(input, Subject::Host, row, key, values))
+    };
+    let kinds = [(true, "sealed-open"), (false, "sealed-not-file")];
+    kinds.into_iter().filter_map(about).collect()
+}
+
+/// `keys.file`: the key files' metadata, never their contents.
 pub fn keys_file(input: &CheckInput<'_>) -> Vec<Finding> {
-    per_role(input, |_, subject| {
+    let mut all = per_role(input, |role, subject| {
+        if role != Role::Forger {
+            return node_key(input, subject);
+        }
         let finding =
             |status, key, values| found(input, subject, (status, Basis::System), key, values);
         let facts = match input.view.file(NodeFile::KeyFile) {
@@ -197,7 +247,11 @@ pub fn keys_file(input: &CheckInput<'_>) -> Vec<Finding> {
             FileKind::File => finding(Pass, "private", values),
             _ => finding(Fail, "not-file", values),
         }
-    })
+    });
+    if all.iter().any(|finding| finding.status != Status::Skipped) {
+        all.extend(sealed_keys(input));
+    }
+    all
 }
 
 /// `keys.dir`: the configuration directory and its parent, which the loader gate also reads.

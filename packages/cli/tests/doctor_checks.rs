@@ -1508,6 +1508,129 @@ fn the_installed_and_relay_advice_says_only_what_the_doctor_can_know() {
     }
 }
 
+/// The key files that `validators.json` and `node-key.json` name, and `node-key.json` itself: the
+/// node refuses one that its group or others can reach, and one that is a link, at its next start.
+/// The doctor says so from their metadata alone.
+#[test]
+fn a_key_file_that_the_next_start_refuses_fails_the_doctor_and_none_is_opened() {
+    use heartwood_cli::doctor::registry::CheckId;
+    use heartwood_cli::doctor::render::render_text;
+    use heartwood_cli::doctor::seams::{FileFacts, FileKind, Meta, Subject};
+    use heartwood_cli::{Role, StatusRow, SupervisedStatus};
+    let scope = scope("/nodes/node1");
+    let meta = |kind, mode| Meta {
+        kind,
+        mode,
+        uid: 1000,
+        gid: 1000,
+        size: 146,
+        dev: 1,
+        ino: 7,
+        nlink: 1,
+        modified_ms: 0,
+    };
+    // `roles` run with these files in the configuration directory: name, mode, whether a link to a
+    // private file. The findings of keys.file that fail, by subject, and the text.
+    let judge = |roles: &[Role], files: &[(&str, u32, bool)]| {
+        let mut world = FakeWorld::default();
+        for role in roles {
+            let row = StatusRow {
+                pid: Some(4242),
+                name: scope.instance(*role).name(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                status: SupervisedStatus::Online,
+                uptime: None,
+                restarts: 0,
+                cpu_percent: None,
+                rss_bytes: None,
+            };
+            world.processes.rows.insert(*role, (row, None));
+        }
+        for (name, mode, link) in files {
+            let path = scope.paths.config.join(name);
+            let file = meta(FileKind::File, *mode);
+            let own = if *link {
+                meta(FileKind::Symlink, 0o777)
+            } else {
+                file
+            };
+            let facts = FileFacts {
+                path: path.clone(),
+                own,
+                target: link.then_some(file),
+                link_target: link.then(|| "/elsewhere/key".into()),
+            };
+            world.fs.facts.insert(path, Ok(facts));
+        }
+        let options = DoctorOptions {
+            checks: vec![CheckId::parse("keys.file").unwrap()],
+            ..DoctorOptions::default()
+        };
+        let report = run(&world, &scope, &options);
+        assert_eq!(*world.fs.opened.borrow(), Vec::<std::path::PathBuf>::new());
+        let failed = report.findings.iter().filter(|f| f.status == Status::Fail);
+        let failed: Vec<Subject> = failed.map(|f| f.subject).collect();
+        (failed, render_text(&report, false))
+    };
+    let (relay, both) = ([Role::Relay], [Role::Relay, Role::Forger]);
+    let (list, node) = (("validators.json", 0o600, false), "node-key.json");
+    let mut wrong = Vec::new();
+    let mut expect =
+        |what: &str, found: (Vec<Subject>, String), failed: &[Subject], words: &str| {
+            if found.0 != failed || !found.1.contains(words) {
+                wrong.push(format!(
+                    "{what}: {:?} without {words:?}: {}",
+                    found.0, found.1
+                ));
+            }
+        };
+    let (host, relays) = ([Subject::Host], [Subject::Relay]);
+    // What the node takes: mode 0600 or 0400, an execute bit of its own user, an old lock file.
+    for mode in [0o600, 0o400, 0o700] {
+        let files = [(node, mode, false), ("node.key", mode, false)];
+        expect(
+            "private",
+            judge(&relay, &files),
+            &[],
+            "node-key.json is private",
+        );
+    }
+    let files = [
+        list,
+        (node, 0o600, false),
+        ("consensus-1.key", 0o600, false),
+    ];
+    expect(
+        "both private",
+        judge(&both, &files),
+        &[],
+        "node-key.json is private",
+    );
+    let lock = [(node, 0o600, false), (".node.key.lock", 0o644, false)];
+    expect("no key file", judge(&relay, &lock), &[], "");
+    // What it refuses.
+    let found = judge(&relay, &[(node, 0o644, false)]);
+    let words = "chmod 600 /nodes/node1/config/node-key.json";
+    expect("the relay's node key open", found, &relays, words);
+    let found = judge(&relay, &[(node, 0o600, true)]);
+    expect("the relay's node key a link", found, &relays, "is a link");
+    expect("no node key", judge(&relay, &[]), &relays, "is missing");
+    for mode in [0o640, 0o620, 0o604, 0o601] {
+        let files = [list, (node, 0o600, false), ("consensus-1.key", mode, false)];
+        let found = judge(&both, &files);
+        let words = "/nodes/node1/config/consensus-1.key";
+        expect("a sealed key open", found, &host, words);
+    }
+    let files = [(node, 0o600, false), ("node.key", 0o600, true)];
+    expect(
+        "a sealed key a link",
+        judge(&relay, &files),
+        &host,
+        "is a link",
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A role whose supervisor left no record can run in a terminal or under a unit of the operator's
 /// own: the doctor sees neither, so its text says so and gives what holds for each.
 #[test]
