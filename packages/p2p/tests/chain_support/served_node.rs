@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -79,6 +79,42 @@ pub struct Faults {
     pub swapped: bool,
 }
 
+/// A store whose reads for a getBlocks each keep their thread until the gate is opened, two seconds
+/// at most.
+#[derive(Default)]
+pub struct ReadGate {
+    /// Whether it is open, the reads that wait now, the most at once, those that waited in vain.
+    state: Mutex<(bool, usize, usize, usize)>,
+    opened: Condvar,
+}
+
+impl ReadGate {
+    /// Let every read through from now on.
+    pub fn open(&self) {
+        lock(&self.state).0 = true;
+        self.opened.notify_all();
+    }
+
+    /// The reads that wait now, the most that waited at once, and those that waited in vain.
+    pub fn reads(&self) -> (usize, usize, usize) {
+        let state = lock(&self.state);
+        (state.1, state.2, state.3)
+    }
+
+    fn pass(&self) {
+        let mut state = lock(&self.state);
+        state.1 += 1;
+        state.2 = state.2.max(state.1);
+        let limit = Duration::from_secs(2);
+        let wait = self
+            .opened
+            .wait_timeout_while(state, limit, |state| !state.0);
+        let (mut state, timeout) = wait.unwrap_or_else(PoisonError::into_inner);
+        state.1 -= 1;
+        state.3 += usize::from(timeout.timed_out());
+    }
+}
+
 /// The chain a node stores and serves, and what its pool holds and was posted.
 pub struct ServedNode {
     chain: Mutex<Arc<TestChain>>,
@@ -102,6 +138,7 @@ pub struct ServedNode {
     seen: Mutex<Option<Vec<Handed>>>,
     asked: AtomicUsize,
     store_asks: Mutex<Vec<(u32, u32)>>,
+    gate: Mutex<Option<Arc<ReadGate>>>,
     queue: watch::Sender<QueueState>,
 }
 
@@ -130,6 +167,7 @@ impl ServedNode {
             seen: Mutex::default(),
             asked: AtomicUsize::new(0),
             store_asks: Mutex::default(),
+            gate: Mutex::default(),
             queue: watch::Sender::new(QueueState::default()),
         }
     }
@@ -139,6 +177,13 @@ impl ServedNode {
     pub fn keeping_pings(self) -> ServedNode {
         *lock(&self.seen) = Some(Vec::new());
         self
+    }
+
+    /// The reads of the node's store for a getBlocks wait at the gate.
+    pub fn gated(self) -> (ServedNode, Arc<ReadGate>) {
+        let gate = Arc::new(ReadGate::default());
+        *lock(&self.gate) = Some(Arc::clone(&gate));
+        (self, gate)
     }
 
     /// The node's chain as it is now.
@@ -302,6 +347,10 @@ impl NodeServices for ServedNode {
         limit: u32,
         _headers_only: bool,
     ) -> Result<Vec<ListedBlock>, LookupError> {
+        let gate = lock(&self.gate).clone();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
         self.asked.fetch_add(1, Ordering::SeqCst);
         lock(&self.store_asks).push((from, limit));
         let faults = lock(&self.faults).clone();

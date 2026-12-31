@@ -264,6 +264,11 @@ required-features = ["node"]
 name = "controller_blocks"
 required-features = ["node", "difftest"]
 
+# How getBlocks are answered beside the other requests, and how many at once.
+[[test]]
+name = "block_reads"
+required-features = ["node", "difftest"]
+
 # The warning of a relay whose clock and chain do not fit together, by when its peers' blocks come.
 [[test]]
 name = "block_arrival"

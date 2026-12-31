@@ -27,7 +27,7 @@
 //! monitor and leaves the socket open. The
 //! genesis block is never sent: a request below the first block after it starts at that block.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use heartwood_crypto::blocks::{BlockError, BlockHeader, BlockWitness, GENESIS_HEIGHT};
 use heartwood_crypto::crypto::slots;
@@ -40,6 +40,7 @@ use heartwood_p2p_wire::limits::BlockParams;
 use heartwood_p2p_wire::messages::blocks::PostBlockResponse;
 use heartwood_primitives::Address;
 use heartwood_primitives::mldsa::VerifyOutcome;
+use tokio::sync::Semaphore;
 
 use super::arrivals::Arrivals;
 use super::{ControllerParts, internal, invalid};
@@ -52,11 +53,29 @@ use crate::verifier::verify_witness;
 /// The blocks a getBlocks answers when it names no limit, and the most it ever answers
 /// ([`heartwood_p2p_wire::limits::MAX_BLOCKS`]).
 pub const DEFAULT_BLOCK_LIMIT: u32 = 400;
-/// getBlocks.
+/// How many getBlocks are answered at once; the others wait. Each takes one processor and one of
+/// the four readers the peers' requests share, so one reader is always left for the other routes.
+pub const BLOCK_READS: usize = 3;
+
+/// getBlocks: answered on a blocking thread once one of `places` is free, so that no other request
+/// waits for the store or the encoding. The chain is read when the place is there.
 pub async fn get_blocks(
-    parts: &ControllerParts,
+    parts: &Arc<ControllerParts>,
+    places: &Arc<Semaphore>,
     request: &ServerRequest,
 ) -> Result<Vec<u8>, ServerRefusal> {
+    let place = (Arc::clone(places).acquire_owned().await).map_err(internal)?;
+    let (parts, request) = (Arc::clone(parts), request.clone());
+    let answer = tokio::task::spawn_blocking(move || {
+        // Given back when the read has ended, whether or not its answer is still waited for.
+        let _place = place;
+        read_blocks(&parts, &request)
+    });
+    answer.await.map_err(internal)?
+}
+
+/// The answer of a getBlocks.
+fn read_blocks(parts: &ControllerParts, request: &ServerRequest) -> Result<Vec<u8>, ServerRefusal> {
     let asked = get_blocks_decode_request(&request.payload).map_err(invalid)?;
     let limit = (asked.block_limit.filter(|&limit| limit != 0)).unwrap_or(DEFAULT_BLOCK_LIMIT);
     let limit = limit.min(DEFAULT_BLOCK_LIMIT);
