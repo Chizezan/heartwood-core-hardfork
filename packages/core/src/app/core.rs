@@ -135,6 +135,23 @@ mod tests {
         assert!(refused.contains("does not hold"), "{refused}");
     }
 
+    /// An address of the key file that is none is named with the file, and is not called a file of
+    /// another release.
+    #[test]
+    fn a_wrong_address_of_the_key_file_is_named_before_the_relay_starts() {
+        let held = Address::from_bytes([1; 32]).to_text(Hrp::Tice);
+        let (tree, relay) = core("core-wrong-address", &held);
+        let file = config_forger::path(&tree.config());
+        let wrong = held.replacen("tice1", "tice1q", 1);
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace(&held, &wrong)).unwrap();
+        let refused = check_forger(&relay, None).unwrap_err().to_string();
+        assert_eq!(
+            refused,
+            format!("validators.json lists {wrong:?}, which is not an address of this network")
+        );
+    }
+
     /// A signing record that does not read is refused by the checks made before the relay and its
     /// API start, and not by the core's forger once they are up.
     #[test]

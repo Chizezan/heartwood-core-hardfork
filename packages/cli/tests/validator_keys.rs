@@ -306,6 +306,39 @@ fn a_file_of_another_format_is_not_changed_and_a_missing_file_is_named() {
     assert!(message(absent).contains("validators.json does not exist"));
 }
 
+/// Every name that is not read is told, at each level of the file, and no value of one; the file is
+/// read as before.
+#[test]
+fn the_names_a_key_file_may_not_hold_are_told_with_their_place() {
+    let dir = dir("unknown-names");
+    v::write(&dir, &[flags(1), flags(2)], false).unwrap();
+    add_next_consensus_seed(&dir, &address(2), None).unwrap();
+    assert_eq!(v::unknown_names(&dir).unwrap(), [""; 0]);
+    let mut file = read(&dir);
+    file["comment"] = "a value".into();
+    file["validators"][0]["pendingConsensu"] = file["validators"][0]["consensus"].clone();
+    file["validators"][1]["pendingConsensus"]["keyID"] = "a value".into();
+    fs::write(v::path(&dir), file.to_string()).unwrap();
+    let (one, two) = (address(1), address(2));
+    assert_eq!(
+        v::unknown_names(&dir).unwrap(),
+        [
+            r#"validators.json: the name "comment" is not known and is not read"#.to_owned(),
+            format!(
+                r#"validators.json: the name "pendingConsensu" of the validator "{one}" is not known and is not read"#
+            ),
+            format!(
+                r#"validators.json: the name "keyID" in pendingConsensus of the validator "{two}" is not known and is not read"#
+            ),
+        ]
+    );
+    let loaded = v::load(&dir).unwrap();
+    assert_eq!(
+        (loaded[0].pending.is_some(), loaded[1].pending.is_some()),
+        (false, true)
+    );
+}
+
 /// A parser keeps the last of two values, and a command that writes the file back would drop the
 /// first: the file is refused, with the name and without a value.
 #[test]

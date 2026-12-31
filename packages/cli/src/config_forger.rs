@@ -146,16 +146,16 @@ pub fn describe_for_start(
             hex::encode(&expected.0),
         )))
     })?;
-    // The forger refuses a validator listed twice, under either prefix.
+    // The forger refuses an address that is none, and a validator listed twice, under either prefix.
     let mut seen: Vec<Address> = Vec::new();
     for ValidatorShown { address, .. } in &validators {
-        let account = account_of(address);
-        if account.is_some_and(|account| seen.contains(&account)) {
+        let account = account_of(address).ok_or_else(|| not_an_address(address))?;
+        if seen.contains(&account) {
             return Err(keys(format!(
                 "{FILE_NAME} lists the validator {address} twice"
             )));
         }
-        seen.extend(account);
+        seen.push(account);
     }
     Ok(validators)
 }
@@ -559,7 +559,7 @@ pub fn load(config_dir: &Path) -> Result<Vec<LoadedValidator>, ConfigError> {
     for entry in list {
         let text = entry.get("address").and_then(Value::as_str);
         let text = text.ok_or_else(invalid)?;
-        let address = account_of(text).ok_or_else(invalid)?;
+        let address = account_of(text).ok_or_else(|| not_an_address(text))?;
         let enacted = key(entry, "consensus")?
             .ok_or_else(|| keys(format!("the validator {text} has no consensus key")))?;
         loaded.push(LoadedValidator {
@@ -569,6 +569,43 @@ pub fn load(config_dir: &Path) -> Result<Vec<LoadedValidator>, ConfigError> {
         });
     }
     Ok(loaded)
+}
+
+/// The names of the key file in `config_dir` that the forger does not know, a line for each. They
+/// stop no start, but a mistyped `pendingConsensus` leaves the forger without that key. No value is
+/// told but the validator's address.
+pub fn unknown_names(config_dir: &Path) -> Result<Vec<String>, ConfigError> {
+    let document = open(&path(config_dir))?;
+    let mut unknown = Vec::new();
+    let mut look = |value: &Value, known: &[&str], of: &str| {
+        for name in value.as_object().into_iter().flat_map(Map::keys) {
+            if !known.contains(&name.as_str()) {
+                unknown.push(format!(
+                    "{FILE_NAME}: the name {name:?}{of} is not known and is not read"
+                ));
+            }
+        }
+    };
+    look(&document, &["format", "validators"], "");
+    let list = document.get("validators").and_then(Value::as_array);
+    for entry in list.into_iter().flatten() {
+        let address = entry.get("address").and_then(Value::as_str);
+        let of = format!(" of the validator {:?}", address.unwrap_or_default());
+        look(entry, &["address", "consensus", "pendingConsensus"], &of);
+        for slot in ["consensus", "pendingConsensus"] {
+            let key = entry.get(slot).unwrap_or(&Value::Null);
+            let of = format!(" in {slot}{of}");
+            look(key, &["seed", "keyId", "keystore"], &of);
+        }
+    }
+    Ok(unknown)
+}
+
+/// The refusal of the address `text` of the key file, which is none or another network's.
+pub fn not_an_address(text: &str) -> ConfigError {
+    keys(format!(
+        "{FILE_NAME} lists {text:?}, which is not an address of this network"
+    ))
 }
 
 fn invalid() -> ConfigError {

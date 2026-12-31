@@ -415,6 +415,7 @@ fn init_writes_five_validators_with_the_split_the_files_and_the_manifest() {
     let keys = bench.root.join("node3/config");
     let shown = config_forger::describe_for_start(&keys, "devnet", "node3").unwrap();
     assert_eq!(shown.len(), 11);
+    assert_eq!(config_forger::unknown_names(&keys).unwrap(), [""; 0]);
     // The node key is the first hosted validator's node seed, and the manifest names its id.
     let key = json_file(&bench, "node3/config/node-key.json");
     assert_eq!(key["format"], "heartwood-node-key/1");

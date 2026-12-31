@@ -188,6 +188,8 @@ fn the_chain_only_directory_holds_the_exceptions_file_and_the_node_s_loader_read
     // So do the checks before a forger's start.
     let shown = config_forger::describe_for_start(dir.path(), "devnet", "heartwood");
     assert_eq!(shown.expect("the key file loads").len(), 53);
+    let unknown = config_forger::unknown_names(dir.path());
+    assert_eq!(unknown.expect("the key file loads"), [""; 0]);
 }
 
 #[test]
