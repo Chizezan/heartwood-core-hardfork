@@ -24,7 +24,7 @@ The normalised form of `network.json` has the keys `name`, `chainId`, `hrp`, `ge
 absent), `epoch`, and `token`, `slip44` and `ports` when the file has them.
 
 **Order of refusals, both files.** The text is parsed as JSON and the top level must be an object, else
-`bad_json`. For `network.json`: the keys are then examined in the order they appear in the file, the first
+`bad_json`; a name given twice in one object is `bad_json` too, and the message holds the name. For `network.json`: the keys are then examined in the order they appear in the file, the first
 old name giving `renamed_key` (`networkByte`, `wif` and `pubKeyHash` count as old names, with the hint
 that there is no network byte) and the first other key not in the table giving `unknown_key`; then a
 missing `name`, `chainId`, `hrp` or `epoch` (in that order) gives `missing_key`; then the values are
@@ -247,7 +247,8 @@ directory.
 
 ## Package options of `app.json`
 
-`app.json` lists, for each role profile, the packages a process starts, each with an `options` object.
+`app.json` lists, for each role profile, the packages a process starts, each with an `options` object. A name
+given twice in one object of the file is refused.
 This section describes the options of five packages, `heartwood-api`, `heartwood-indexer`, `heartwood-logger`,
 `heartwood-p2p` and `heartwood-pool` (the logger and the peer-to-peer package: the options named below). Every
 option here is node-local: **none changes what makes a block or a transaction valid**, none enters a

@@ -270,6 +270,9 @@ network files is published with the
   <package> twice in its <profile> profile: keep one of the two entries`, and the doctor's
   `config.load` fails for it (`refused`). Before 0.2.3 the relay read the last of the two entries
   and the forger the first.
+- A name given twice in one object of a JSON file of this directory stops the start of each role that reads
+  the file (for `config.json`, the command), and the message names it. Before 0.2.4 the last one counted
+  and nothing was said, so look through a file you edited by hand before you update.
 - Only the first entry of `sources` in `peers.json` is read: a plain HTTP URL. An HTTPS entry in the
   list stops the relay at start. A path is not accepted as a source. What a source serves is an
   unauthenticated hint list: it travels over plain HTTP, so anyone on the path to it (or who controls
@@ -486,7 +489,10 @@ the first block of the round after the next one or two; [operations.md](spec/ope
 7.9 has the table). A key is either **sealed**, as above: the entry names an encrypted key file in the
 configuration directory and the id of the key it holds, with no secret in `validators.json`; or, on a
 development network only, **plain**: `{"seed": "<64 hex digits>", "keyId": ...}`. The file lists at most
-256 validators, and a key may be listed only once.
+256 validators, and a key may be listed only once. A validator is listed once too, and its `ice1` and `tice1`
+addresses are the same validator: the forger and the core name one that is there twice, or an address that
+is none, and do not start. A name in the file that is not known, such as a mistyped `pendingConsensus`, is a
+warning at the start and is not read.
 
 There is no second key kind: attestations are signed with the consensus keys, and there is no
 secp256k1 key anywhere in the node. The account key (the one that holds funds) is not in this file and
@@ -2634,9 +2640,14 @@ heartwood update --network testnet --reinstall             download, check and i
    stopped`, and the role runs on. The `heartwood-p2p` options of a relay's, core's or indexer's profile that
    stop its start end the update here in the same way (`... app.json: the heartwood-p2p option
    whitelist is not valid: ...: correct it, then run the update again: ...`), such as an address range
-   in `whitelist` or `blacklist`, which 0.2.1 ran with (section 15).
+   in `whitelist` or `blacklist`, which 0.2.1 ran with (section 15). It reads the role's other files
+   too, and refuses in the same way a name given twice in one object, a validator listed twice in
+   `validators.json` (forger and core), an indexer whose relay in `peers.json` is no single address, and
+   a milestone that changes `blockTime`. The text ends with `correct the file, then run the update
+   again: this release does not start the <role> with it; nothing was stopped`. A file that is missing
+   or cannot be read is left to the start.
    An update that restarts nothing (`--yes` alone, or `--no-restart`) asks none of this: correct
-   `app.json` first, or the role stays stopped at its next restart or crash.
+   the files first, or the role stays stopped at its next restart or crash.
    A forger or a relay with sealed keys needs a passphrase file in its recorded command line, or a
    `--passphrase-file` or `--relay-passphrase-file` given to `update`: a role that the update starts has no
    terminal to ask at. A node run with
