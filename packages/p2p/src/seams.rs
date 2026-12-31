@@ -209,9 +209,21 @@ pub trait PeerClient: Send + Sync {
     /// Terminate and forget the session to `ip` (the connector's disconnect).
     fn disconnect(&self, ip: IpAddr);
 
+    /// [`PeerClient::disconnect`] for the `failure` of a ping: one whose request got no answer
+    /// ([`PingError::Unanswered`]) ends the session the request was on and none made since.
+    fn disconnect_failed(&self, ip: IpAddr, _failure: &PingError) {
+        self.disconnect(ip);
+    }
+
     /// The reference's `peer.disconnect` event: terminate the session to `ip`, forget the peer and
     /// its postTransactions queue.
     fn remove_peer(&self, ip: IpAddr);
+
+    /// [`PeerClient::remove_peer`] for the `failure` of a ping, which ends the session that
+    /// [`PeerClient::disconnect_failed`] ends.
+    fn remove_failed(&self, ip: IpAddr, _failure: &PingError) {
+        self.remove_peer(ip);
+    }
 }
 
 /// The two requests the verifier makes, through the communicator.

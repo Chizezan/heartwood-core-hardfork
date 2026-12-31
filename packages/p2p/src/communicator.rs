@@ -154,6 +154,16 @@ struct Shared<T, S, R> {
 /// refusal when there is one.
 type Failure = (&'static str, Option<Violation>, Option<ReplyRefused>);
 
+/// Whether a request that failed with `error` got no answer: its connection did not open or ended,
+/// or its time ran out. An answer that is an error or a refused hello is one, and so is what no
+/// honest peer sends.
+fn no_answer(error: &SessionError) -> bool {
+    match error {
+        SessionError::Server { .. } | SessionError::HelloRefusedByPeer(_) => false,
+        other => Violation::of_session(other).is_none(),
+    }
+}
+
 /// The state a getStatus reply claims, and its attestation objects: the tip header must decode
 /// (header version 1, the layout of the block specification), and there are at most `seats`
 /// attestations, one for each validator the round seats.
@@ -272,19 +282,32 @@ where
         peer.with(|peer| peer.has_violation(now))
     }
 
+    /// [`Shared::ask`], for a caller that does not look at the failure.
+    async fn emit<D, V>(
+        &self,
+        peer: &SharedPeer,
+        request: ClientRequest,
+        within: (Duration, usize),
+        decode: impl FnOnce(&[u8]) -> Result<D, DecodeError>,
+        check: impl FnOnce(D) -> Result<V, ReplyRefused>,
+    ) -> Option<V> {
+        let answer = self.ask(peer, request, within, decode, check);
+        answer.await.ok()
+    }
+
     /// One request: the throttle, the codec, the session, the decode, the counter and latency,
-    /// the reply check. `None` after a failure, which is counted.
+    /// the reply check. After a failure, which is counted, the error a ping fails with.
     ///
     /// An amount beyond 128 bits fails at our decode; the reference decodes it, resets the
     /// counter and records the latency, and refuses it at its reply schema, so that order is kept.
-    async fn emit<D, V>(
+    async fn ask<D, V>(
         &self,
         peer: &SharedPeer,
         request: ClientRequest,
         (timeout, limit): (Duration, usize),
         decode: impl FnOnce(&[u8]) -> Result<D, DecodeError>,
         check: impl FnOnce(D) -> Result<V, ReplyRefused>,
-    ) -> Option<V> {
+    ) -> Result<V, PingError> {
         let (parts, ip, route) = (&self.parts, peer.ip(), request.route());
         while let Some(wait) = parts.rules.throttle(ip, route, Instant::now()) {
             sleep(wait).await;
@@ -302,6 +325,10 @@ where
             });
         };
         let (session, reply) = reply.await;
+        let failed = match &reply {
+            Err(error) if no_answer(error) => PingError::Unanswered(ip, session),
+            _ => PingError::StatusResponse(ip),
+        };
         let failure: Failure = match reply.map(|bytes| decode(&bytes)) {
             Err(error) => {
                 // The code of a reply hello this node refused stays on the peer's record.
@@ -328,13 +355,13 @@ where
             Ok(Ok(decoded)) => {
                 answered();
                 match check(decoded) {
-                    Ok(value) => return Some(value),
+                    Ok(value) => return Ok(value),
                     Err(refused) => (VALIDATION, Some(Violation::ReplySchema), Some(refused)),
                 }
             }
         };
         self.fail(peer, failure, route, session);
-        None
+        Err(failed)
     }
 
     /// The reference's `handleSocketError`, with the violation recorded first. The reference's
@@ -594,7 +621,7 @@ where
         }
         let seats = BlockParams::largest(parts.chain.milestones()).status_attestations();
         let status = shared
-            .emit(
+            .ask(
                 peer,
                 ClientRequest::GetStatus,
                 (timeout.min(SHORT), SMALL),
@@ -602,9 +629,7 @@ where
                 |reply| read_status(&reply, seats),
             )
             .await;
-        let Some((state, objects)) = status else {
-            return Err(PingError::StatusResponse(peer.ip()));
-        };
+        let (state, objects) = status?;
         // The chain, the genesis and the protocol are checked in the hello, when the connection
         // opens, not here.
         if deadline.remaining().is_err() {
@@ -823,8 +848,24 @@ where
         self.shared.parts.transport.disconnect(ip);
     }
 
+    fn disconnect_failed(&self, ip: IpAddr, failure: &PingError) {
+        match failure {
+            PingError::Unanswered(_, session) => {
+                self.shared.parts.transport.end_session(ip, *session);
+            }
+            _ => self.disconnect(ip),
+        }
+    }
+
     fn remove_peer(&self, ip: IpAddr) {
         self.shared.remove_peer(ip);
+    }
+
+    fn remove_failed(&self, ip: IpAddr, failure: &PingError) {
+        match failure {
+            PingError::Unanswered(_, session) => self.shared.remove_failed(ip, *session),
+            _ => self.shared.remove_peer(ip),
+        }
     }
 }
 

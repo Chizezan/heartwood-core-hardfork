@@ -245,7 +245,10 @@ where
             }
             parts.events.emit(Event::PeerAdded);
         } else {
-            parts.client.disconnect(ip);
+            match &pinged {
+                Err(Some(failure)) => parts.client.disconnect_failed(ip, failure),
+                _ => parts.client.disconnect(ip),
+            }
             parts.repository.keep_violations(&peer);
         }
         parts.repository.forget_pending(ip);
@@ -309,7 +312,7 @@ fn why_no_peer(peer: &SharedPeer, error: Option<&PingError>) -> String {
     let (refused, failure) = peer.with(|peer| (peer.hello_refused, peer.failure.clone()));
     match error {
         None | Some(PingError::PingTimeout { .. }) => "it was not checked in time".to_owned(),
-        Some(PingError::StatusResponse(_)) => match refused {
+        Some(PingError::StatusResponse(_) | PingError::Unanswered(..)) => match refused {
             Some(note) if note.by_peer => format!("it refused this node's hello: {}", note.code),
             Some(note) => format!("this node refused its hello: {}", note.code),
             None => failure.unwrap_or_else(|| "its status answer was refused".to_owned()),

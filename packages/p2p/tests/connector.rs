@@ -17,15 +17,17 @@ use heartwood_p2p::connector::{Connector, RECONNECT_PAUSE};
 use heartwood_p2p::diversity::Sampler;
 use heartwood_p2p::errors::SessionError;
 use heartwood_p2p::monitor::CleanseOptions;
-use heartwood_p2p::seams::{PeerClient, PeerTransport};
+use heartwood_p2p::seams::{PeerAcceptor, PeerClient, PeerTransport};
 use heartwood_p2p::testing::server::StubAnswer;
 use heartwood_p2p::testing::{MockPeer, Reply, Script, ServedChain};
 use heartwood_p2p::transport::{Dial, Stream};
 use heartwood_p2p::utils::rules::Rules;
 use heartwood_p2p::{
-    MonitorParts, NetworkMonitor, Peer, PeerProcessor, ProcessorParts, SharedPeer,
+    AcceptOptions, Communicator, MonitorParts, NetworkMonitor, Peer, PeerProcessor, PeerRepository,
+    ProcessorParts, SharedPeer,
 };
 use heartwood_p2p_wire::RouteId;
+use heartwood_p2p_wire::replies::PeerAddress;
 use heartwood_primitives::Address;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -479,20 +481,213 @@ async fn a_removal_ends_a_session_that_is_opening_and_errors_end_their_own() {
     assert!(connector.last_error(peer.ip()).is_none());
 }
 
+/// The checks of a peer whose failure ends its connection: the monitor's ping of its peers, its
+/// check of a claimed tip, and the ping of a candidate.
+const CHECKS: [&str; 3] = ["peers", "claim", "candidate"];
+
+/// A check whose request waits on a connection that ends fails a moment later than it: it is no
+/// reason to end the connection made meanwhile, which another request of the node uses. The peer
+/// is there all the time.
+#[tokio::test(start_paused = true)]
+async fn a_check_that_got_no_answer_does_not_end_the_connection_made_since() {
+    let mut late = Vec::new();
+    for check in CHECKS {
+        let bench = server_support::Bench::new().await;
+        let handlers = &bench.fakes.handlers;
+        let cut = Arc::new(Notify::new());
+        let node = Checking::over(slow_to_open(&bench, &cut));
+        assert_eq!(node.client.get_peers(&node.peer, true).await, Some(vec![]));
+        sleep(RECONNECT_PAUSE).await;
+        handlers.answer(RouteId::GetStatus, StubAnswer::After(LONG, Vec::new()));
+        let (client, peer) = (Arc::clone(&node.client), node.peer.clone());
+        let asked = tokio::spawn(async move {
+            while client.ping(&peer, LONG, false, true, false).await.is_err() {}
+        });
+        sleep(ms(50)).await;
+        let checked = node.start(check);
+        sleep(ms(2_000)).await;
+        assert_eq!(handlers.requests().len(), 3, "both wait on one connection");
+        let status = peer_fakes::status_of(&peer_fakes::block(10));
+        handlers.answer(RouteId::GetStatus, StubAnswer::Payload(status));
+        cut.notify_waiters();
+        let start = Instant::now();
+        let _ = tokio::time::timeout(LONG, asked).await;
+        if start.elapsed() > Duration::from_secs(1) {
+            late.push((check, start.elapsed()));
+        }
+        checked.await.unwrap();
+        assert!(!node.repository.has(node.peer.ip()), "it is forgotten");
+    }
+    assert_eq!(
+        late,
+        [],
+        "the check that failed, and when the peer answered"
+    );
+}
+
+/// A check whose request gets no answer in its time ends the connection the request was on.
+#[tokio::test(start_paused = true)]
+async fn a_check_that_got_no_answer_ends_its_own_connection() {
+    for check in CHECKS {
+        let bench = server_support::Bench::new().await;
+        let node = Checking::over(slow_to_open(&bench, &Arc::default()));
+        let silent = StubAnswer::After(LONG, Vec::new());
+        bench.fakes.handlers.answer(RouteId::GetStatus, silent);
+        let checked = node.start(check);
+        sleep(ms(1_000)).await;
+        assert_eq!(open(&bench), 1);
+        checked.await.unwrap();
+        sleep(ms(10)).await;
+        assert_eq!(open(&bench), 0, "{check}");
+        assert!(!node.repository.has(node.peer.ip()));
+    }
+}
+
+/// A check that fails for what the peer is, here its chain, ends whatever connection the peer has:
+/// also one made since the check's request, open already or just opening.
+#[tokio::test(start_paused = true)]
+async fn a_check_that_the_peer_failed_ends_the_connection_made_since() {
+    for check in CHECKS {
+        for cut_after in [500, 980] {
+            let bench = server_support::Bench::new().await;
+            let handlers = &bench.fakes.handlers;
+            let cut = Arc::new(Notify::new());
+            let node = Checking::over(slow_to_open(&bench, &cut));
+            assert_eq!(node.client.get_peers(&node.peer, true).await, Some(vec![]));
+            sleep(RECONNECT_PAUSE).await;
+            let status = peer_fakes::status_of(&peer_fakes::block(10));
+            handlers.answer(RouteId::GetStatus, StubAnswer::Payload(status));
+            handlers.answer(RouteId::GetPeers, StubAnswer::After(LONG, Vec::new()));
+            // The peer answers at once, and the check of its chain takes a second.
+            *node.verifier.full.lock().unwrap() = Ok(None);
+            *node.verifier.delay.lock().unwrap() = ms(1_000);
+            let start = Instant::now();
+            let checked = node.start(check);
+            sleep(ms(cut_after)).await;
+            cut.notify_waiters();
+            sleep(ms(1)).await;
+            assert_eq!(node.client.get_peers(&node.peer, true).await, None);
+            assert_eq!(start.elapsed(), ms(1_000), "{check}, {cut_after}");
+            checked.await.unwrap();
+            sleep(ms(100)).await;
+            assert_eq!(open(&bench), 0, "{check}, {cut_after}");
+            assert!(!node.repository.has(node.peer.ip()));
+        }
+    }
+}
+
+/// How many connections to `bench` are open.
+fn open(bench: &server_support::Bench) -> usize {
+    let events = bench.fakes.events.events();
+    events.iter().filter(|(_, _, open)| *open).count() * 2 - events.len()
+}
+
+type Client = Communicator<Connector, peer_fakes::Verifier, Rules>;
+type Acceptor = PeerProcessor<Client, Rules>;
+
+/// A node's client, its monitor and its acceptance, and the peer they check.
+struct Checking {
+    client: Arc<Client>,
+    monitor: Arc<NetworkMonitor<Client, Acceptor, Rules>>,
+    acceptor: Arc<Acceptor>,
+    repository: Arc<PeerRepository>,
+    verifier: Arc<peer_fakes::Verifier>,
+    peer: SharedPeer,
+}
+
+impl Checking {
+    fn over(connector: Connector) -> Checking {
+        let fixture = peer_fakes::Fixture::over(
+            connector,
+            Rules::new(100, 25),
+            peer_fakes::chain_at(10),
+            peer_fakes::options(),
+        );
+        // A public address, which the acceptance takes; every dial reaches the bench.
+        let peer = SharedPeer::new(Peer::new(IpAddr::from([11, 0, 0, 1]), 4002));
+        fixture.repository.set(peer.clone());
+        let client = Arc::new(fixture.communicator);
+        let acceptor = Arc::new(PeerProcessor::new(ProcessorParts {
+            client: Arc::clone(&client),
+            rules: Arc::clone(&fixture.rules),
+            repository: Arc::clone(&fixture.repository),
+            events: fixture.events.clone(),
+            options: Arc::clone(&fixture.options),
+            interfaces: Vec::new(),
+            clock: fixture.clock.clone(),
+        }));
+        let monitor = Arc::new(NetworkMonitor::new(MonitorParts {
+            client: Arc::clone(&client),
+            acceptor: Arc::clone(&acceptor),
+            rules: fixture.rules,
+            repository: Arc::clone(&fixture.repository),
+            chain: fixture.chain,
+            events: fixture.events,
+            options: fixture.options,
+            clock: fixture.clock,
+            sampler: Sampler::from_os().unwrap(),
+            runtime: tokio::runtime::Handle::current(),
+        }));
+        Checking {
+            client,
+            monitor,
+            acceptor,
+            repository: fixture.repository,
+            verifier: fixture.verifier,
+            peer,
+        }
+    }
+
+    /// Start the check named `check`, one of [`CHECKS`], in a task that ends with it.
+    fn start(&self, check: &str) -> JoinHandle<()> {
+        let (monitor, acceptor) = (Arc::clone(&self.monitor), Arc::clone(&self.acceptor));
+        let options = CleanseOptions {
+            force_ping: true,
+            ..CleanseOptions::default()
+        };
+        match check {
+            "peers" => tokio::spawn(async move { monitor.cleanse_peers(options).await }),
+            "claim" => {
+                let claimed = peer_fakes::block(10).id;
+                let check = monitor.claim_conflicts(self.peer.ip(), claimed);
+                check.expect("a check of the claim")
+            }
+            _ => {
+                self.repository.forget(self.peer.ip());
+                let candidate = PeerAddress {
+                    ip: self.peer.ip().to_string(),
+                    port: self.peer.port(),
+                };
+                let options = AcceptOptions {
+                    seed: true,
+                    dialled: true,
+                    ..AcceptOptions::default()
+                };
+                tokio::spawn(async move { acceptor.validate_and_accept(candidate, options).await })
+            }
+        }
+    }
+}
+
+/// A connector whose connections to `bench` take 50 ms to open and end when `cut` is notified.
+fn slow_to_open(bench: &server_support::Bench, cut: &Arc<Notify>) -> Connector {
+    let dial = cuttable(bench.dial(server_support::peer(9)), cut);
+    Connector::with_dial(Arc::new(move |address| {
+        let opening = dial(address);
+        Box::pin(async move {
+            sleep(ms(50)).await;
+            opening.await
+        })
+    }))
+}
+
 /// A communicator whose connections to `bench` take 50 ms to open and end when `cut` is notified,
 /// the peer it holds, and its connector.
 fn asking(
     bench: &server_support::Bench,
     cut: &Arc<Notify>,
 ) -> (Arc<impl PeerClient + use<>>, SharedPeer, Connector) {
-    let dial = cuttable(bench.dial(server_support::peer(9)), cut);
-    let connector = Connector::with_dial(Arc::new(move |address| {
-        let opening = dial(address);
-        Box::pin(async move {
-            sleep(ms(50)).await;
-            opening.await
-        })
-    }));
+    let connector = slow_to_open(bench, cut);
     let fixture = peer_fakes::Fixture::over(
         connector.clone(),
         Rules::new(100, 25),

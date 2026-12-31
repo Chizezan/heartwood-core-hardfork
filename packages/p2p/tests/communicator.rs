@@ -28,7 +28,7 @@ use heartwood_crypto::blocks::BlockId;
 use heartwood_kernel::Event;
 use heartwood_p2p::chain::{ChainBlock, TransactionId};
 use heartwood_p2p::communicator::BlocksRequest;
-use heartwood_p2p::errors::{DownloadError, PingError, VerificationStopped};
+use heartwood_p2p::errors::{DownloadError, PingError, ProtocolError, VerificationStopped};
 use heartwood_p2p::peer::FastVerification;
 use heartwood_p2p::seams::{PeerClient, VerifierLink};
 use heartwood_p2p::{ChainView, DownloadedBlock, P2pOptions, SessionError, Verification};
@@ -866,7 +866,10 @@ async fn a_ping_fails_as_the_client_names_it() {
     let ping = |timeout| client.ping(&peer, timeout, false, true, false);
     let five = Duration::from_secs(5);
     // No reply.
-    assert_eq!(ping(five).await, Err(PingError::StatusResponse(peer.ip())));
+    assert_eq!(
+        ping(five).await,
+        Err(PingError::Unanswered(peer.ip(), None))
+    );
     // The deadline passed while getStatus was answered.
     let status = status_of(&block(10));
     let slow = Answer::After(
@@ -895,6 +898,48 @@ async fn a_ping_fails_as_the_client_names_it() {
     // None of these set a state.
     assert_eq!(peer.snapshot().state, None);
     assert!(peer.snapshot().stale);
+}
+
+/// The failure of a ping tells a request that got no answer, whose connection alone it ends, from
+/// an answer the node refused. The log's words are the same for both.
+#[tokio::test(start_paused = true)]
+async fn a_ping_tells_no_answer_from_one_that_is_refused() {
+    use heartwood_p2p::handshake::HelloRefusal;
+    let broken = |error| Answer::Fail(SessionError::Protocol(error));
+    let server = SessionError::Server {
+        status: 503,
+        payload: "not now".to_owned(),
+    };
+    let refused = SessionError::HelloRefusedByPeer(HelloRefusal::IncompatibleProtocol);
+    for (answer, unanswered) in [
+        (Answer::Fail(SessionError::Timeout), true),
+        (Answer::Fail(SessionError::Disconnect), true),
+        (Answer::Fail(SessionError::Ws("refused".to_owned())), true),
+        (broken(ProtocolError::HeartbeatTimeout), true),
+        (broken(ProtocolError::LateResponse), true),
+        (broken(ProtocolError::PingFlood), true),
+        (broken(ProtocolError::TextFrame), false),
+        (broken(ProtocolError::Hello(HelloRefusal::ChainId)), false),
+        (Answer::Fail(refused), false),
+        (Answer::Fail(server), false),
+        (Answer::Fail(SessionError::NoPayload), false),
+        (Answer::Bytes(vec![0xff; 8]), false),
+    ] {
+        let fixture = Fixture::new();
+        let peer = stored(&fixture, 1);
+        let shown = format!("{answer:?}");
+        fixture.transport.answer(RouteId::GetStatus, answer);
+        let five = Duration::from_secs(5);
+        let ping = fixture.communicator.ping(&peer, five, false, true, false);
+        let failure = ping.await.unwrap_err();
+        let expected = match unanswered {
+            true => PingError::Unanswered(peer.ip(), None),
+            false => PingError::StatusResponse(peer.ip()),
+        };
+        assert_eq!(failure, expected, "{shown}");
+        let text = PingError::StatusResponse(peer.ip()).to_string();
+        assert_eq!(failure.to_string(), text);
+    }
 }
 
 #[tokio::test(start_paused = true)]

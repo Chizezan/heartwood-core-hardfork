@@ -881,7 +881,8 @@ where
     /// Ping the peers as `options` asks, as a race against the ping delay (2.5 s when fast,
     /// `verifyTimeout` otherwise): the cleanse returns when every ping has finished or the delay
     /// has passed, whichever is first, and each peer still pinging then gets an infraction; the
-    /// pings go on. A failed ping disconnects and forgets the peer (`peer.removed`).
+    /// pings go on. A failed ping disconnects and forgets the peer (`peer.removed`); one that got
+    /// no answer ends no connection made since ([`PeerClient::remove_failed`]).
     pub async fn cleanse_peers(&self, options: CleanseOptions) {
         let (mut peers, verify) = (self.all(), self.p.options.verify_timeout);
         let mut max = peers.len();
@@ -924,7 +925,7 @@ where
                         bump(&mut counts.failed);
                         bump(counts.errors.entry(failure.to_string()).or_default());
                         drop(counts);
-                        client.remove_peer(peer.ip());
+                        client.remove_failed(peer.ip(), &failure);
                         events.emit(Event::PeerRemoved);
                     }
                 });
@@ -1963,8 +1964,10 @@ where
                 let done = monitor.p.clock.now_ms();
                 monitor.state(|s| insert_bounded(&mut s.checked, (ip, claimed), done, FORCED_KEPT));
             }
-            if pinged.as_ref().is_err_and(|failure| !failure.keeps_peer()) {
-                monitor.p.client.remove_peer(peer.ip());
+            if let Err(failure) = pinged.as_ref()
+                && !failure.keeps_peer()
+            {
+                monitor.p.client.remove_failed(peer.ip(), failure);
                 monitor.p.events.emit(Event::PeerRemoved);
             }
         }))
