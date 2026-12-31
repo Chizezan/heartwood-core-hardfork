@@ -1283,7 +1283,8 @@ CHECKS=(
     # does not list the seats once each (#310) beside the seat warning (#293) and the tip-round attestation; together it
     # measures 5,561, nothing trimmed.
     # heartwood-forger goes from 5,600 to 5,650 for the link of each key to every listed relay; it measures 5,638.
-    "heartwood-forger:packages/forger/src !packages/forger/src/malicious.rs:5650"
+    # And to 5,770 for a relay that answers wrongly or too slowly; it measures 5,763.
+    "heartwood-forger:packages/forger/src !packages/forger/src/malicious.rs:5770"
     "heartwood-forger loop and relay client:packages/forger/src/forger_service.rs packages/forger/src/client.rs packages/forger/src/deadlines.rs:"
     "heartwood-forger forging, keys, record and attester:packages/forger/src/signing_record.rs packages/forger/src/attestation.rs:"
     "heartwood-forger malicious mode (malicious feature only; listed apart):packages/forger/src/malicious.rs:"

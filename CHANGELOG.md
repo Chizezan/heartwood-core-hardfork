@@ -103,6 +103,8 @@
 - When the doctor prints a command, its text report ends with the `--token` and `--network` to add. The advice says to stop a role started by hand before it is started again, not to start a forger whose validators forge on another machine, and what to do when a restart still runs the old version (#386).
 - The doctor's `peers.height` no longer warns a healthy relay of a fork of its own: it allows for peers' heights that are up to 150 seconds old. Before, it allowed for 60 (#390).
 - The doctor no longer fails for an indexer that was switched off while the relay of the same instance runs. `--role indexer` still reports it (#395).
+- A forger now takes its next relay in the same slot when it cannot sign on what the first one answers. Before, it stayed with the first relay and left its slots empty.
+- A forger with more than one relay no longer stays with a relay that answers too slowly for a block to be made. It says so in the log, once for each slot lost, uses another relay that is ready, and comes back when the first one is quick again.
 
 ## v0.2.3-testnet.1
 
