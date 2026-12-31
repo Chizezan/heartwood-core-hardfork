@@ -693,19 +693,36 @@ fn unit_home(scope: Scope) -> Result<String, String> {
         })
 }
 
-/// The processes of this user whose program is the file at `target` (each process's
-/// `/proc/<pid>/exe`; another user's cannot be read, nor can a node's that holds keys and is not
-/// dumpable, and neither is listed: the roles of a token not restarted are named apart).
+/// The processes of this user whose program is the file at `target`: each process's
+/// `/proc/<pid>/exe`, or, where that cannot be read (a node that holds keys is not dumpable), the
+/// full path it was started by, its links resolved, which names the file though the process may run
+/// one that stood there before. Another user's process, and a node started by a name alone, are not
+/// listed.
 pub fn users_of(target: &Path) -> Vec<u32> {
     let Ok(entries) = fs::read_dir("/proc") else {
         return Vec::new();
     };
     let mut pids: Vec<u32> = entries
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|pid| fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == target))
+        .filter(|pid| match fs::read_link(format!("/proc/{pid}/exe")) {
+            Ok(exe) => exe == target,
+            Err(_) => {
+                let started = process_table::started_as(*pid).map(fs::canonicalize);
+                started.is_some_and(|path| path.is_ok_and(|path| path == target)) && own(*pid)
+            }
+        })
         .collect();
     pids.sort_unstable();
     pids
+}
+
+/// Whether the process `pid` is of the user this one runs as: the second number of `Uid:` in its
+/// `status`, which stays readable for a process that is not dumpable.
+fn own(pid: u32) -> bool {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let ids = status.lines().find_map(|line| line.strip_prefix("Uid:"));
+    let user = ids.and_then(|ids| ids.split_whitespace().nth(1)?.parse().ok());
+    user == Some(nix::unistd::geteuid().as_raw())
 }
 
 /// An instant, taken when the binary is replaced.

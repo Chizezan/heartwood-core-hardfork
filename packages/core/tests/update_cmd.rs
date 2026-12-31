@@ -2444,6 +2444,47 @@ fn no_restart_leaves_the_relay_on_the_old_binary_and_a_rollback_restarts_it_on_t
     assert_ne!(home.pid("relay"), pid);
 }
 
+/// The nodes of another token that run the same file go on with the old one, and the update names
+/// them, though a node hides its `/proc/<pid>/exe`: one under a supervisor, and one run in the
+/// foreground through a link. A process of another file is not named.
+#[test]
+fn an_update_names_the_nodes_of_another_token_that_go_on_with_the_old_file() {
+    let mut home = Home::new("other-tokens-nodes");
+    home.good_release();
+    let pass = home.sealed_node_key_of("east");
+    home.start_of("relay", "east", &pass);
+    let link = home.dir.join("link");
+    std::os::unix::fs::symlink(home.bin(), &link).unwrap();
+    let net = ["--network", "testnet"];
+    let west = [&["relay", "run", "--token", "west"][..], &net].concat();
+    let north = [&["relay", "run", "--token", "north"][..], &net].concat();
+    for token in ["west", "north"] {
+        // A start makes the folder of the locks.
+        let run = home.dir.join("data").join(token).join("testnet/run");
+        let mut made = fs::DirBuilder::new();
+        made.recursive(true).mode(0o700).create(run).unwrap();
+    }
+    for mut run in [home.command_of(&link, &west), home.built(&north)] {
+        home.children
+            .push(run.stdout(Stdio::null()).spawn().unwrap());
+    }
+    let pid = |token: &str| {
+        let found = (0..200).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            home.row("relay", token)["pid"].as_u64()
+        });
+        found.unwrap().to_string()
+    };
+    let (east, west, north) = (pid("east"), pid("west"), pid("north"));
+    let stdout = ok(&home.update(&["--yes", "--no-restart"]));
+    let said = "also uses this binary, not restarted: pid ";
+    let line = stdout.lines().find_map(|line| line.strip_prefix(said));
+    let named: Vec<&str> = line.unwrap_or_default().split(", ").collect();
+    for (node, there) in [(&east, true), (&west, true), (&north, false)] {
+        assert_eq!(named.contains(&node.as_str()), there, "{node}: {stdout}");
+    }
+}
+
 /// A release's binary that says it is `release` (no features) and otherwise is the built binary:
 /// what it runs is a node of the test build, as a real release's node is.
 fn wrapper(release: &str) -> String {
