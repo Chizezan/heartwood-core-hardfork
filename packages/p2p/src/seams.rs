@@ -17,7 +17,7 @@
 use std::cmp::Ordering;
 use std::future::Future;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use heartwood_crypto::Params;
@@ -105,15 +105,16 @@ pub trait PeerTransport: Send + Sync {
     ) -> impl Future<Output = Result<Vec<u8>, SessionError>> + Send;
 
     /// [`PeerTransport::emit`], and the number of the session the request was on: none when it was
-    /// on none, or when the transport numbers none.
+    /// on none, or when the transport numbers none. Requests to other peers may share the payload.
     fn emit_on(
         &self,
         peer: &SharedPeer,
         route: RouteId,
-        payload: Vec<u8>,
+        payload: Arc<Vec<u8>>,
         timeout: Duration,
         max_payload: usize,
     ) -> impl Future<Output = (Option<u64>, Result<Vec<u8>, SessionError>)> + Send {
+        let payload = Arc::unwrap_or_clone(payload);
         let answer = self.emit(peer, route, payload, timeout, max_payload);
         async { (None, answer.await) }
     }
@@ -193,6 +194,17 @@ pub trait PeerClient: Send + Sync {
 
     /// postBlock; a height in the reply becomes the peer's height.
     fn post_block(&self, peer: &SharedPeer, block: &ChainBlock) -> impl Future<Output = ()> + Send;
+
+    /// [`PeerClient::post_block`] of a block that is posted to other peers too: the first to need
+    /// the encoded request puts it in `request`, and all send that one.
+    fn post_shared_block(
+        &self,
+        peer: &SharedPeer,
+        block: &ChainBlock,
+        _request: &OnceLock<Arc<Vec<u8>>>,
+    ) -> impl Future<Output = ()> + Send {
+        self.post_block(peer, block)
+    }
 
     /// Queue a postTransactions of `transactions` on the peer's own queue, whose requests are
     /// spaced by the postTransactions rate limit.

@@ -302,7 +302,7 @@ impl PeerTransport for Connector {
         timeout: Duration,
         max_payload: usize,
     ) -> Result<Vec<u8>, SessionError> {
-        let answer = self.emit_on(peer, route, payload, timeout, max_payload);
+        let answer = self.emit_on(peer, route, Arc::new(payload), timeout, max_payload);
         answer.await.1
     }
 
@@ -310,7 +310,7 @@ impl PeerTransport for Connector {
         &self,
         peer: &SharedPeer,
         route: RouteId,
-        payload: Vec<u8>,
+        payload: Arc<Vec<u8>>,
         timeout: Duration,
         max_payload: usize,
     ) -> (Option<u64>, Result<Vec<u8>, SessionError>) {
@@ -323,7 +323,7 @@ impl PeerTransport for Connector {
         let session = self.connect(peer.address(), dial, &mut on).await;
         let opened = session.is_ok();
         let answer = match session {
-            Ok(session) => session.request(route, payload, timeout, max_payload).await,
+            Ok(session) => (session.request_shared(route, payload, timeout, max_payload)).await,
             Err(error) => Err(error),
         };
         let failure = answer.as_ref().err().map(|error| {

@@ -226,6 +226,19 @@ impl Session {
         timeout: Duration,
         max_payload: usize,
     ) -> Result<Vec<u8>, SessionError> {
+        let payload = Arc::new(payload);
+        (self.request_shared(route, payload, timeout, max_payload)).await
+    }
+
+    /// [`Session::request`] with a payload that other sessions may send too: none makes a copy of
+    /// it whole.
+    pub async fn request_shared(
+        &self,
+        route: RouteId,
+        payload: Arc<Vec<u8>>,
+        timeout: Duration,
+        max_payload: usize,
+    ) -> Result<Vec<u8>, SessionError> {
         let (reply, answer) = oneshot::channel();
         let request = Request {
             route,
@@ -259,7 +272,7 @@ type Reply<T> = oneshot::Sender<Result<T, SessionError>>;
 #[derive(Debug)]
 struct Request {
     route: RouteId,
-    payload: Vec<u8>,
+    payload: Arc<Vec<u8>>,
     timeout: Duration,
     max_payload: usize,
     reply: Reply<Vec<u8>>,
@@ -442,7 +455,11 @@ impl Actor {
         };
         let id = self.track(Some(request.reply), limit);
         self.relimit();
-        self.write(&Message::request(id, request.route, request.payload));
+        // The payload is the end of a nes frame: it follows the frame written without one.
+        let head = Message::request(id, request.route, Vec::new()).encode();
+        if let (Link::Open(_, writer, _), Ok(head)) = (&self.link, head) {
+            writer.message(head, request.payload);
+        }
     }
 
     fn terminate(&mut self, error: Option<SessionError>) {

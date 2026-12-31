@@ -32,7 +32,7 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -1722,8 +1722,10 @@ where
         peers.retain(|peer| !self.p.client.pauses(peer.ip()));
         let (height, count) = (grouped(at.into()), plural("peer", peers.len()));
         info!("Broadcasting block {height} to {count} :satellite_antenna:");
-        let client = &self.p.client;
-        join_all(peers.iter().map(|peer| client.post_block(peer, block))).await;
+        // Encoded once for all: a copy for each peer would be held until the slowest has it.
+        let (client, request) = (&self.p.client, OnceLock::new());
+        let post = |peer| client.post_shared_block(peer, block, &request);
+        join_all(peers.iter().map(post)).await;
     }
 
     /// Broadcast `transactions` to every peer, in batches of [`crate::options::POST_BATCH`],

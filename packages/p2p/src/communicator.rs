@@ -33,7 +33,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use heartwood_crypto::Params;
@@ -304,15 +304,28 @@ where
         &self,
         peer: &SharedPeer,
         request: ClientRequest,
+        within: (Duration, usize),
+        decode: impl FnOnce(&[u8]) -> Result<D, DecodeError>,
+        check: impl FnOnce(D) -> Result<V, ReplyRefused>,
+    ) -> Result<V, PingError> {
+        let encode = || Arc::new(self.parts.rules.encode_request(&request, &self.headers));
+        (self.ask_encoded(peer, (request.route(), encode), within, decode, check)).await
+    }
+
+    /// [`Shared::ask`] of a route with the payload that `encode` gives, once the throttle lets it.
+    async fn ask_encoded<D, V>(
+        &self,
+        peer: &SharedPeer,
+        (route, encode): (RouteId, impl FnOnce() -> Arc<Vec<u8>>),
         (timeout, limit): (Duration, usize),
         decode: impl FnOnce(&[u8]) -> Result<D, DecodeError>,
         check: impl FnOnce(D) -> Result<V, ReplyRefused>,
     ) -> Result<V, PingError> {
-        let (parts, ip, route) = (&self.parts, peer.ip(), request.route());
+        let (parts, ip) = (&self.parts, peer.ip());
         while let Some(wait) = parts.rules.throttle(ip, route, Instant::now()) {
             sleep(wait).await;
         }
-        let payload = parts.rules.encode_request(&request, &self.headers);
+        let payload = encode();
         parts.transport.forget_error(ip);
         let started = Instant::now();
         let reply = (parts.transport).emit_on(peer, route, payload, timeout, limit);
@@ -785,19 +798,37 @@ where
     }
 
     async fn post_block(&self, peer: &SharedPeer, block: &ChainBlock) {
+        (self.post_shared_block(peer, block, &OnceLock::new())).await;
+    }
+
+    async fn post_shared_block(
+        &self,
+        peer: &SharedPeer,
+        block: &ChainBlock,
+        request: &OnceLock<Arc<Vec<u8>>>,
+    ) {
         let shared = &self.shared;
         let posted = Some(block.header.height);
-        let block = block.bytes.clone();
         let rules = &shared.parts.rules;
+        let encode = || {
+            let block = block.bytes.clone();
+            let request = ClientRequest::PostBlock { block };
+            let mut payload = rules.encode_request(&request, &shared.headers);
+            payload.shrink_to_fit();
+            Arc::new(payload)
+        };
         let height = shared
-            .emit(
+            .ask_encoded(
                 peer,
-                ClientRequest::PostBlock { block },
+                (RouteId::PostBlock, || {
+                    Arc::clone(request.get_or_init(encode))
+                }),
                 (LONG, SMALL),
                 blocks::post_block_decode_response,
                 |reply| rules.check_post_block(&reply),
             )
-            .await;
+            .await
+            .ok();
         // The reference writes the reply's height into the peer's state, where the median, the
         // chunk count and the sources' order read it, with no check: any peer that was posted a
         // block could name any height. Here it is a hint of its own, no higher than the block after
