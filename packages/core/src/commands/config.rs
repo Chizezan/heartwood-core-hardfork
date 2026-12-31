@@ -204,9 +204,8 @@ fn forced_write_refusal(config_dir: &std::path::Path, addresses: &[String]) -> C
     let mut dropped = Vec::new();
     let shown = v2::describe(config_dir);
     for shown in shown.as_deref().unwrap_or_default() {
-        let kept = addresses
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(&shown.address));
+        let kept = v2::account_of(&shown.address)
+            .is_some_and(|listed| addresses.iter().any(|a| v2::account_of(a) == Some(listed)));
         match (&shown.enacted, kept) {
             (_, false) => dropped.push(format!("the validator {}", shown.address)),
             (Some((id, _)), true) => dropped.push(format!(
@@ -442,6 +441,34 @@ mod tests {
             );
             assert!(!config.join("validators.json").exists());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A validator that this command names under the other prefix is no dropped one.
+    #[test]
+    fn a_write_that_needs_force_compares_the_validators_and_not_their_prefixes() {
+        let dir = dir("force-prefix");
+        let config = dir.join("config");
+        forger(&flags(&[1, 2], vec![]), &config, "devnet").unwrap();
+        let address = |n: u8, hrp| heartwood_primitives::Address::from_bytes([n; 32]).to_text(hrp);
+        let again = Forger {
+            address: vec![address(1, heartwood_primitives::Hrp::Ice)],
+            ..Forger::default()
+        };
+        let refused = forger(&again, &config, "devnet").unwrap_err().to_string();
+        let listed = |n| address(n, heartwood_primitives::Hrp::Tice);
+        assert!(
+            !refused.contains(&format!("the validator {}", listed(1))),
+            "{refused}"
+        );
+        assert!(
+            refused.contains(&format!("of {} (unless", listed(1))),
+            "{refused}"
+        );
+        assert!(
+            refused.contains(&format!("the validator {}", listed(2))),
+            "{refused}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -118,7 +118,7 @@ pub fn describe_for_start(
     network: &str,
     token: &str,
 ) -> Result<Vec<ValidatorShown>, ConfigError> {
-    describe_with(config_dir, |address, slot, name, expected| {
+    let validators = describe_with(config_dir, |address, slot, name, expected| {
         let actual = sealed(config_dir, name)?;
         if actual == expected {
             return Ok(());
@@ -144,7 +144,19 @@ pub fn describe_for_start(
             hex::encode(&actual.0),
             hex::encode(&expected.0),
         )))
-    })
+    })?;
+    // The forger refuses a validator listed twice, under either prefix.
+    let mut seen: Vec<Address> = Vec::new();
+    for ValidatorShown { address, .. } in &validators {
+        let account = account_of(address);
+        if account.is_some_and(|account| seen.contains(&account)) {
+            return Err(keys(format!(
+                "{FILE_NAME} lists the validator {address} twice"
+            )));
+        }
+        seen.extend(account);
+    }
+    Ok(validators)
 }
 
 fn sealed_consensus_entry(name: &str, id: &KeyId) -> Value {
@@ -186,14 +198,15 @@ pub fn write_for(
     }
     // Every path out of this function drops the document, which overwrites the secrets in it.
     let mut document = Wiped(json!({"format": FORMAT, "validators": []}));
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: Vec<Address> = Vec::new();
     // The forger's loader refuses a key held twice: so does the command, before it writes.
     let mut ids: Vec<KeyId> = Vec::new();
     for flags in validators {
         let given = (flags.address.as_deref())
             .ok_or_else(|| keys("every validator needs its address (--address)"))?;
         let address = address_text(given)?;
-        if seen.contains(&address) {
+        let account = account_of(&address);
+        if account.is_some_and(|account| seen.contains(&account)) {
             return Err(keys(format!("the validator {address} is listed twice")));
         }
         if flags.consensus_seed.is_some() && flags.consensus_keystore.is_some() {
@@ -229,7 +242,7 @@ pub fn write_for(
         if let Some(list) = document.get_mut("validators").and_then(Value::as_array_mut) {
             list.push(entry);
         }
-        seen.push(address);
+        seen.extend(account);
     }
     // A forced write replaces a file that `--next-consensus-seed` and `--promote-consensus-seed`
     // read and write back: it takes their lock, or one of them could write the old file over it.
@@ -545,10 +558,7 @@ pub fn load(config_dir: &Path) -> Result<Vec<LoadedValidator>, ConfigError> {
     for entry in list {
         let text = entry.get("address").and_then(Value::as_str);
         let text = text.ok_or_else(invalid)?;
-        let address = [Hrp::Ice, Hrp::Tice]
-            .into_iter()
-            .find_map(|hrp| Address::parse(text, hrp).ok())
-            .ok_or_else(invalid)?;
+        let address = account_of(text).ok_or_else(invalid)?;
         let enacted = key(entry, "consensus")?
             .ok_or_else(|| keys(format!("the validator {text} has no consensus key")))?;
         loaded.push(LoadedValidator {
@@ -628,15 +638,16 @@ fn open(file: &Path) -> Result<Wiped, ConfigError> {
     Ok(document)
 }
 
-/// The entry of the validator at `address` in `document`.
+/// The entry of the validator at `address` in `document`, whichever prefix each is written with.
 fn validator_of<'a>(
     document: &'a mut Value,
     address: &str,
 ) -> Result<&'a mut Map<String, Value>, ConfigError> {
     let list = document.get_mut("validators").and_then(Value::as_array_mut);
+    let account = account_of(address);
+    let listed = |entry: &Value| account_of(entry.get("address")?.as_str()?);
     let found = list.and_then(|list| {
-        (list.iter_mut())
-            .find(|entry| entry.get("address").and_then(Value::as_str) == Some(address))
+        (list.iter_mut()).find(|entry| account.is_some() && listed(entry) == account)
     });
     found
         .and_then(Value::as_object_mut)
@@ -666,6 +677,14 @@ fn json_document(text: &str) -> Option<Value> {
     }
     wipe(&mut value);
     None
+}
+
+/// The account of the address `text`, of either prefix (`ice` or `tice`): two texts of one account
+/// name one validator.
+pub fn account_of(text: &str) -> Option<Address> {
+    [Hrp::Ice, Hrp::Tice]
+        .into_iter()
+        .find_map(|hrp| Address::parse(text, hrp).ok())
 }
 
 /// The canonical text of the address `text`, which must be a Bech32m address of one of the two

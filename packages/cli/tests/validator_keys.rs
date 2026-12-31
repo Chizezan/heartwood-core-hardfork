@@ -143,6 +143,42 @@ fn an_address_is_bech32m_text_of_either_prefix_and_is_stored_as_the_canonical_te
     assert!(!other.exists());
 }
 
+/// The prefix is how an address is written: the forger's loader compares the 32 bytes.
+#[test]
+fn one_validator_under_either_prefix_is_one_validator() {
+    let dir = dir("either-prefix");
+    let other = Address::from_bytes([1; 32]).to_text(Hrp::Ice);
+    let as_ice = ValidatorFlags {
+        address: Some(other.clone()),
+        ..ValidatorFlags::default()
+    };
+    for twice in [[flags(1), as_ice.clone()], [as_ice.clone(), flags(1)]] {
+        let given = twice[1].address.clone().unwrap();
+        let error = message(v::write(&dir, &twice, false).unwrap_err());
+        assert!(
+            error.contains(&format!("the validator {given} is listed twice")),
+            "{error}"
+        );
+        assert!(!v::path(&dir).exists());
+    }
+    // The commands on a listed validator find it, and leave its address as the file has it.
+    v::write(&dir, &[flags(1), flags(2)], false).unwrap();
+    let id = add_next_consensus_seed(&dir, &other, None).unwrap();
+    let again = message(add_next_consensus_seed(&dir, &other, None).unwrap_err());
+    assert!(again.contains("pending consensus seed already"), "{again}");
+    assert_eq!(promote_pending_consensus_seed(&dir, &other).unwrap(), id);
+    let mut file = read(&dir);
+    assert_eq!(file["validators"][0]["address"], address(1).as_str());
+    // A file that lists one under both prefixes is refused before the forger is started.
+    file["validators"][1]["address"] = other.clone().into();
+    fs::write(v::path(&dir), file.to_string()).unwrap();
+    let error = message(v::describe_for_start(&dir, "devnet", "heartwood").unwrap_err());
+    assert!(
+        error.contains(&format!("the validator {other} twice")),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_file_is_never_replaced_without_force_or_written_through_a_link() {
     let dir = dir("force");
