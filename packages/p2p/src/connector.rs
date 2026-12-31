@@ -129,14 +129,21 @@ impl Connector {
         timeout: Duration,
         max_payload: usize,
     ) -> Result<Vec<u8>, SessionError> {
-        let session = self.connect(address, &self.dial).await?;
+        let session = self.connect(address, &self.dial, &mut None).await?;
         session.request(route, payload, timeout, max_payload).await
     }
 
     /// The IP's session, created and connected when there is none. A session being created is
     /// returned as it is, so a request made before it has connected fails at once, as the
-    /// reference's does; one that has ended is replaced by a new one.
-    async fn connect(&self, address: SocketAddr, dial: &Dial) -> Result<Session, SessionError> {
+    /// reference's does; one that has ended is replaced by a new one. `on` becomes the number of
+    /// the session, also when it does not connect, but of none that another request still opens:
+    /// a request on that one is not sent.
+    async fn connect(
+        &self,
+        address: SocketAddr,
+        dial: &Dial,
+        on: &mut Option<u64>,
+    ) -> Result<Session, SessionError> {
         let ip = address.ip();
         let mut cached = lock(&self.shared.sessions).get(&ip).cloned();
         let over = cached.take_if(|(_, session)| session.current() && session.ended());
@@ -145,6 +152,7 @@ impl Connector {
         }
         if let Some((serial, session)) = cached {
             if session.current() {
+                *on = (!session.opening()).then_some(serial);
                 return Ok(session);
             }
             // Reconnect to exchange the current protocols and the refusal code.
@@ -160,7 +168,8 @@ impl Connector {
         }
         let (session, connected) = {
             let mut sessions = lock(&self.shared.sessions);
-            if let Some((_, session)) = sessions.get(&ip) {
+            if let Some((serial, session)) = sessions.get(&ip) {
+                *on = (!session.opening()).then_some(*serial);
                 return Ok(session.clone());
             }
             let serial = self.shared.serial.fetch_add(1, Ordering::Relaxed);
@@ -175,6 +184,7 @@ impl Connector {
             let (session, connected) =
                 Session::connect_hello(address, self.options, hello, hook, dial.clone());
             sessions.insert(ip, (serial, session.clone()));
+            *on = Some(serial);
             lock(&self.shared.created).insert(ip, Instant::now());
             (session, connected)
         };
@@ -292,12 +302,25 @@ impl PeerTransport for Connector {
         timeout: Duration,
         max_payload: usize,
     ) -> Result<Vec<u8>, SessionError> {
+        let answer = self.emit_on(peer, route, payload, timeout, max_payload);
+        answer.await.1
+    }
+
+    async fn emit_on(
+        &self,
+        peer: &SharedPeer,
+        route: RouteId,
+        payload: Vec<u8>,
+        timeout: Duration,
+        max_payload: usize,
+    ) -> (Option<u64>, Result<Vec<u8>, SessionError>) {
+        let mut on = None;
         let dial = if peer.callback {
             &self.callback
         } else {
             &self.dial
         };
-        let session = self.connect(peer.address(), dial).await;
+        let session = self.connect(peer.address(), dial, &mut on).await;
         let opened = session.is_ok();
         let answer = match session {
             Ok(session) => session.request(route, payload, timeout, max_payload).await,
@@ -308,11 +331,18 @@ impl PeerTransport for Connector {
             dial.unwrap_or_else(|| reason(error, opened))
         });
         peer.with(|peer| peer.failure = failure);
-        answer
+        (on, answer)
     }
 
     fn disconnect(&self, ip: IpAddr) {
         Connector::disconnect(self, ip);
+    }
+
+    fn end_session(&self, ip: IpAddr, session: Option<u64>) {
+        if session.is_some() {
+            self.shared.remove(ip, session, None);
+        }
+        Connector::forget_error(self, ip);
     }
 
     fn set_error(&self, ip: IpAddr, name: &'static str) {

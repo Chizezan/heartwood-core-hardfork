@@ -104,8 +104,29 @@ pub trait PeerTransport: Send + Sync {
         max_payload: usize,
     ) -> impl Future<Output = Result<Vec<u8>, SessionError>> + Send;
 
+    /// [`PeerTransport::emit`], and the number of the session the request was on: none when it was
+    /// on none, or when the transport numbers none.
+    fn emit_on(
+        &self,
+        peer: &SharedPeer,
+        route: RouteId,
+        payload: Vec<u8>,
+        timeout: Duration,
+        max_payload: usize,
+    ) -> impl Future<Output = (Option<u64>, Result<Vec<u8>, SessionError>)> + Send {
+        let answer = self.emit(peer, route, payload, timeout, max_payload);
+        async { (None, answer.await) }
+    }
+
     /// Terminate and forget the session to `ip`, if there is one.
     fn disconnect(&self, ip: IpAddr);
+
+    /// Terminate and forget the session to `ip` that [`PeerTransport::emit_on`] numbered `session`,
+    /// for an error of a request on it: one made since then stays. A transport that numbers none
+    /// ends whatever session there is.
+    fn end_session(&self, ip: IpAddr, _session: Option<u64>) {
+        self.disconnect(ip);
+    }
 
     /// Record `name`, the JavaScript class of the last error, for `ip`.
     fn set_error(&self, ip: IpAddr, name: &'static str);

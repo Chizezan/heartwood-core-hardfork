@@ -85,6 +85,9 @@ pub struct Session {
     /// Whether the session has ended for good, as the session's task last set it.
     #[cfg(feature = "node")]
     ended: Arc<AtomicBool>,
+    /// Whether the first attempt to connect has ended, well or not.
+    #[cfg(feature = "node")]
+    tried: Arc<AtomicBool>,
     /// What the first dial that failed failed with.
     #[cfg(feature = "node")]
     failure: Arc<OnceLock<String>>,
@@ -129,11 +132,13 @@ impl Session {
         let (caller, answer) = oneshot::channel();
         let ready = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(AtomicBool::new(false));
+        let tried = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(OnceLock::new());
         let hello = hello.map(Arc::new);
         let mut actor = Actor {
             ready: Readiness(ready.clone()),
             ended: ended.clone(),
+            tried: tried.clone(),
             failure: failure.clone(),
             hello: hello.clone(),
             max_payload: options.max_payload,
@@ -165,6 +170,8 @@ impl Session {
                 #[cfg(feature = "node")]
                 ended,
                 #[cfg(feature = "node")]
+                tried,
+                #[cfg(feature = "node")]
                 failure,
                 #[cfg(feature = "node")]
                 hello,
@@ -184,6 +191,12 @@ impl Session {
     #[cfg(feature = "node")]
     pub(crate) fn ended(&self) -> bool {
         self.ended.load(Ordering::Acquire)
+    }
+
+    /// Whether the session still makes its first connection: a request on it fails at once, unsent.
+    #[cfg(feature = "node")]
+    pub(crate) fn opening(&self) -> bool {
+        !self.tried.load(Ordering::Acquire)
     }
 
     /// What the first dial that failed failed with, as the TCP connection, the TLS handshake or the
@@ -319,6 +332,7 @@ impl Drop for Readiness {
 struct Actor {
     ready: Readiness,
     ended: Arc<AtomicBool>,
+    tried: Arc<AtomicBool>,
     failure: Arc<OnceLock<String>>,
     /// What the first frame carries and how the reply is judged, if the session has a hello.
     hello: Option<Arc<HelloExchange>>,
@@ -725,6 +739,7 @@ impl Actor {
     /// later error goes to the error hook, and then a reconnect follows if one is left.
     fn finalise(&mut self, error: Option<SessionError>) {
         if let Some(caller) = self.caller.take() {
+            self.tried.store(true, Ordering::Release);
             let _ = caller.send(error.map_or(Ok(()), Err));
         } else if let Some(error) = error {
             (self.on_error)(error);

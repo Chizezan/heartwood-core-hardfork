@@ -17,7 +17,7 @@ use heartwood_p2p::connector::{Connector, RECONNECT_PAUSE};
 use heartwood_p2p::diversity::Sampler;
 use heartwood_p2p::errors::SessionError;
 use heartwood_p2p::monitor::CleanseOptions;
-use heartwood_p2p::seams::PeerTransport;
+use heartwood_p2p::seams::{PeerClient, PeerTransport};
 use heartwood_p2p::testing::server::StubAnswer;
 use heartwood_p2p::testing::{MockPeer, Reply, Script, ServedChain};
 use heartwood_p2p::transport::{Dial, Stream};
@@ -362,6 +362,146 @@ async fn nothing_waits_out_the_pause_of_a_peer_that_is_gone() {
         }
     }
     assert_eq!(slow, [], "what waited, with how many gone and there");
+}
+
+/// Requests that wait on a connection which ends fail a moment later than it: their errors are no
+/// reason to end the connection made meanwhile, and nor are those of the requests that find it
+/// still opening. The peer is there all the time.
+#[tokio::test(start_paused = true)]
+async fn errors_of_an_ended_session_do_not_end_the_one_made_after_it() {
+    let mut late = Vec::new();
+    let status = StubAnswer::Payload(peer_fakes::status_of(&peer_fakes::block(10)));
+    // How long after its error each request is made again: one at once, or all a little later.
+    for again in [[0, 500, 500, 500], [60; 4]] {
+        let bench = server_support::Bench::new().await;
+        let handlers = &bench.fakes.handlers;
+        let cut = Arc::new(Notify::new());
+        let (client, peer, _) = asking(&bench, &cut);
+        handlers.answer(RouteId::GetStatus, status.clone());
+        let ping = client.ping(&peer, LONG, false, true, false);
+        assert!(ping.await.is_ok_and(|state| state.is_some()));
+        sleep(RECONNECT_PAUSE).await;
+        handlers.answer(RouteId::GetStatus, StubAnswer::After(LONG, Vec::new()));
+        let asked = again.map(|again| {
+            let (client, peer) = (Arc::clone(&client), peer.clone());
+            tokio::spawn(async move {
+                while client.ping(&peer, LONG, false, true, false).await.is_err() {
+                    sleep(ms(again)).await;
+                }
+            })
+        });
+        sleep(ms(2_000)).await;
+        assert_eq!(handlers.requests().len(), 5, "all wait on one connection");
+        handlers.answer(RouteId::GetStatus, status.clone());
+        cut.notify_waiters();
+        let start = Instant::now();
+        for asked in asked {
+            let _ = tokio::time::timeout(LONG, asked).await;
+        }
+        let opened = (bench.fakes.events.events().iter())
+            .filter(|(_, _, open)| *open)
+            .count();
+        if start.elapsed() > Duration::from_secs(1) || opened != 2 {
+            late.push((again, start.elapsed(), opened));
+        }
+    }
+    assert_eq!(late, [], "asked again after, answered after, connections");
+}
+
+/// A request that finds a session still waiting for its hello is not sent and fails at once: it
+/// was not on that session, which goes on opening.
+#[tokio::test(start_paused = true)]
+async fn requests_that_find_a_session_still_opening_do_not_end_it() {
+    let (gate, wait) = tokio::sync::watch::channel(false);
+    let a = MockPeer::answering_with_held_hello(
+        SocketAddr::new(ip(1), 0),
+        Arc::new(|_, _| Reply::Payload(Vec::new())),
+        vec![],
+        wait,
+    )
+    .await
+    .unwrap();
+    let hello = Arc::new(|_| {
+        Some(heartwood_p2p::handshake::HelloExchange {
+            send: vec![1],
+            check: Arc::new(|_| Ok(())),
+            current: Arc::new(|| true),
+        })
+    });
+    let fixture = peer_fakes::Fixture::over(
+        Connector::over(MockPeer::dial(&[&a]), hello),
+        Rules::new(100, 25),
+        peer_fakes::chain_at(10),
+        peer_fakes::options(),
+    );
+    let client = Arc::new(fixture.communicator);
+    let peer = SharedPeer::new(Peer::new(a.address().ip(), a.address().port()));
+    let first = (Arc::clone(&client), peer.clone());
+    let first = tokio::spawn(async move { first.0.get_peers(&first.1, true).await });
+    sleep(ms(50)).await;
+    assert_eq!(a.connections(), 1);
+    for _ in 0..3 {
+        assert_eq!(client.get_peers(&peer, true).await, None);
+    }
+    gate.send(true).unwrap();
+    assert_eq!(first.await.unwrap(), Some(Vec::new()));
+    assert_eq!((a.connections(), a.requests().len()), (1, 1));
+}
+
+/// A peer that is removed loses its connection whatever its state, also one that is just opening;
+/// and the errors of a connection's own requests end it.
+#[tokio::test(start_paused = true)]
+async fn a_removal_ends_a_session_that_is_opening_and_errors_end_their_own() {
+    let bench = server_support::Bench::new().await;
+    let handlers = &bench.fakes.handlers;
+    let (client, peer, connector) = asking(&bench, &Arc::default());
+    let start = Instant::now();
+    let opening = (Arc::clone(&client), peer.clone());
+    let opening = tokio::spawn(async move { opening.0.get_peers(&opening.1, true).await });
+    sleep(ms(10)).await;
+    client.remove_peer(peer.ip());
+    assert_eq!(opening.await.unwrap(), None);
+    assert_eq!(start.elapsed(), ms(10), "it does not open any more");
+    sleep(RECONNECT_PAUSE).await;
+    assert!(handlers.requests().is_empty());
+    // Three requests that get no answer in their 5 s.
+    assert_eq!(client.get_peers(&peer, true).await, Some(Vec::new()));
+    handlers.answer(RouteId::GetPeers, StubAnswer::After(LONG, Vec::new()));
+    let open = || {
+        let events = bench.fakes.events.events();
+        events.iter().filter(|(_, _, open)| *open).count() * 2 - events.len()
+    };
+    for left in [1, 1, 0] {
+        assert_eq!(client.get_peers(&peer, true).await, None);
+        sleep(ms(10)).await;
+        assert_eq!(open(), left);
+    }
+    assert!(connector.last_error(peer.ip()).is_none());
+}
+
+/// A communicator whose connections to `bench` take 50 ms to open and end when `cut` is notified,
+/// the peer it holds, and its connector.
+fn asking(
+    bench: &server_support::Bench,
+    cut: &Arc<Notify>,
+) -> (Arc<impl PeerClient + use<>>, SharedPeer, Connector) {
+    let dial = cuttable(bench.dial(server_support::peer(9)), cut);
+    let connector = Connector::with_dial(Arc::new(move |address| {
+        let opening = dial(address);
+        Box::pin(async move {
+            sleep(ms(50)).await;
+            opening.await
+        })
+    }));
+    let fixture = peer_fakes::Fixture::over(
+        connector.clone(),
+        Rules::new(100, 25),
+        peer_fakes::chain_at(10),
+        peer_fakes::options(),
+    );
+    let peer = peer_fakes::peer(1);
+    fixture.repository.set(peer.clone());
+    (Arc::new(fixture.communicator), peer, connector)
 }
 
 /// `dial`, and the moment of each time it was used.

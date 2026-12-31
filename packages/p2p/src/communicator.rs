@@ -292,7 +292,7 @@ where
         let payload = parts.rules.encode_request(&request, &self.headers);
         parts.transport.forget_error(ip);
         let started = Instant::now();
-        let reply = parts.transport.emit(peer, route, payload, timeout, limit);
+        let reply = (parts.transport).emit_on(peer, route, payload, timeout, limit);
         let answered = || {
             let latency = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
             peer.with(|peer| {
@@ -301,7 +301,8 @@ where
                 peer.hello_refused = None;
             });
         };
-        let failure: Failure = match reply.await.map(|bytes| decode(&bytes)) {
+        let (session, reply) = reply.await;
+        let failure: Failure = match reply.map(|bytes| decode(&bytes)) {
             Err(error) => {
                 // The code of a reply hello this node refused stays on the peer's record.
                 if let SessionError::Protocol(ProtocolError::Hello(refusal)) = &error {
@@ -332,13 +333,20 @@ where
                 }
             }
         };
-        self.fail(peer, failure, route);
+        self.fail(peer, failure, route, session);
         None
     }
 
     /// The reference's `handleSocketError`, with the violation recorded first. The reference's
-    /// getBlocks and getUnconfirmedTransactions disconnect no peer for the error's class.
-    fn fail(&self, peer: &SharedPeer, (class, violation, refused): Failure, route: RouteId) {
+    /// getBlocks and getUnconfirmedTransactions disconnect no peer for the error's class. The
+    /// request was on `session`: a session made since does not end for its error.
+    fn fail(
+        &self,
+        peer: &SharedPeer,
+        (class, violation, refused): Failure,
+        route: RouteId,
+        session: Option<u64>,
+    ) {
         let ip = peer.ip();
         self.parts.transport.set_error(ip, class);
         if let Some(violation) = violation {
@@ -349,7 +357,7 @@ where
             peer.sequential_errors
         });
         if errors >= self.parts.options.max_peer_sequential_errors {
-            self.remove_peer(ip);
+            self.remove_failed(ip, session);
         }
         if let Some(refused) = refused {
             heartwood_kernel::debug!(
@@ -362,7 +370,7 @@ where
                 RouteId::GetBlocks | RouteId::GetUnconfirmedTransactions
             )
         {
-            self.remove_peer(ip);
+            self.remove_failed(ip, session);
         }
     }
 
@@ -372,6 +380,18 @@ where
     fn remove_peer(&self, ip: IpAddr) {
         self.parts.events.emit(Event::PeerDisconnect);
         self.parts.transport.disconnect(ip);
+        self.forget(ip);
+    }
+
+    /// [`Shared::remove_peer`] for the error of a request, which ends the session numbered
+    /// `session` and no other.
+    fn remove_failed(&self, ip: IpAddr, session: Option<u64>) {
+        self.parts.events.emit(Event::PeerDisconnect);
+        self.parts.transport.end_session(ip, session);
+        self.forget(ip);
+    }
+
+    fn forget(&self, ip: IpAddr) {
         self.parts.repository.forget(ip);
         let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         queues.remove(&ip);
