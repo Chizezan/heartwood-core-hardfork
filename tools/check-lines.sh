@@ -680,7 +680,8 @@ CHECKS=(
     # nothing trimmed.
     # heartwood-pool goes from 2,950 to 3,100 for the bound on the failed swap offers of one peer at a tip and the
     # refusals kept for the exact bytes they were given for: it measures 3,068, nothing trimmed.
-    "heartwood-pool:packages/pool/src:3100"
+    # From there to 3,150 for the same bounds for each client of the API; it measures 3,123.
+    "heartwood-pool:packages/pool/src:3150"
     # heartwood-finality is new (the tally, its undo, the expected prevoted height, the contradiction predicate and the comparison of two branches, the threshold and
     # the seated-set lookup trait at the root); the plan's whole crate is 3,200 (later groups add the evidence, the set change, the stall rule and the proof);
     # the share built here is estimated at 1,210 and gets 1,250.
