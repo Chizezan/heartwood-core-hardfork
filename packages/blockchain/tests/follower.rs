@@ -2017,6 +2017,48 @@ fn a_peer_of_slow_pages_that_lead_to_no_tip_holds_the_follower_for_half_of_the_t
     }
 }
 
+/// The wait for a page of a peer whose pages of the minute are used counts once in how long the
+/// peer is left alone, also when the request after it is lost.
+#[test]
+fn a_wait_for_the_page_budget_counts_once() {
+    let mut fixture = Fixture::new("branch-wait-once");
+    fixture.chunk_blocks = 2;
+    let (ours, states) = fixture.chain(12);
+    let mut theirs = ours[..3].to_vec();
+    theirs.extend(fixture.branch_later(&states[3], 11, 20));
+    fixture.clock_after(theirs.last().unwrap());
+    let node = holding(&fixture, &ours);
+    let peers = Peers::new(100, theirs.clone());
+    *peers.claims.lock().unwrap() = vec![claim_of(&theirs[..13], 4, 1)];
+    *peers.branch.lock().unwrap() = theirs.clone();
+    *peers.slow_pages.lock().unwrap() = vec![(ip(1), Duration::from_millis(300))];
+    // The page after the wait.
+    *peers.lost_page.lock().unwrap() = Some((ip(1), 8));
+    let wait = Duration::from_secs(2);
+    let theirs_tip = peer_block(theirs.last().unwrap(), ip(1)).id;
+    runtime().block_on(async {
+        until("our chain", || node.handle().status().unwrap().height == 13).await;
+        let (task, handle, _hands) = follow(&fixture, &node, &peers, Vec::new());
+        until("the second page", || peers.pages_of(ip(1)) == 2).await;
+        *peers.budget_used.lock().unwrap() = vec![(ip(1), wait)];
+        until("the wait", || peers.pages_of(ip(1)) == 3).await;
+        peers.budget_used.lock().unwrap().clear();
+        until("the lost page", || peers.pages_of(ip(1)) == 4).await;
+        *peers.claims.lock().unwrap() = vec![claim_of(&theirs, 4, 1)];
+        until("their tip", || {
+            node.handle().status().unwrap().id == theirs_tip
+        })
+        .await;
+        let [held, _, left] = peers.held_and_left(ip(1), 4)[0];
+        println!("{held:?} held with the wait, {left:?} left alone");
+        assert!(left >= wait, "left alone for {left:?} after {held:?}");
+        assert!(left < held * 5, "left alone for {left:?} after {held:?}");
+        handle.stop();
+        task.await.unwrap().unwrap();
+    });
+    node.stop().unwrap();
+}
+
 /// A peer that loses one request after many good pages is left alone for about the time those
 /// took, not for many times it: the only peer with the better branch is followed soon after, by
 /// the next tip it names.

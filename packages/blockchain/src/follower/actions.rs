@@ -558,8 +558,9 @@ impl<N: Network, H: Handoff> Follower<N, H> {
     /// A peer whose branch did not hold the tip it named is left alone for a while
     /// ([`Follower::leave_alone`]). A peer that has no page left is not waited for: a branch with
     /// no page yet is given up until then, and one with pages is parked and goes on then. The time
-    /// up to the last page judged valid counts once in how long a peer is left alone, as does all
-    /// of it when a block could not be judged yet; the rest counts [`ASIDE_TIMES`] times.
+    /// up to the last page judged valid counts once in how long a peer is left alone, as does a
+    /// wait for a page, and all of it when a block could not be judged yet; the rest counts
+    /// [`ASIDE_TIMES`] times.
     pub(super) async fn branch(&mut self) -> Result<Event, FollowerError> {
         let Some((claim, spent_before, mut judged)) = self.candidate.take() else {
             return Ok(Event::Quiet);
@@ -714,7 +715,8 @@ impl<N: Network, H: Handoff> Follower<N, H> {
         if let Some(wait) = wait_for {
             if common > claim.common || !spent_before.is_zero() {
                 // No other branch is fetched meanwhile, so the wait is time the branch takes.
-                let spent = spent.saturating_add(wait);
+                // It is the node's own limit, so it counts once like the pages before it.
+                let (spent, judged) = (spent.saturating_add(wait), judged.saturating_add(wait));
                 self.parked = Some((TipClaim { common, ..claim }, spent, judged, after(wait)));
             } else {
                 self.leave_alone(claim.peer, wait);
