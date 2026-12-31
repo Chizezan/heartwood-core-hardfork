@@ -7,7 +7,7 @@
 //! and the sources over a local HTTP listener.
 //!
 //! The blocks the fake client hands over carry a height and the peer they came from; the monitor
-//! reads nothing else of them, so they are built without a signature and nothing here verifies
+//! reads only their size besides, so they are built without a signature and nothing here verifies
 //! one. The monitor against the real communicator, connector and production servers is
 //! `client_sync.rs`.
 
@@ -41,8 +41,9 @@ use heartwood_p2p::{
     ProcessorParts,
 };
 use heartwood_p2p_wire::RouteId;
-use heartwood_p2p_wire::codecs::blocks::ListedBlock;
+use heartwood_p2p_wire::codecs::blocks::{ListedBlock, cut_to_limit};
 use heartwood_p2p_wire::errors::ReplyRefused;
+use heartwood_p2p_wire::limits::block_reply_limit;
 use heartwood_p2p_wire::messages::blocks::PostBlockResponse;
 use heartwood_p2p_wire::messages::peer::{GetCommonBlocksResponse, Peer as ListedPeer};
 use heartwood_p2p_wire::replies::{CommonBlock, DiscoveryCandidate, PeerAddress, UnconfirmedReply};
@@ -276,6 +277,11 @@ struct Answers {
     /// timeout (30 s when it has none) times out instead, answering nothing as the communicator
     /// does. A reply records its time on the peer, as the communicator does.
     delays: HashMap<IpAddr, Duration>,
+    /// The bytes of the block at a height, when they matter: a getBlocks reply is then cut at its
+    /// byte limit as the server cuts it.
+    sizes: Option<fn(u32) -> usize>,
+    /// How many blocks the getBlocks replies held.
+    served: usize,
 }
 
 struct Client {
@@ -387,7 +393,7 @@ impl PeerClient for Client {
             sleep(delay).await;
             peer.with(|p| p.latency = Some(u32::try_from(delay.as_millis()).unwrap()));
         }
-        let answers = self.answers();
+        let mut answers = self.answers();
         if answers.failing.contains(&(peer.ip(), request.from_height)) {
             return Err(DownloadError::NotChained {
                 height: request.from_height + 1,
@@ -397,9 +403,21 @@ impl PeerClient for Client {
         let last = top.min(request.from_height + request.block_limit);
         let late = u32::from(answers.late.contains(&peer.ip()));
         let heights = (request.from_height + 1 + late)..=last;
-        Ok(heights
+        let mut blocks: Vec<DownloadedBlock> = heights
             .map(|height| stub_block(height, peer.ip()))
-            .collect())
+            .collect();
+        if let Some(size) = answers.sizes {
+            let listed = blocks.iter().map(|block| ListedBlock {
+                block: vec![0; size(block.height())],
+            });
+            let sent = cut_to_limit(listed, block_reply_limit(0));
+            blocks.truncate(sent.len());
+            for (block, sent) in blocks.iter_mut().zip(sent) {
+                block.block.bytes = sent.block;
+            }
+        }
+        answers.served += blocks.len();
+        Ok(blocks)
     }
 
     async fn get_unconfirmed_transactions(
@@ -3305,6 +3323,71 @@ async fn the_reference_s_download_follows_a_caller_s_parallelism_above_10_and_a_
         .await;
     assert!(heights(&blocks).into_iter().eq(1..=10 * 400));
     assert_eq!(chunks(&node), 10);
+}
+
+/// Downloads one after another from block 0, as a node that catches up makes them: for each, the
+/// blocks taken, the blocks the peers sent for it, and the size of the next one's chunks.
+async fn taken_and_sent(net: &Net, downloads: usize) -> Vec<(usize, usize, u32)> {
+    let (mut from, mut seen) = (0, Vec::new());
+    for _ in 0..downloads {
+        let before = net.answers().served;
+        let blocks = download(net, from).await;
+        assert!(
+            heights(&blocks)
+                .into_iter()
+                .eq((from + 1..).take(blocks.len()))
+        );
+        from = blocks.last().map_or(from, DownloadedBlock::height);
+        let sent = net.answers().served - before;
+        seen.push((blocks.len(), sent, net.monitor.chunk_size()));
+    }
+    seen
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_s_next_chunks_are_no_larger_than_a_reply_of_the_blocks_that_came() {
+    // A reply holds 160 blocks of 130,000 bytes: the chunk above the first cut one is of no use,
+    // and the next chunks ask for as many as fit nine tenths of a reply.
+    let node = node_serving(2, 4_000);
+    node.answers().sizes = Some(|_| 130_000);
+    let seen = taken_and_sent(&node, 2).await;
+    assert_eq!(seen, [(160, 320, 144), (288, 288, 144)]);
+    // The reference's download asks for 400 whatever their size.
+    let reference = serving(2, 4_000);
+    reference.answers().sizes = Some(|_| 130_000);
+    let seen = taken_and_sent(&reference, 2).await;
+    assert_eq!(seen, [(160, 320, 400), (160, 320, 400)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_s_chunks_follow_the_size_of_the_blocks_between_one_and_the_policy_s_chunk() {
+    // Up to 448 large blocks, small ones after them: the chunks are whole again once those came.
+    let node = node_serving(2, 4_000);
+    node.answers().sizes = Some(|height| if height <= 448 { 130_000 } else { 1_000 });
+    let seen = taken_and_sent(&node, 4).await;
+    let expected = [(160, 560, 144), (288, 288, 144), (288, 288, 400)];
+    assert_eq!(seen, [&expected[..], &[(800, 800, 400)]].concat());
+    // Large blocks at the end of a download count, though most of it was small.
+    let node = node_serving(3, 4_000);
+    node.answers().sizes = Some(|height| if height <= 800 { 1_000 } else { 130_000 });
+    let seen = taken_and_sent(&node, 2).await;
+    assert_eq!(seen[1], (432, 432, 144));
+    // A block that fills a reply is asked for alone.
+    let node = node_serving(2, 4_000);
+    node.answers().sizes = Some(|_| 20_000_000);
+    let seen = taken_and_sent(&node, 2).await;
+    assert_eq!(seen, [(1, 2, 1), (2, 2, 1)]);
+    // Never more than the policy's own chunk.
+    let policy = DownloadPolicy {
+        chunk: 50,
+        ..DownloadPolicy::NODE
+    };
+    let sampler = Sampler::from_os().unwrap();
+    let node = net_by(P2pOptions::default(), sampler, false, 10, Some(policy));
+    node.add(1, Some(4_000));
+    node.answers().tops.insert(ip(1), 4_000);
+    node.answers().sizes = Some(|_| 1_000);
+    assert_eq!(taken_and_sent(&node, 2).await, [(50, 50, 50); 2]);
 }
 
 #[tokio::test(start_paused = true)]

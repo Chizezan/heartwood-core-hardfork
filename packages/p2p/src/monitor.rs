@@ -22,8 +22,9 @@
 //!   above a missing one. A node downloads by [`DownloadPolicy::NODE`] instead: peers by claimed
 //!   height, then by their recent replies, an adaptive deadline after which each chunk's next
 //!   peer is asked while the first runs on to its timeout, and a chunk above a failed one
-//!   stopping after its failed attempt; the same requests, timeouts, sizes, parallelism and
-//!   per-peer rate. While it catches up, a peer that had no block for it is asked after the others.
+//!   stopping after its failed attempt, chunks sized to fit a reply; the same requests, timeouts,
+//!   parallelism and per-peer rate. While it catches up, a peer that had no block for it is asked
+//!   after the others.
 //! - Broadcast: a block to every peer (after the rest of 500 ms from a peer's recent block ping),
 //!   transactions in batches through each peer's queue.
 
@@ -38,7 +39,7 @@ use futures_util::future::join_all;
 use heartwood_crypto::blocks::{BlockHeader, BlockId};
 use heartwood_kernel::{Clock, Event, debug, error, info, warning};
 use heartwood_p2p_wire::RouteId;
-use heartwood_p2p_wire::limits::DOWNLOAD_PARALLEL;
+use heartwood_p2p_wire::limits::{self, DOWNLOAD_PARALLEL};
 use heartwood_p2p_wire::replies::{DiscoveryCandidate as Candidate, PeerAddress};
 use indexmap::IndexMap;
 use tokio::sync::watch;
@@ -62,7 +63,7 @@ use crate::seeds;
 use crate::utils::{insert_bounded, is_valid_peer};
 use crate::view::{BlockPing, ChainView, PeerEvents};
 
-/// The chunk size of a download that follows one that returned blocks.
+/// The chunk size of a download that follows one that returned blocks; for a node, the largest.
 pub const DEFAULT_CHUNK_SIZE: u32 = 400;
 /// The ping delay of a fast cleanse.
 pub const FAST_PING: Duration = Duration::from_millis(2_500);
@@ -138,7 +139,8 @@ pub struct DownloadPolicy {
     /// The most chunks downloaded at once, besides the caller's own bound: none for the
     /// reference's (`usize::MAX`), 10 for a node's.
     pub parallel: usize,
-    /// The blocks a chunk asks for after a download that returned blocks (400).
+    /// The blocks a chunk asks for after a download that returned blocks (400); by a node's order,
+    /// the most: as many as fit a reply when the blocks that came were larger.
     pub chunk: u32,
     /// Each chunk's timeout.
     pub timeout: AdaptiveTimeout,
@@ -162,7 +164,8 @@ impl DownloadPolicy {
     /// their recent replies; a chunk's next peer is asked once its first has not answered in 4
     /// times its median reply (5 s to 30 s, never above the configured `getBlocksTimeout`), while
     /// that first request runs on; requests, their timeouts (the configured `getBlocksTimeout`,
-    /// whatever its value), sizes and the per-peer rate are the reference's.
+    /// whatever its value) and the per-peer rate are the reference's. A chunk asks for fewer blocks
+    /// when those that came last were too large for 400 of them to fit a reply.
     pub const NODE: DownloadPolicy = DownloadPolicy {
         parallel: DOWNLOAD_PARALLEL,
         chunk: DEFAULT_CHUNK_SIZE,
@@ -623,6 +626,25 @@ fn bump(count: &mut usize) {
 fn range_key(from: u64, to: Option<u64>) -> String {
     let to = to.map_or_else(|| "..".to_owned(), grouped);
     format!("[{}, {to}]", grouped(from))
+}
+
+/// How many blocks fit a getBlocks reply with a tenth of its byte limit kept free, by the mean size
+/// of the last of `blocks` that do, `most` of them at most: at least 1, at most `most` (itself at
+/// least 1). Smaller blocks before them do not count.
+fn fitting(blocks: &[DownloadedBlock], most: u32) -> u32 {
+    let room = (limits::block_reply_limit(0) / 10).saturating_mul(9);
+    let (mut count, mut bytes) = (0_usize, 0_usize);
+    let last = usize::try_from(most).unwrap_or(usize::MAX);
+    for block in blocks.iter().rev().take(last) {
+        let size = (block.block.bytes.len()).saturating_add(limits::ITEM_PREFIX_BYTES);
+        if count > 0 && bytes.saturating_add(size) > room {
+            break;
+        }
+        (count, bytes) = (count.saturating_add(1), bytes.saturating_add(size));
+    }
+    let fits = room.checked_div(bytes.div_ceil(count.max(1)));
+    let fits = fits.and_then(|fits| u32::try_from(fits).ok());
+    fits.unwrap_or(most).clamp(1, most)
 }
 
 impl<C, A, R> NetworkMonitor<C, A, R>
@@ -1134,7 +1156,8 @@ where
     ///
     /// `min(ceil((network height - from) / size) or 1, peers, max_parallel, the policy's
     /// parallel)` chunks of the current size (the policy's chunk, 400, or a tenth of the last size
-    /// after a download that returned nothing); chunk `i` is asked of peer `i` first (in the
+    /// after a download that returned nothing; by a node's order at most what fits a reply, by the
+    /// mean size of the last blocks that came); chunk `i` is asked of peer `i` first (in the
     /// repository's order, or in the policy's), then of the peers after the first chunks' peers in
     /// a sampled order (of every other peer when there are none). A cached chunk is used and
     /// removed; chunks above a missing one are cached. The last chunk may be empty. Each getBlocks
@@ -1253,7 +1276,11 @@ where
                 s.cache.set(key, blocks);
             }
             let (tenth, full) = (s.chunk_size.div_ceil(10), self.policy.chunk.max(1));
-            s.chunk_size = if downloaded.is_empty() { tenth } else { full };
+            s.chunk_size = match self.policy.order {
+                _ if downloaded.is_empty() => tenth,
+                PeerOrder::Reference => full,
+                PeerOrder::ByHeightThenLatency => fitting(&downloaded, full),
+            };
         });
         downloaded
     }
