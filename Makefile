@@ -325,7 +325,7 @@ licences: ## every crate's licence agrees with REUSE.toml; no Apache-2.0 crate d
 
 .PHONY: excluded
 excluded: ## the crates and tools that are not workspace members yet, with the milestone that brings each back
-	@printf '%s\n' $(EXCLUDED_UNTIL) | tr '=' ' ' | awk '{ printf "  %-18s returns at %s\n", $$1, $$2 }'
+	@$(if $(strip $(EXCLUDED_UNTIL)),printf '%s\n' $(EXCLUDED_UNTIL) | tr '=' ' ' | awk '{ printf "  %-18s returns at %s\n"$(comma) $$1$(comma) $$2 }',echo "  none")
 
 lines: ## code lines per crate against the review ceilings (tokei, test code excluded)
 	$(TOOLCHAIN) && tools/check-lines.sh
