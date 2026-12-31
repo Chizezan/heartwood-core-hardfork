@@ -215,6 +215,53 @@ async fn a_banned_subnet_is_refused_at_accept_time_before_any_signature() {
     );
 }
 
+/// The socket closed to make room for a new address bans neither the node id its handshake proved nor
+/// its IPv6 /64; one that ends by itself before a request bans both.
+#[tokio::test(start_paused = true)]
+async fn a_socket_closed_to_make_room_bans_neither_its_node_id_nor_its_ipv6_64() {
+    use heartwood_p2p::server::ban_hammer::SYNC_GRACE_MS;
+    start();
+    let server_id = identity(1);
+    let room_for_three = ServerOptions {
+        max_inbound_connections: 4,
+        reserved_inbound_connections: 1,
+        ..options()
+    };
+    let bench = bench_of(&server_id, room_for_three).await;
+    // Synced long ago: a socket that ends with no request made is banned otherwise.
+    let synced = Some(START_MS - SYNC_GRACE_MS);
+    bench.fakes.node.set_first_synced(synced);
+    let v6 = |block: u16, last: u16| IpAddr::from([0x2001, 0xdb8, 1, block, 0, 0, 0, last]);
+    let connect = async |ip: IpAddr, key: u8| {
+        let config = client_config(&identity(key));
+        session_over(memory_wss(&bench.server, ip, config)).await
+    };
+    let banned = |ip: IpAddr, key: u8| {
+        let id = identity(key).node_id().0;
+        let of_node = bench.server.node_ban_reason(id);
+        [bench.server.ban_reason(ip), of_node].map(|reason| reason.is_some())
+    };
+    // Two sockets of one /48 and one of another block: the newest of the /48 goes.
+    let first = connect(v6(1, 1), 2).await.expect("within the total");
+    let _second = connect(peer(2), 3).await.expect("within the total");
+    let _closed = connect(v6(2, 1), 4).await.expect("within the total");
+    let newcomer = connect(far(1), 5).await.expect("makes room");
+    sleep(ms(50)).await;
+    let events = bench.fakes.events.events();
+    let ended: Vec<IpAddr> = events.iter().filter(|e| !e.2).map(|e| e.1).collect();
+    assert_eq!(ended, [v6(2, 1)]);
+    assert_eq!(banned(v6(2, 1), 4), [false, false]);
+    // Two sockets end by themselves before a request, which bans, and leave room.
+    drop((first, newcomer));
+    sleep(ms(50)).await;
+    assert_eq!(banned(v6(1, 9), 2), [true, true]);
+    // A neighbour in the /64 of the closed socket is admitted, and the closed node itself.
+    let neighbour = connect(v6(2, 2), 6).await;
+    assert!(neighbour.expect("a neighbour").is_ready());
+    let again = connect(v6(2, 1), 4).await;
+    assert!(again.expect("the same node").is_ready());
+}
+
 #[tokio::test(start_paused = true)]
 async fn handshakes_under_way_hold_their_subnets_places_and_free_them_when_they_end() {
     start();
