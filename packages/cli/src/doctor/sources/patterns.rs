@@ -88,7 +88,7 @@ pub const TEMPLATES: &[Template] = &[
     t("DoubleForgingDetected", Relay, Warning, &["Detected double forging by ", ""], Some("⛓️"), "packages/blockchain/src/processor/unchained.rs"),
     t("AttestationSessionReplaced", Relay, Warning, &["A new attestation session from ", " replaces the session from ", ""], None, "packages/p2p/src/attestation_links.rs"),
     t("AttestationKeysRepeated", Relay, Warning, &["The attestation session from ", " declares ", " keys again; each copy counts as a validator on this node"], None, "packages/p2p/src/attestation_links.rs"),
-    t("StatusUnasked", Relay, Warning, &["No peer has asked this relay for its status for ", " minutes, so the attestations of its ", " linked validators reach no other node: other relays count them offline and refuse their revokes as validator_offline. Make the relay's P2P port reachable so that other nodes hold it as a peer, or list a reachable relay first in the forgers' relays, which also moves their block calls to it (docs/operating.md, section 15)"], None, "packages/p2p/src/status_server.rs"),
+    t("StatusUnasked", Relay, Warning, &["No peer has asked this relay for its status for ", " minutes, so the attestations of its ", " linked validators reach no other node: other relays count them offline and refuse their revokes as validator_offline. Make the relay's P2P port reachable so that other nodes hold it as a peer, or list a reachable relay ", " (docs/operating.md, section 15)"], None, "packages/p2p/src/status_server.rs"),
     t("StatusAskedAgain", Relay, Info, &["A peer asked this relay for its status again: attestations leave it again"], None, "packages/p2p/src/status_server.rs"),
     t("PoolBusy", Relay, Warning, &["The pool had no room for ", " post(s) and ", " request(s) of peers and ", " request(s) of the forger since the last such line"], None, "packages/core/src/app/services.rs"),
     t("BlockReceived", Relay, Info, &["Received new block forged by validator ", " (#", ") at height ", " with ", " reward on ", ""], Some("📦"), "packages/p2p/src/server/controllers/blocks.rs"),
@@ -327,6 +327,13 @@ const FAR_STATUS: &[&str] = &[
     "",
 ];
 
+/// Where the relay's warning that no peer asks for its status says to list another relay: in this
+/// release, and in those before it, whose logs are still read.
+const WHERE: [&str; 2] = [
+    "in the forgers' relays as well",
+    "first in the forgers' relays, which also moves their block calls to it",
+];
+
 /// The validators of a list (`a, b`) that pass the address or the name grammar.
 fn validators(text: &str) -> Vec<Id> {
     text.split(", ").filter_map(validator).collect()
@@ -446,7 +453,9 @@ fn build(kind: &str, c: &[&str]) -> Option<LineKind> {
         }
         "ForkDetected" => K::ForkDetected { height: n(1)? },
         "BranchSwitched" if n(0).is_some() => K::BranchSwitched,
-        "StatusUnasked" if n(0).is_some() && n(1).is_some() => K::StatusUnasked,
+        "StatusUnasked" if n(0).is_some() && n(1).is_some() && WHERE.contains(c.get(2)?) => {
+            K::StatusUnasked
+        }
         "RoundOffClock" if n(1).is_some() => K::RoundOffClock,
         "PeersRefreshedAfterFork" => K::PeersRefreshedAfterFork {
             peers: count(c.first()?)?,

@@ -1510,9 +1510,12 @@ fn the_installed_and_relay_advice_says_only_what_the_doctor_can_know() {
 
 /// A forger attests through every relay of its list that asks, so the advice for a relay that no
 /// other node holds as a peer says to list a reachable relay as well, which leaves the forger's
-/// block calls where they are. The relay's own warning says to list it first, which works too.
+/// block calls where they are. The relay's own warning says so too.
 #[test]
 fn the_advice_for_an_unreached_relay_says_to_list_a_reachable_relay_as_well() {
+    use heartwood_cli::Role;
+    use heartwood_cli::doctor::sources::logs::LineKind;
+    use heartwood_kernel::log::Level;
     let advice = "list a reachable relay in the forgers' relays as well: a forger attests through every relay of its list that asks, while its block calls stay on the first ready one";
     let docs = heartwood_cli::doctor::docs::docs().unwrap();
     let texts: Vec<(&str, &str)> = ["net.reachable", "quorum.attestation"]
@@ -1527,7 +1530,13 @@ fn the_advice_for_an_unreached_relay_says_to_list_a_reachable_relay_as_well() {
         assert!(text.contains(advice), "{id}: {text}");
     }
     let warning = doctor_cases::UNASKED;
-    assert!(warning.contains(
-        "list a reachable relay first in the forgers' relays, which also moves their block calls to it"
-    ));
+    assert!(warning.contains("list a reachable relay in the forgers' relays as well"));
+    // The words of the release before are still in the logs that it wrote.
+    for warning in [warning, doctor_cases::UNASKED_BEFORE] {
+        let kinds = doctor_cases::classified(Role::Relay, Level::Warning, &[warning]);
+        assert_eq!(kinds, [LineKind::StatusUnasked], "{warning}");
+    }
+    let odd = warning.replace("as well", "never");
+    let kinds = doctor_cases::classified(Role::Relay, Level::Warning, &[&odd]);
+    assert!(kinds.is_empty(), "{odd}");
 }

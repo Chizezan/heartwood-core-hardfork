@@ -50,7 +50,9 @@ pub const LINK_WARNINGS: [&str; 5] = [
 pub const LINK_REFUSED: &str = "The relay at 127.0.0.2:6002 refused the link of validator tice1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sfws6vj: validator_key_mismatch ‼️";
 
 /// The relay's warning that no peer has asked for its status, as the node writes it.
-pub const UNASKED: &str = "No peer has asked this relay for its status for 25 minutes, so the attestations of its 2 linked validators reach no other node: other relays count them offline and refuse their revokes as validator_offline. Make the relay's P2P port reachable so that other nodes hold it as a peer, or list a reachable relay first in the forgers' relays, which also moves their block calls to it (docs/operating.md, section 15)";
+pub const UNASKED: &str = "No peer has asked this relay for its status for 25 minutes, so the attestations of its 2 linked validators reach no other node: other relays count them offline and refuse their revokes as validator_offline. Make the relay's P2P port reachable so that other nodes hold it as a peer, or list a reachable relay in the forgers' relays as well (docs/operating.md, section 15)";
+/// The same warning as a relay of the release before writes it.
+pub const UNASKED_BEFORE: &str = "No peer has asked this relay for its status for 25 minutes, so the attestations of its 2 linked validators reach no other node: other relays count them offline and refuse their revokes as validator_offline. Make the relay's P2P port reachable so that other nodes hold it as a peer, or list a reachable relay first in the forgers' relays, which also moves their block calls to it (docs/operating.md, section 15)";
 /// The relay's line when a peer asks again, as the node writes it.
 pub const ASKED: &str = "A peer asked this relay for its status again: attestations leave it again";
 
