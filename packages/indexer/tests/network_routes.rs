@@ -305,10 +305,10 @@ async fn post(app: &axum::Router, path: &str, body: &Value) -> (StatusCode, Valu
     let response = app.clone().oneshot(request).await.expect("an answer");
     let (parts, body) = response.into_parts();
     let bytes = to_bytes(body, usize::MAX).await.expect("a body");
-    (
-        parts.status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    let answer = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let route = path.trim_start_matches("/api");
+    support::described::check(route, parts.status.as_u16(), &answer);
+    (parts.status, answer)
 }
 
 #[tokio::test]

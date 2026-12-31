@@ -181,10 +181,9 @@ async fn call_on(router: Router, path: &str, mut body: Value) -> (StatusCode, Va
     let response = router.oneshot(request).await.expect("an answer");
     let (parts, body) = response.into_parts();
     let bytes = to_bytes(body, usize::MAX).await.expect("a body");
-    (
-        parts.status,
-        serde_json::from_slice(&bytes).expect("a JSON answer"),
-    )
+    let answer = serde_json::from_slice(&bytes).expect("a JSON answer");
+    common::described::check(path, parts.status.as_u16(), &answer);
+    (parts.status, answer)
 }
 
 fn address_text(address: &Address) -> String {

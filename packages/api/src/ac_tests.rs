@@ -28,6 +28,9 @@ use crate::views::{
 use heartwood_pool::{BatchResult, Entry, VersionEntry};
 use heartwood_state::names::NameRecord;
 
+#[path = "../tests/common/described.rs"]
+mod described;
+
 const GOLD: [u8; 32] = [0xa9; 32];
 const SILVER: [u8; 32] = [0xb1; 32];
 
@@ -365,10 +368,51 @@ fn call(context: &ApiContext, path: &str, mut body: Value) -> Result<Value, ApiE
         spec,
         &fields,
         ClientKey::V4(std::net::Ipv4Addr::UNSPECIFIED),
-    ))?;
+    ))
+    .inspect_err(|error| described::check(path, error.code.entry().status, &error.body()))?;
     match reply.body {
-        Body::Json(value) => Ok(value),
+        Body::Json(value) => {
+            described::check(path, 200, &value);
+            Ok(value)
+        }
         Body::Text(text) => Ok(Value::from(text)),
+    }
+}
+
+/// The members of the answers of the asset release are the ones the document describes: none is
+/// missing there, and none is described that a full page does not carry.
+#[test]
+fn the_document_describes_the_members_of_the_answers_of_the_asset_release() {
+    let time = LockKind::TimeLock { unlock_slot: 100 };
+    let locks = vec![open_lock(0x32, time, 1, 1), open_lock(0x33, time, 1, 2)];
+    let context = context(true, true, locks);
+    let document = described::document();
+    let account = json!({ "address": address(1).to_text(Hrp::Tice) });
+    for (path, schema, body) in [
+        (
+            "/asset/exits",
+            "AssetExitsResponse",
+            json!({ "asset_id": "a9".repeat(32), "limit": 1 }),
+        ),
+        (
+            "/account/locks",
+            "AccountLocksResponse",
+            json!({ "account_identifier": account, "limit": 1 }),
+        ),
+        ("/asset/list", "AssetListResponse", json!({ "limit": 1 })),
+    ] {
+        let answer = call(&context, path, body).expect("answers");
+        let mut answered: Vec<&str> = answer
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut described =
+            described::members(&document, &document["components"]["schemas"][schema]);
+        answered.sort_unstable();
+        described.sort_unstable();
+        assert_eq!(described, answered, "{path}");
     }
 }
 
@@ -864,7 +908,7 @@ fn the_openapi_document_is_pinned() {
     let digest = heartwood_primitives::hash::sha256(text.as_bytes());
     assert_eq!(
         heartwood_primitives::hex::encode(&digest),
-        "3bea4c7643f3d36fbdee9668a709c0594f87b13d8163c3db62e0592ab9e63a35"
+        "9dc00fb7525c4d31b28ab62d8719650677520fa51edcce01308c43c6fa0d9514"
     );
 }
 

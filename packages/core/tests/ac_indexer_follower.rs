@@ -21,6 +21,8 @@
 
 #[path = "../../blockchain/tests/common/mod.rs"]
 mod common;
+#[path = "../../api/tests/common/described.rs"]
+mod described;
 #[path = "../../blockchain/tests/lifted/mod.rs"]
 mod lifted;
 
@@ -240,6 +242,7 @@ impl Following {
                 body: &bytes,
             },
         );
+        described::check(path, reply.status, &reply.body);
         assert_eq!(reply.status, 200, "{path} {body}: {}", reply.body);
         reply.body
     }
