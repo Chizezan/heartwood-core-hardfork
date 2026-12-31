@@ -112,6 +112,10 @@
 - A node no longer leaves a peer alone for ten times the time of its good pages when one request fails: that time counts once, so the only peer with a better branch is followed again soon.
 - A peer whose branch held a block the node could not judge yet is asked again after about the time the branch took, not after ten times that.
 - A peer whose last branch failed is asked for a branch after the other peers that name a better tip.
+- The pool now also bounds the failed signature checks of evidence that one client of the node's API sends, as it does for a peer: after four at a block, the client's next evidence is answered `view_unavailable` until the next block.
+- An address in `peers.json` that is written with leading zeros or as an IPv4 address inside an IPv6 one is now pinned to its `nodeId` and is the same seed as its plain form. An entry that is no single address, such as one with a prefix length, is named in a warning at the start, and an indexer whose only relay is such an entry does not start and says what to write.
+- An IPv6 address in brackets in `whitelist` or `blacklist` now matches the peer, and the glob of a host name, which matches no peer, is named in a warning.
+- A relay does not list a peer to others while the last key proven at its address is another than the one the peer was identified by, and it judges `hiddenPeers` by the same node id that the entry would carry.
 
 ## v0.2.3-testnet.1
 
