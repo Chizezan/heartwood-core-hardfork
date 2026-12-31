@@ -29,7 +29,8 @@ const DEFAULT_SLOT_MS: i64 = 8_000;
 /// `quorum.forging-allowed`.
 ///
 /// The forger writes the relay's refusal to let it forge at debug level only, one line a slot: at
-/// a higher file level the refusals are not in the log, and the answer is unknown, never a pass.
+/// a higher file level, or one that is not known, the refusals are not in the log, and the answer
+/// is unknown, never a pass.
 pub fn forging_allowed(input: &CheckInput<'_>) -> Vec<Finding> {
     about(input, |out| {
         let view = input.view;

@@ -45,6 +45,14 @@ fn ip(text: &str) -> IpAddr {
     text.parse().unwrap()
 }
 
+/// The view with the forger's log kept at debug, as its configuration says.
+fn at_debug(mut view: FakeView) -> FakeView {
+    if let Some(Ok(log)) = view.logs.get_mut(&Role::Forger) {
+        log.file_level = Some(Level::Debug);
+    }
+    view
+}
+
 /// A forger linked on loopback whose relay's log holds its status lines ([`super::reach`]).
 fn reached(warned: bool, cleared: bool) -> FakeView {
     let mut view = linked(with_log(Vec::new()), &["127.0.0.1:6002"]);
@@ -98,7 +106,7 @@ pub fn cases() -> Vec<Case> {
         case(
             "forging: no refusal",
             check,
-            with_log(vec![forged(63), forged(10)]),
+            at_debug(with_log(vec![forged(63), forged(10)])),
             &[(F, Status::Pass, "none")],
         ),
         case(
@@ -135,6 +143,12 @@ pub fn cases() -> Vec<Case> {
             "forging: the log level hides the refusal lines",
             check,
             hidden,
+            &[(F, Status::Unknown, "unknown")],
+        ),
+        case(
+            "forging: no refusal, the log level not known",
+            check,
+            with_log(vec![forged(63), forged(10)]),
             &[(F, Status::Unknown, "unknown")],
         ),
     ];
@@ -409,4 +423,24 @@ fn a_forger_the_relay_refuses_at_every_slot_is_never_a_pass() {
     let found = run("quorum.forging-allowed", &quiet, &options);
     assert_eq!(found.len(), 1, "{found:#?}");
     assert_eq!(found[0].status, Status::Unknown);
+}
+
+/// A configuration the doctor cannot read leaves the log's level unknown: no refusal in the log is
+/// then no pass, while refusals that are there count as before.
+#[test]
+fn a_log_level_that_is_not_known_is_no_pass_of_forging_allowed() {
+    let options = DoctorOptions::default();
+    let answer = |view: &FakeView| {
+        let found = run("quorum.forging-allowed", view, &options);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        (found[0].status, found[0].advice.key)
+    };
+    let quiet = with_log(vec![forged(63), forged(10)]);
+    let log = quiet.logs[&Role::Forger].as_ref().unwrap();
+    assert_eq!(log.file_level, None);
+    assert_eq!(answer(&quiet), (Status::Unknown, "unknown"));
+    let twice = with_log(vec![refused(63), refused(10)]);
+    assert_eq!(answer(&twice), (Status::Fail, "quorum"));
+    let debug = at_debug(quiet);
+    assert_eq!(answer(&debug), (Status::Pass, "none"));
 }

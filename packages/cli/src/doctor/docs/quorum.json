@@ -17,7 +17,7 @@
         "pass": "No refusal at our slots in the window: the forger writes, at debug level, a line at its own slot when the relay's network state forbids forging.",
         "warn": "A refusal at one of our slots; or the network state's height out of sync with the round.",
         "fail": "Refusals at our last 2 slots.",
-        "unknown": "The forger's log cannot be read, its file level hides debug lines (the refusal is a debug line, so an info log shows none and cannot show a pass), or it shows no refusal while the forger does not run.",
+        "unknown": "The forger's log cannot be read, its file level hides debug lines or is not known (the refusal is a debug line, so an info log shows none and cannot show a pass), or it shows no refusal while the forger does not run.",
         "skipped": "No forger runs on this host."
       },
       "advice": {

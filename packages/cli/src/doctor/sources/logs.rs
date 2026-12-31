@@ -370,10 +370,11 @@ pub struct LogWindow {
 }
 
 impl LogWindow {
-    /// Whether the file log level writes lines of `level`; the unknown for when it does not.
+    /// Whether the file log level writes lines of `level`; the unknown for when it does not. A
+    /// level that is not known (a configuration the doctor cannot read) hides what `info` hides.
     pub fn shows(&self, level: Level) -> Result<(), Unknown> {
-        match self.file_level {
-            Some(file) if file < level => Err(Unknown::new(source_of(self.role), Reason::LogLevel)),
+        match self.file_level.unwrap_or(Level::Info) {
+            file if file < level => Err(Unknown::new(source_of(self.role), Reason::LogLevel)),
             _ => Ok(()),
         }
     }
