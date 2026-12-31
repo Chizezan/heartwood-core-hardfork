@@ -403,6 +403,32 @@ fn snapshot_rollback_lands_on_the_last_block_of_a_finished_round_and_the_next_st
     assert!(store.database().integrity().unwrap().is_ok());
 }
 
+/// The height of the stored tip is a height of the stored chain: the rollback goes to the last block
+/// before its round, as for any other height of that round, and the next start replays.
+#[test]
+fn snapshot_rollback_at_the_height_of_the_tip_takes_the_round_of_the_tip_back() {
+    let net = Net::new(3, 4, Limits::default());
+    let scratch = Scratch::new("rollback-at-tip");
+    let (mut store, first) = start(&net, &scratch);
+    let mut state = first.state;
+    let mut states = vec![state.clone()];
+    for n in 0..10 {
+        step(&net, &mut store, &mut state, n, 0);
+        states.push(state.clone());
+    }
+    // The tip is block 11, in round 4 (heights 10 to 12): the last block of round 3 is 9.
+    let at = |height| rollback::plan(Some(height), None, 11, &net.milestones, no_slot);
+    let plan = at(11).expect("a plan");
+    assert_eq!((plan.target, plan.round, plan.current), (9, 4, 11));
+    assert_eq!(at(10).expect("a plan").target, plan.target);
+    let rolled = rollback::roll_back(&mut store, &plan).expect("the rollback");
+    assert_eq!((rolled.from, rolled.target, rolled.blocks), (11, 9, 2));
+    drop(store);
+    let (_store, restored) = start(&net, &scratch);
+    assert_eq!(restored.path, RestorePath::Replayed);
+    assert_eq!(restored.state, states[8]);
+}
+
 #[test]
 fn a_rollback_that_cannot_land_or_is_not_asked_for_is_refused_with_the_references_lines() {
     let net = Net::new(3, 4, Limits::default());
@@ -415,9 +441,9 @@ fn a_rollback_that_cannot_land_or_is_not_asked_for_is_refused_with_the_reference
         RollbackRefusal::Invalid { height: -4 }
     );
     assert_eq!(
-        refusal(Some(10), None),
-        RollbackRefusal::NotBelowCurrent {
-            height: 10,
+        refusal(Some(11), None),
+        RollbackRefusal::AboveCurrent {
+            height: 11,
             current: 10
         }
     );
@@ -429,7 +455,7 @@ fn a_rollback_that_cannot_land_or_is_not_asked_for_is_refused_with_the_reference
             current: 10
         }
     );
-    let lines: Vec<String> = refusal(Some(10), None)
+    let lines: Vec<String> = refusal(Some(11), None)
         .lines()
         .into_iter()
         .map(|(_, text)| text)
@@ -438,7 +464,7 @@ fn a_rollback_that_cannot_land_or_is_not_asked_for_is_refused_with_the_reference
         lines,
         vec![
             "Rolling back the blockchain".to_owned(),
-            "Rollback height 10 is not less than the current height 10".to_owned()
+            "Rollback height 11 is above the current height 10".to_owned()
         ]
     );
 }
