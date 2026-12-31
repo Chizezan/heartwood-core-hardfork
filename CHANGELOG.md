@@ -125,6 +125,7 @@
 - A relay uses less memory while it passes a new block on to many peers. The messages are the same.
 - A relay warns when its clock and the chain do not fit together: when the new blocks of its peers come half a block time or more from the start of their slots. Before, a host with a wrong clock lost its blocks without a word in the relay's log. `heartwood doctor` finds the line in `clock.symptoms`, which now passes for a relay with a clean log (#326).
 - Blocks for other nodes are read and packed beside the other requests, at most three requests at once; the others wait for their turn.
+- A node started with `heartwood <role> start`, or by a unit that `heartwood service install` writes from this version on, keeps SQLite's temporary files in its data directory. Before, they went to the system's folder, `/var/tmp` as a rule, and a large block could not be stored when that folder was full. A `SQLITE_TMPDIR` or `TMPDIR` in the environment of `start` is kept. For a unit written by an earlier version run `heartwood service install` again; in a unit, set `SQLITE_TMPDIR` in a drop-in to choose another folder.
 
 ## v0.2.3-testnet.1
 
