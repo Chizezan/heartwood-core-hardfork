@@ -767,6 +767,37 @@ fn an_address_in_use_carries_its_port_and_the_capture_excerpts_stay_untrusted() 
     assert!(finding.untrusted.iter().all(|u| u.text == text));
 }
 
+/// The capture holds the lines of every start since it was opened: the newest name the fault that
+/// is there now, the oldest perhaps one that was repaired.
+#[test]
+fn a_start_error_of_the_relay_shows_the_newest_lines_of_its_capture() {
+    let mut view = failed(StartError::Other, true);
+    let line = |n: i32| Untrusted {
+        source: UntrustedSource::ErrorCapture(Role::Relay),
+        at_ms: None,
+        text: format!("fault {n}"),
+    };
+    let shown = |view: &FakeView| -> Vec<String> {
+        let findings = run("relay.start-errors", view);
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        let lines = findings[0].untrusted.iter();
+        lines.map(|line| line.text.clone()).collect()
+    };
+    for (lines, expected) in [
+        (5, &["fault 3", "fault 4", "fault 5"][..]),
+        (2, &["fault 1", "fault 2"]),
+        (0, &[]),
+    ] {
+        let capture = CaptureWindow {
+            errors: vec![StartError::Other],
+            other_lines: u32::try_from(lines).unwrap(),
+            excerpts: (1..=lines).map(line).collect(),
+        };
+        view.captures.insert(Role::Relay, Ok(capture));
+        assert_eq!(shown(&view), expected, "{lines} lines");
+    }
+}
+
 #[test]
 fn every_advice_of_these_areas_has_a_template_and_a_value_for_each_of_its_places() {
     let docs = heartwood_cli::doctor::docs::docs().expect("the documentation");

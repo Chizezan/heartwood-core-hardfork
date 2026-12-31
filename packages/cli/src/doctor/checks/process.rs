@@ -273,8 +273,10 @@ pub fn relay_start_errors(input: &CheckInput<'_>) -> Vec<Finding> {
         let (verdict, facts) = describe(error, (config.map(|c| c.p2p.port()), api));
         let mut found = fin(input, Relay, (Process, verdict, facts));
         let capture = view.error_capture(Role::Relay);
-        let excerpts = capture.iter().flat_map(|c| c.excerpts.iter());
-        found.untrusted = excerpts.take(EXCERPTS).cloned().collect();
+        let excerpts = capture.map_or(&[][..], |c| c.excerpts.as_slice());
+        // The newest lines: the oldest can name a fault that was repaired since.
+        let skip = excerpts.len().saturating_sub(EXCERPTS);
+        found.untrusted = excerpts.iter().skip(skip).cloned().collect();
         Ok(vec![found])
     })
 }
