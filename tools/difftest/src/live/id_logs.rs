@@ -9,8 +9,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use super::driver::Shell;
 use super::run::Res;
 
 /// A message a verdict reads.
@@ -187,6 +189,79 @@ pub fn read_dir(dir: &Path) -> Res<Vec<Line>> {
         lines.extend(lines_of(&String::from_utf8_lossy(&bytes)));
     }
     Ok(lines)
+}
+
+/// The longest that packing the logs of a node, or reading them packed, may take.
+const PACK_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The script that packs each file it is given into `<file>.gz`. What was packed is read back and
+/// compared before the file goes, and a packed file that is there already is not written over.
+const PACK_SCRIPT: &str = "import gzip, itertools, os, shutil, sys
+def pieces(file):
+    return iter(lambda: file.read(1 << 20), b'')
+for name in sys.argv[1:]:
+    part = name + '.gz.part'
+    with open(name, 'rb') as log, gzip.open(part, 'wb') as packed:
+        shutil.copyfileobj(log, packed)
+    shutil.copymode(name, part)
+    with open(name, 'rb') as log, gzip.open(part) as packed:
+        if any(a != b for a, b in itertools.zip_longest(pieces(log), pieces(packed))):
+            sys.exit(name + ': the packed file differs')
+    os.link(part, name + '.gz')
+    os.unlink(part)
+    os.unlink(name)
+";
+
+/// The script that prints what the packed files it is given hold.
+const UNPACK_SCRIPT: &str = "import gzip, shutil, sys
+for name in sys.argv[1:]:
+    with gzip.open(name) as packed:
+        shutil.copyfileobj(packed, sys.stdout.buffer)
+    sys.stdout.buffer.write(b'\\n')
+";
+
+/// Run `script` with python3 on `files`; what it printed.
+fn on_files<S: Shell>(shell: &mut S, script: &str, files: &[PathBuf]) -> Res<String> {
+    let mut args = vec!["-I".to_owned(), "-c".to_owned(), script.to_owned()];
+    args.extend(files.iter().map(|f| f.display().to_string()));
+    let out = shell.run(Path::new("python3"), &args, &[], PACK_TIMEOUT)?;
+    if out.code == Some(0) {
+        Ok(out.stdout)
+    } else {
+        Err(format!("packed logs: {}", out.stderr.trim()))
+    }
+}
+
+/// The files of the log directory `dir` that are packed, or that are not, in file-name order.
+fn files_of(dir: &Path, packed: bool) -> Vec<PathBuf> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut files: Vec<_> = entries.map(|e| e.path()).collect();
+    files.retain(|p| p.is_file() && p.extension().is_some_and(|e| e == "gz") == packed);
+    files.sort();
+    files
+}
+
+/// The formatted lines of the log directory `dir` as [`read_dir`] reads them, and after them the
+/// lines of its packed files: those of [`pack`], and those the node's logger packed itself.
+pub fn read_with_packed<S: Shell>(shell: &mut S, dir: &Path) -> Res<Vec<Line>> {
+    let mut lines = read_dir(dir)?;
+    let files = files_of(dir, true);
+    if !files.is_empty() {
+        lines.extend(lines_of(&on_files(shell, UNPACK_SCRIPT, &files)?));
+    }
+    Ok(lines)
+}
+
+/// Pack the files of the log directory `dir`, whose node has stopped, each beside its place as
+/// `<file>.gz`; how many were packed. A file that could not be packed is still there as it was.
+pub fn pack<S: Shell>(shell: &mut S, dir: &Path) -> Res<usize> {
+    let mut files = files_of(dir, false);
+    files.retain(|p| fs::metadata(p).is_ok_and(|m| m.len() > 0));
+    files.retain(|p| p.extension().is_none_or(|e| e != "part"));
+    if !files.is_empty() {
+        on_files(shell, PACK_SCRIPT, &files)?;
+    }
+    Ok(files.len())
 }
 
 /// How often each marker appears in `lines`.

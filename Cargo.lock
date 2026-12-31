@@ -715,6 +715,7 @@ dependencies = [
  "heartwood-finality",
  "heartwood-forger",
  "heartwood-kernel",
+ "heartwood-logger",
  "heartwood-p2p",
  "heartwood-p2p-wire",
  "heartwood-pool",
