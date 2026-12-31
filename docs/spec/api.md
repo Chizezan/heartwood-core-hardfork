@@ -383,7 +383,7 @@ Every refusal is a Mesh `Error`:
 | `code` | An integer from the table below |
 | `message` | The stable text of the table; it never changes for a code |
 | `description` | Optional generic text; not part of any check |
-| `retriable` | `true` when the same request may succeed later |
+| `retriable` | `true` when the same request may succeed later. The value belongs to the code and is the same for every answer with that code (see `block_not_found` below) |
 | `details` | Optional object of values specific to the request |
 
 The HTTP status is the one in the table. A rule or format refusal of the specification, such as
@@ -401,7 +401,7 @@ code of the specification without a second table here.
 | 1006 | `currency_mismatch` | 400 | no | A symbol or decimals that differ from the asset's |
 | 1007 | `sub_account_unknown` | 400 | no | A sub-account was named |
 | 1008 | `historical_lookup_unsupported` | 400 | no | A balance was asked for a block other than the tip on a process that does not keep history |
-| 2000 | `block_not_found` | 404 | yes | No such block on the chain; retriable because a block above the tip may arrive |
+| 2000 | `block_not_found` | 404 | yes | No such block on the chain; retriable because a block above the tip may arrive. The code does not tell that case from an `index` below 1, which no block ever has, or a `hash` that no block has: a client sends the request again only for an `index` above the tip it knows, or for a `hash` it has reason to expect |
 | 2001 | `transaction_not_found` | 404 | yes | No such transaction in the block or the pool |
 | 2002 | `validator_not_found` | 404 | no | No such validator |
 | 2003 | `name_not_found` | 404 | no | No such name |
