@@ -370,7 +370,7 @@ pub fn cases() -> Vec<Case> {
             forger_down,
             FORGER,
             Status::Fail,
-            "not-running",
+            "not-running-forger",
         ),
         roles(
             "roles: the supervisor gave up",

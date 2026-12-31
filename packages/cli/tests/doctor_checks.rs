@@ -1631,6 +1631,132 @@ fn a_key_file_that_the_next_start_refuses_fails_the_doctor_and_none_is_opened() 
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The help of the command `words` (`relay log --error`, `update --check`), as it is committed.
+fn help_of(words: &str) -> String {
+    let words: Vec<&str> = words
+        .split(' ')
+        .take_while(|w| !w.starts_with('-'))
+        .collect();
+    let help = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/golden/help");
+    let file = help.join(format!("{}.txt", words.join("-")));
+    std::fs::read_to_string(&file).unwrap_or_else(|error| panic!("{}: {error}", file.display()))
+}
+
+/// The commands of the advice are fixed texts: the report ends with the options that make them act
+/// on the instance it is about, once, and only when it prints a command.
+#[test]
+fn a_report_with_commands_ends_with_the_token_and_network_they_need() {
+    use heartwood_cli::doctor::registry::CheckId;
+    use heartwood_cli::doctor::render::render_text;
+    use heartwood_cli::{Role, StatusRow, SupervisedStatus};
+    let mut scope = scope("/nodes/node1");
+    (scope.token, scope.network) = ("follower".into(), "devnet".into());
+    let text = |status: SupervisedStatus, check: &str| {
+        let mut world = FakeWorld::default();
+        let row = StatusRow {
+            pid: Some(4242),
+            name: scope.instance(Role::Relay).name(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            status,
+            uptime: None,
+            restarts: 0,
+            cpu_percent: None,
+            rss_bytes: None,
+        };
+        world.processes.rows.insert(Role::Relay, (row, None));
+        let options = DoctorOptions {
+            checks: vec![CheckId::parse(check).unwrap()],
+            ..DoctorOptions::default()
+        };
+        let report = run(&world, &scope, &options);
+        // The JSON report's form and texts stay as they are.
+        assert!(!render_json(&report).contains("--token"), "{check}");
+        render_text(&report, false)
+    };
+    let line =
+        "Add `--token follower --network devnet` to the `heartwood` commands above.\nSummary: ";
+    let shown = text(SupervisedStatus::Errored, "process.roles");
+    assert!(shown.contains("heartwood relay start"), "{shown}");
+    assert_eq!(shown.matches(line).count(), 1, "{shown}");
+    let shown = text(SupervisedStatus::Online, "process.roles");
+    assert!(!shown.contains("--token"), "no command: {shown}");
+}
+
+/// Every command that an advice prints takes the two options that line names.
+#[test]
+fn every_command_the_advice_prints_takes_a_token_and_a_network() {
+    let docs = heartwood_cli::doctor::docs::docs().unwrap();
+    let mut seen = 0;
+    for doc in &docs.checks {
+        for text in doc.advice.values() {
+            for part in text.split("`heartwood ").skip(1) {
+                let command = part.split('`').next().unwrap();
+                for role in ["relay", "forger", "indexer"] {
+                    let help = help_of(&command.replace("{role}", role));
+                    let takes = help.contains("--token <") && help.contains("--network <");
+                    assert!(takes, "{}: {command}", doc.id);
+                }
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 20, "{seen}");
+}
+
+/// What the printed commands need first, or do not do: a role started by hand is stopped before it
+/// is started again, a forger that moved to another machine is not started here, and a restart runs
+/// the file the role was started from, which a new link to another release does not change.
+#[test]
+fn the_advice_says_what_a_printed_command_needs_and_when_not_to_run_it() {
+    let docs = heartwood_cli::doctor::docs::docs().unwrap();
+    let text = |id: &str, key: &str| {
+        let doc = docs.checks.iter().find(|doc| doc.id == id).unwrap();
+        doc.advice.get(key).cloned().unwrap_or_default()
+    };
+    let wanted = [
+        (
+            "process.roles",
+            "unsupervised",
+            "stop it with `heartwood {role} stop`, then start it",
+        ),
+        (
+            "process.roles",
+            "unsupervised-forger",
+            "stop it with `heartwood forger stop`, then start it",
+        ),
+        (
+            "process.roles",
+            "not-running-forger",
+            "forge on another machine now, do not start it here",
+        ),
+        (
+            "version.installed",
+            "started-before",
+            "If it still runs the old one after that",
+        ),
+        (
+            "version.installed",
+            "started-before",
+            "`heartwood {role} stop`, then `heartwood {role} start`",
+        ),
+        (
+            "version.installed",
+            "restart-pending",
+            "If it still runs {running} after that",
+        ),
+        (
+            "version.installed",
+            "restart-pending",
+            "`heartwood {role} stop`, then `heartwood {role} start`",
+        ),
+    ];
+    let missing = wanted
+        .iter()
+        .filter(|(id, key, words)| !text(id, key).contains(words));
+    let missing: Vec<_> = missing.collect();
+    assert!(missing.is_empty(), "{missing:#?}");
+}
+
 /// A role whose supervisor left no record can run in a terminal or under a unit of the operator's
 /// own: the doctor sees neither, so its text says so and gives what holds for each.
 #[test]

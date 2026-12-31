@@ -143,6 +143,7 @@ fn role_finding(input: In<'_>, role: Role) -> Finding {
     let (row, mut all) = (&facts.row, vec![("role", Fact::Word(role.name()))]);
     let verdict = match facts.state {
         RoleState::Errored => (Fail, "errored"),
+        RoleState::Stopped if subject == Subject::Forger => (Fail, "not-running-forger"),
         RoleState::Stopped => (Fail, "not-running"),
         RoleState::Starting | RoleState::Stopping => (Warn, "changing"),
         RoleState::Running { supervised: false } if subject == Subject::Forger => {
