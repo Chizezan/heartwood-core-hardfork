@@ -66,6 +66,10 @@
 - A node that catches up no longer downloads blocks twice when they are large: it asks for as many at a time as fit one reply (#349).
 - A forger now attests through every relay in its `relays` that asks, not only through the first one that is ready. When the first relay cannot be reached by other nodes, the validators' attestations leave through the next. The relay used for blocks is chosen as before (#211).
 - A relay that refuses the hello of a validator's key is offered that key again after ten seconds, not several times a second (#392).
+- `heartwood snapshot rollback --height H` works when the relay's newest block is exactly at height H, which is the command the node itself prints after a late update. Before, it was refused with "is not less than the current height". It takes back the blocks of that block's round, as any other height of the round does; the finality anchor is judged as before (#315).
+- The two messages about a release checkpoint that the stored chain does not hold name the whole way back: stop the node, move `<data>/database` aside, delete `<data>/finality-anchor.json` and `<data>/finality-anchor.owed`, keep the forger's signing record, start again. They also say when a rollback is enough. Before, a relay that followed the message stood still at its old finality anchor (#323).
+- A damaged chain store, index or `pool.sqlite` is reported with what to do: check the disk first, then the steps for that file. Before, the node ended with only `database disk image is malformed` (#350).
+- A node whose `blockchain.db`, or the `-wal` or `-shm` file beside it, can be read but not written refuses to start and names the files. Before, it started, served, and stopped at the next block, again and again (#380).
 
 ## v0.2.3-testnet.1
 
