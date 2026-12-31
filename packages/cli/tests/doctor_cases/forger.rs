@@ -14,6 +14,7 @@ use heartwood_cli::doctor::sources::logs::{CaptureWindow, LineKind, StartError};
 use heartwood_cli::doctor::sources::procfs::{SocketRow, TcpState};
 use heartwood_cli::doctor::view::{NodeFile, Reason, Source};
 use heartwood_kernel::log::Level;
+use heartwood_primitives::{Address, Hrp};
 
 use super::Case;
 use super::slots::{
@@ -112,6 +113,36 @@ fn signed_in(mode: u32, dir: u32, keys: Option<u32>, record: SigningRecordFacts)
     view.signing_record = Ok(Some(record));
     view
 }
+
+/// The view of a chain that keeps a record for each validator, with a private record of `held`
+/// (and none of another validator).
+fn by_validator(held: &str) -> FakeView {
+    let mut view = signed(0o600, 0o700, record(SLOT - 20, block_id(1)));
+    let dir = PathBuf::from("/nodes/node1/data/forger/signing-record-by-validator");
+    if let Ok(facts) = &mut view.forger_config {
+        facts.signing_record = dir.clone();
+    }
+    let private = |kind, mode, path: PathBuf| FileFacts {
+        path,
+        own: meta(kind, mode),
+        target: None,
+        link_target: None,
+    };
+    let records = private(FileKind::Dir, 0o700, dir.clone());
+    view.files
+        .insert(NodeFile::SigningRecordValidators, Ok(Some(records)));
+    for text in [super::slots::ADDRESS, ANOTHER] {
+        let address = Address::parse(text, Hrp::Tice).unwrap();
+        let file = private(FileKind::File, 0o600, dir.join(text));
+        let found = (text == held).then_some(file);
+        view.files
+            .insert(NodeFile::ValidatorSigningRecord(address), Ok(found));
+    }
+    view
+}
+
+/// The address of a validator that is not [`super::slots::ADDRESS`].
+const ANOTHER: &str = "tice17x0z0jclrp5znws7xhsf032pxxqg00r8dgqamx6jnex38kgd4p3q4tq3v5";
 
 fn captured(errors: Vec<StartError>, state: RoleState) -> FakeView {
     let mut view = view();
@@ -518,6 +549,16 @@ pub fn cases() -> Vec<Case> {
             denied,
             &[(F, Status::Unknown, "unknown")],
         ),
+        {
+            let mut named = case(
+                "record: a validator given by a name that cannot be looked up",
+                "forger.signing-record",
+                by_validator(ANOTHER),
+                &[(F, Status::Unknown, "name-unresolved")],
+            );
+            named.options.validators = vec!["example".into()];
+            named
+        },
     ]);
 
     // forger.start-errors
@@ -706,6 +747,46 @@ fn the_one_key_check_never_passes_on_a_log_without_a_line_the_node_does_not_writ
             "the node writes no log line for this"
         ))
     );
+}
+
+/// A validator given by its registered name is looked up at the local relay, as `slots.active` does,
+/// and judged as the same validator given by its address; a name that cannot be looked up is
+/// unknown, never passed over.
+#[test]
+fn the_signing_record_check_looks_up_a_validator_given_by_its_name() {
+    let answer = |view: &FakeView, validators: &[&str]| -> Vec<(Status, &'static str)> {
+        let options = DoctorOptions {
+            validators: validators.iter().map(|v| (*v).to_owned()).collect(),
+            ..DoctorOptions::default()
+        };
+        let findings = run("forger.signing-record", view, &options);
+        let answers = findings.iter().map(|f| (f.status, f.advice.key));
+        answers.collect()
+    };
+    let (missing, passed) = ((Status::Warn, "validator-missing"), (Status::Pass, "pass"));
+    let unresolved = (Status::Unknown, "name-unresolved");
+    let ours = super::slots::ADDRESS;
+    let mut view = by_validator(ours);
+    assert_eq!(answer(&view, &[ours]), [passed]);
+    assert_eq!(answer(&view, &[ANOTHER]), [missing, passed]);
+    assert_eq!(answer(&view, &["example"]), [unresolved, passed]);
+    assert_eq!(
+        answer(&view, &["example", ANOTHER]),
+        [unresolved, missing, passed]
+    );
+    let mut known = |address: &str| {
+        let address = address.to_owned();
+        view.validator_addresses.insert("example".into(), address);
+        answer(&view, &["example"])
+    };
+    assert_eq!(known(ours), [passed]);
+    assert_eq!(known(ANOTHER), [missing, passed]);
+    // With no record at all, a name that cannot be looked up does not hide that there is none.
+    let mut none = by_validator("");
+    none.files
+        .insert(NodeFile::SigningRecordValidators, Ok(None));
+    assert_eq!(answer(&none, &[]), [missing]);
+    assert_eq!(answer(&none, &["example"]), [unresolved, missing]);
 }
 
 #[test]

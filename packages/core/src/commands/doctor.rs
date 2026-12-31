@@ -23,7 +23,7 @@ use std::time::Duration;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use heartwood_cli::doctor::redact::Redactor;
 use heartwood_cli::doctor::registry::{CheckId, ENTRIES};
-use heartwood_cli::doctor::report::{FailOn, HostIdentity, Status, exit_code};
+use heartwood_cli::doctor::report::{FailOn, HostIdentity, Id, IdKind, Status, exit_code};
 use heartwood_cli::doctor::{
     DoctorOptions, DoctorProfile, DoctorScope, HostWorld, MAX_WINDOW, MIN_WINDOW, Redaction,
     RoleSelection, docs, mcp, render,
@@ -129,7 +129,7 @@ pub struct RunFlags {
     #[arg(long, value_parser = window, default_value = "60m")]
     pub window: Duration,
     /// A validator of ours (repeatable).
-    #[arg(long = "validator", value_name = "VALIDATOR")]
+    #[arg(long = "validator", value_name = "VALIDATOR", value_parser = validator)]
     pub validators: Vec<String>,
     /// Print the JSON report.
     #[arg(long)]
@@ -173,6 +173,17 @@ pub struct McpFlags {
 fn check_id(text: &str) -> Result<CheckId, String> {
     CheckId::parse(text)
         .ok_or_else(|| format!("{text:?} is not a check: see heartwood doctor checks"))
+}
+
+/// A validator's address, in capital letters too, as the forger logs it, or its registered name.
+fn validator(text: &str) -> Result<String, String> {
+    let small = text.to_ascii_lowercase();
+    let capitals = small.to_ascii_uppercase() == text;
+    match Id::new(IdKind::Address, &small) {
+        Some(_) if capitals || small == text => Ok(small),
+        _ if Id::new(IdKind::ValidatorName, text).is_some() => Ok(small),
+        _ => Err(format!("{text:?} is no validator's address or name")),
+    }
 }
 
 /// A window such as `90m` or `2h`, from 5 minutes to 24 hours.
@@ -448,6 +459,47 @@ mod tests {
                     "{text}: {shown}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_validator_that_is_neither_an_address_nor_a_name_is_refused() {
+        let address = "tice1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sfws6vj";
+        let mistyped = address.replace("vj", "vq");
+        let short = address.trim_end_matches('j');
+        let mixed = address.replace("tice", "Tice");
+        let parsed = |text: &str| {
+            let words = ["--json", "--validator", text].map(OsString::from);
+            parse(&words).map(|doctor| doctor.run.validators)
+        };
+        for bad in [
+            &mistyped,
+            short,
+            &mixed,
+            "Alice",
+            "ALICE",
+            "a name",
+            "_alice",
+            "1234",
+            "a-name-of-more-than-20-letters",
+            "",
+        ] {
+            let error = parsed(bad).unwrap_err();
+            // Standard error, which `run` turns into the exit code of a doctor that did not run.
+            assert!(error.use_stderr(), "{bad}");
+            let shown = error.to_string();
+            let reason = "is no validator's address or name";
+            assert!(shown.contains(reason), "{bad}: {shown}");
+        }
+        // An address counts in capital letters too, as the lower-case text the forger logs.
+        let capitals = address.to_uppercase();
+        for (good, read) in [
+            (address, address),
+            (&capitals, address),
+            ("alice", "alice"),
+            ("genesis_9", "genesis_9"),
+        ] {
+            assert_eq!(parsed(good).unwrap(), [read]);
         }
     }
 

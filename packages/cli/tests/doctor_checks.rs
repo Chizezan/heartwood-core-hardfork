@@ -1217,6 +1217,30 @@ fn validator_lookup_checks_the_local_chain_and_the_name_record() {
     );
 }
 
+/// Two checks look a validator's name up: the relay is asked once, so that the second does not
+/// take a request of the run's few from the others.
+#[test]
+fn a_validator_s_name_is_looked_up_once_a_run() {
+    use heartwood_cli::doctor::view::{Gathered, View};
+    let address = doctor_cases::slots::ADDRESS;
+    let mut world = api_world(plain(API_STATUS));
+    let document = serde_json::json!({
+        "name": {"name": "example", "validator": true, "holder": address},
+    });
+    let answers = &mut world.api.answers;
+    answers.insert("/api/name".into(), plain(&document.to_string()));
+    let scope = scope("/nodes/node1");
+    let view = Gathered::new(&world, &scope, &DoctorOptions::default());
+    for _ in 0..3 {
+        let found = view.validator_address("example");
+        assert_eq!(found.as_deref(), Some(address));
+        assert_eq!(view.validator_address("other"), None);
+    }
+    let requests = world.api.requests.borrow();
+    let asked = requests.iter().filter(|(_, path)| path == "/api/name");
+    assert_eq!(asked.count(), 2);
+}
+
 /// `/validator` is asked by address (or by name) and read for the status and the details of an
 /// automatic resignation; an answer that is not the API's shape, or an error, is unknown.
 #[test]

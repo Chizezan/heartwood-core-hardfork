@@ -637,6 +637,7 @@ struct Cells {
     peers: Slot<ApiPeers>,
     last_block: Slot<ApiBlock>,
     validators: OnceCell<BTreeMap<String, (String, ApiValidator)>>,
+    addresses: RefCell<BTreeMap<String, Option<String>>>,
     logs: Pair<LogWindow>,
     captures: Pair<CaptureWindow>,
     ntp: Slot<NtpState>,
@@ -1303,7 +1304,14 @@ impl View for Gathered<'_> {
         if let Some((address, _)) = self.listed(name) {
             return Some(address.clone());
         }
-        api::validator_address(&self.api_context().ok()?, self.api_network().ok()?, name)
+        if let Some(known) = self.cells.addresses.borrow().get(name) {
+            return known.clone();
+        }
+        let (context, network) = (self.api_context().ok()?, self.api_network().ok()?);
+        let found = api::validator_address(&context, network, name);
+        let mut addresses = self.cells.addresses.borrow_mut();
+        addresses.insert(name.to_owned(), found.clone());
+        found
     }
 
     fn validator_status(&self, validator: &str) -> Result<ApiValidator, Unknown> {
