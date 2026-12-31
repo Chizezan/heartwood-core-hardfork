@@ -73,6 +73,12 @@
 - A check of a peer that got no answer no longer ends a connection made after the one it was on, so that the node reaches a healthy peer again sooner.
 - A peer whose chain conflicts with finality is no longer banned for a short time when its connection is closed at the end of the minute, as the wire specification says.
 - A peer is no longer banned for a short time when the node closes its connection because the protocol changed.
+- The indexer answers `/validator/sharing/voters`: the expected share, the payments counted and the shortfall of every voter of a validator for one interval, 100 on a page, also of accounts that have moved their vote since. A payout tool no longer needs one request for each voter (#313).
+- Where finality is enforced, a validator that has resigned keeps its seat until the next election check. The indexer now counts the shares of its voters for these rounds; before, their `expected` was 0. Rounds that opened before the upgrade keep the old figures unless you build the index anew (#320).
+- A slow client gets the rest of its answer when its connection reaches its longest life of 600 seconds, for 60 seconds at the most. Before, the relay and the indexer cut the answer at that moment. A client that takes nothing is still cut after the idle time (#357).
+- The indexer keeps the name registries of at most four blocks in memory. Before, several blocks at the same height, one after another, could make it more (#406, #407).
+- The indexer's routes for validators and names answer `block_identifier_conflict` when `block_identifier` has an index below 1 and the hash of a block, as `/block` does. Before, it was `block_not_found`, which asks the client to try again (#410).
+- `api.json` describes the members of answers and errors that it left out, such as `total_count`, `next_offset`, `retry_after_seconds`, an account's `balances` and `locks`, and the figures of `/indexer/status` (#354).
 
 ## v0.2.3-testnet.1
 

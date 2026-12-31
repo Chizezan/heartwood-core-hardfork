@@ -1025,7 +1025,9 @@ CHECKS=(
     # heartwood-indexer goes from 14,700 to 14,800 for the pages of the terms and the declarations, the budget of the
     # answers held for slow clients and the pace of an answer, and to 14,850 for the pages of the key history; it
     # measures 14,812, nothing trimmed.
-    "heartwood-indexer:packages/indexer/src:14850"
+    # heartwood-indexer goes from 14,850 to 15,000 for the list of the voters of an interval and the way out of a damaged
+    # index; it measures 14,945.
+    "heartwood-indexer:packages/indexer/src:15000"
     "heartwood-api in-memory listings:packages/api/src/search:"
     "heartwood-api store listings:packages/api/src/controllers/validator_history.rs packages/api/src/controllers/rounds.rs packages/api/src/controllers/votes.rs packages/api/src/controllers/blockchain.rs packages/api/src/resources/missed_block.rs packages/api/src/resources/round.rs packages/api/src/resources/fee_statistics.rs:"
     # heartwood-core goes from 5,050 to 5,100: the relay builds the TLS side of its listener and its
