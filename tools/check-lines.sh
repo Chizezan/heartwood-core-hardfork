@@ -1218,7 +1218,9 @@ CHECKS=(
     # it measures 14,854, nothing trimmed.
     # heartwood-core goes from 14,900 to 15,000 for the look at a taken address before a start and the exit status of an update; it measures 14,990.
     # And to 15,100 for the date of a channel file and the doctor's names; it measures 15,001.
-    "heartwood-core:packages/core/src !packages/core/src/harness.rs !packages/core/src/selftest_seams.rs:15100"
+    # From there to 15,250 for the update's question about every file a role reads, and for the output that a command
+    # could not write; it measures 15,164 with the first.
+    "heartwood-core:packages/core/src !packages/core/src/harness.rs !packages/core/src/selftest_seams.rs:15250"
     "heartwood-core test support (difftest only):packages/core/src/harness.rs packages/core/src/selftest_seams.rs:"
     # The secret memory crate (new): 280 measured; the one unsafe file is listed apart.
     "heartwood-memlock:packages/memlock/src:300"
