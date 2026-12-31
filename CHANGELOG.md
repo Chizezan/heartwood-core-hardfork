@@ -60,6 +60,9 @@
 - When a check and an update run at the same time, the record of the newest channel file accepted keeps the later date. A check never keeps an update waiting for more than a second.
 - `heartwood update --check` run by another user than the binary's, root included, leaves no files in the update directory.
 - `heartwood update` refuses a channel file, checksum file or signature that is announced as too large before it downloads it.
+- A peer is no longer banned for a short time when its request ended in an error of the node itself. The connection still ends.
+- A peer is no longer banned when the node closes its connection to make room for another.
+- An error on a connection that has ended no longer ends the connection made after it, so that the node reaches a healthy peer again sooner.
 
 ## v0.2.3-testnet.1
 
