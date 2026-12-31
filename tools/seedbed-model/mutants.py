@@ -83,7 +83,7 @@ MUTANTS = {
     "floor_bound_ignores_config_names": ("milestones.py", "if k.startswith(ADDON_PREFIX) and _is_int(v) and k != ADDON_PREFIX + \"timeLockTransfer\"", "if k in ADDON_KEYS and _is_int(v) and k != ADDON_PREFIX + \"timeLockTransfer\""),
     "balance_cover_is_a_comparison": ("rules_common.py", "    needed = checked(tx.fee + root_moved)", "    needed = tx.fee + root_moved"),
     "claim_ids_found_before_the_other_tests": ("rules_escrow.py", "    entries = [_open_entry(st, i, b[\"asset\"], \"time_lock\") for i in b[\"ids\"]]", "    for i in b[\"ids\"]:\n        if st.escrow.get(i) is None:\n            raise Refusal(\"escrow_entry_not_found\")\n    entries = [_open_entry(st, i, b[\"asset\"], \"time_lock\") for i in b[\"ids\"]]"),
-    "swap_taker_key_not_introduced": ("rules_common.py", "    if introduces_key(st, tx):\n        check_key_introduction(st, tx.witness[0].key)\n    units, floor", "    if introduces_key(st, tx) and tx.kind != \"swap\":\n        check_key_introduction(st, tx.witness[0].key)\n    units, floor"),
+    "swap_taker_key_not_introduced": ("rules_common.py", "    if tx.witness[0].key:                        # whether or not the account has a record already\n        check_key_introduction(st, tx.witness[0].key)\n    units, floor", "    if tx.witness[0].key and tx.kind != \"swap\":\n        check_key_introduction(st, tx.witness[0].key)\n    units, floor"),
     "offer_version_outside_u8_is_malformed": ("offerfile.py", "    if version != 1:\n        raise Refusal(\"invalid_offer_version\")", "    if not 0 <= version < 256:\n        raise Refusal(\"offer_file_malformed\")\n    if version != 1:\n        raise Refusal(\"invalid_offer_version\")"),
     "offer_file_assets_before_amounts": ("offerfile.py", "    ga = _hex(give_asset, 32)\n    gam = base.parse_amount(give_amount)\n    wa = _hex(want_asset, 32)\n    wam = base.parse_amount(want_amount)", "    ga = _hex(give_asset, 32)\n    wa = _hex(want_asset, 32)\n    gam = base.parse_amount(give_amount)\n    wam = base.parse_amount(want_amount)"),
     "offer_id_of_another_type_is_malformed": ("offerfile.py", "    if \"offerId\" in f and f[\"offerId\"] != ids.offer_id(o).hex():", "    if \"offerId\" in f and not isinstance(f[\"offerId\"], str):\n        raise Refusal(\"offer_file_malformed\")\n    if \"offerId\" in f and f[\"offerId\"] != ids.offer_id(o).hex():"),
@@ -100,7 +100,8 @@ MUTANTS = {
     "member_counts_as_in_use": ("rules_common.py", "ACCOUNT_SIDE_ROLES = (S.ROLE_ACCOUNT, S.ROLE_SECOND, S.ROLE_PROVEN)", "ACCOUNT_SIDE_ROLES = (S.ROLE_ACCOUNT, S.ROLE_SECOND, S.ROLE_PROVEN, S.ROLE_MEMBER)"),
     "proven_does_not_count_as_in_use": ("rules_common.py", "ACCOUNT_SIDE_ROLES = (S.ROLE_ACCOUNT, S.ROLE_SECOND, S.ROLE_PROVEN)", "ACCOUNT_SIDE_ROLES = (S.ROLE_ACCOUNT, S.ROLE_SECOND)"),
     "swap_key_not_introduced": ("rules_swap.py", "        check_key_introduction(st, carried)\n    elif carried is not None:", "        pass\n    elif carried is not None:"),
-    "carried_key_not_introduced": ("rules_common.py", "    if introduces_key(st, tx):\n        check_key_introduction(st, tx.witness[0].key)", "    if False:\n        check_key_introduction(st, tx.witness[0].key)"),
+    "carried_key_judged_only_without_a_record": ("rules_common.py", "    if tx.witness[0].key:  ", "    if tx.witness[0].key and _auth_of(st, tx)[0] == \"none\":  "),
+    "carried_key_not_introduced": ("rules_common.py", "    if tx.witness[0].key:                        # whether or not the account has a record already\n        check_key_introduction(st, tx.witness[0].key)", "    if False:\n        check_key_introduction(st, tx.witness[0].key)"),
     "swap_binds_key_as_proven_too": ("rules_swap.py", "        st.key_index.setdefault(base.key_id_of(carried), set()).add((S.ROLE_ACCOUNT, o[\"maker\"]))", "        st.key_index.setdefault(base.key_id_of(carried), set()).update({(S.ROLE_ACCOUNT, o[\"maker\"]), (S.ROLE_PROVEN, o[\"maker\"])})"),
     "offer_signature_never_checked": ("apply.py", "    embedded = rules_swap.EMBEDDED.get(tx.kind)\n    if embedded is not None:\n        embedded(st, tx, ctx, params)                       # stage 5\n", "    embedded = None\n"),
     "fee_burn_part_wrong": ("fees.py", "return fee * params.fee_basis_points // 10_000", "return fee * params.fee_basis_points // 10_001"),
@@ -175,7 +176,10 @@ MUTANTS = {
     "address_length_51_accepted": ("offerfile.py", "    if len(body) != 52:\n        raise Refusal(\"bad_length\")", "    if len(body) not in (51, 52):\n        raise Refusal(\"bad_length\")"),
     "address_padding_is_bad_length": ("offerfile.py", "    if raw is None:\n        raise Refusal(\"bad_padding\")", "    if raw is None:\n        raise Refusal(\"bad_length\")"),
     "address_length_limit_off": ("offerfile.py", "or len(text) > 90:", "or len(text) > 200:"),
-    "address_mixed_case_allowed": ("offerfile.py", "    if text != text.lower() and text != text.upper():\n        raise Refusal(\"mixed_case\")", "    if False:\n        raise Refusal(\"mixed_case\")"),
+    "address_characters_judged_after_lower_case": ("offerfile.py", "    if any(not 33 <= ord(c) <= 126 for c in text):", "    if any(not 33 <= ord(c) <= 126 for c in text.lower()):"),
+    "address_characters_outside_33_to_126_allowed": ("offerfile.py", "    if any(not 33 <= ord(c) <= 126 for c in text):", "    if not text.isascii():"),
+    "address_case_of_every_letter": ("offerfile.py", "    if any(\"a\" <= c <= \"z\" for c in text) and any(\"A\" <= c <= \"Z\" for c in text):", "    if text != text.lower() and text != text.upper():"),
+    "address_mixed_case_allowed": ("offerfile.py", "    if any(\"a\" <= c <= \"z\" for c in text) and any(\"A\" <= c <= \"Z\" for c in text):\n        raise Refusal(\"mixed_case\")", "    if False:\n        raise Refusal(\"mixed_case\")"),
 }
 
 
@@ -194,6 +198,10 @@ EXPECTED_CRASH = {
     "maker_nonce_maximum_accepted": "ValueError: u64",           # the maker's nonce would become 2^64, which cannot be stored
     "list_sum_unchecked": "ValueError: u128",                   # a list above the supply reaches a credit above 2^128, which cannot be encoded
     "floor_bound_with_an_assumed_base_rate": "ac-fields BOUND: maxEntries 2^64 - 1",   # the generator's own check of this record's answer stops it
+    # the generator's own check of the answer of the first record that tells them apart stops these three as well
+    "address_characters_judged_after_lower_case": "ac-swap an all-capital address with U+212A",
+    "address_characters_outside_33_to_126_allowed": "ac-swap a character below 33 in the prefix",
+    "address_case_of_every_letter": "ac-swap a capital letter outside ASCII",
 }
 
 

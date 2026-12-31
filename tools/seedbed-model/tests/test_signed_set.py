@@ -41,8 +41,8 @@ class FakeTwin(unittest.TestCase):
 
     def test_the_counts(self):
         ops = {f["class"]: f["operations"] for f in self.manifest["files"]}
-        self.assertEqual(ops, {"ac-rules": {"apply": 769, "replay": 14}, "ac-swap": {"apply": 107, "replay": 4}})
-        self.assertEqual(self.manifest["total_records"], 894)
+        self.assertEqual(ops, {"ac-rules": {"apply": 769, "replay": 15}, "ac-swap": {"apply": 107, "replay": 4}})
+        self.assertEqual(self.manifest["total_records"], 895)
         self.assertEqual(self.manifest["setups"]["records"], 67)
         left = self.manifest["left_out"]
         self.assertEqual((left["records"], len(left["ids"]["ac-rules"]), len(left["ids"]["ac-swap"])), (46, 25, 21))
@@ -53,7 +53,7 @@ class FakeTwin(unittest.TestCase):
         self.assertNotIn("ac-rules:17", ids)             # "ASSET_CREATE: bad signature", a `valid: false` entry
         self.assertIn("ac-rules:18", ids)                # "signed by another key": a genuine signature by another label
         self.assertEqual(self.manifest["left_out"]["ids"]["ac-rules"][0], "ac-rules:17")
-        self.assertEqual(ids[-1], "ac-rules:807")
+        self.assertEqual(ids[-1], "ac-rules:808")
 
     def test_the_records_left_out_are_the_model_level_ones_and_no_other(self):
         for cls in S.CLASSES:
@@ -179,7 +179,7 @@ class Committed(unittest.TestCase):
             code = S.check()
         self.assertEqual(code, 0, text.getvalue())
         manifest = json.loads((S.OUT / "manifest.json").read_text())
-        self.assertEqual(manifest["total_records"], 894)
+        self.assertEqual(manifest["total_records"], 895)
         self.assertTrue(manifest["signatures"].startswith("real ML-DSA-65"))
         fixture = json.loads((S.OUT / "fixtures" / "signatures.json").read_text())
         self.assertEqual((fixture["format"], fixture["scheme"], fixture["signing"]),

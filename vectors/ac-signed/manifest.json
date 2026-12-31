@@ -8,15 +8,15 @@
  ],
  "files": [
   {
-   "bytes": 8396534,
+   "bytes": 8431902,
    "class": "ac-rules",
    "file": "ac-rules.jsonl",
    "operations": {
     "apply": 769,
-    "replay": 14
+    "replay": 15
    },
-   "records": 783,
-   "sha256": "12fbb68e0ea7aa78bda0c97d7644333f17926f4a8df754bc27a112ab147c3c7b"
+   "records": 784,
+   "sha256": "951d0b69208adc0075fba0df0dae644030ca22bcd4c1bdf83834745be2ab8eb1"
   },
   {
    "bytes": 1984162,
@@ -119,13 +119,13 @@
  "signatures": "real ML-DSA-65, deterministic (FIPS 204, rnd = 0), made by tools/sign-fixtures and accepted by both verifiers",
  "spec_sha256": "7c89fa9012fe65d2a77a355dcaa96de49eb33bc2ae5ee856500233804c629acd",
  "status": "the twin of vectors/ac with real keys: vectors/ac is the rule set; candidates as it is",
- "total_records": 894,
+ "total_records": 895,
  "twin_of": {
   "directory": "vectors/ac",
   "files": {
-   "ac-rules.jsonl": "78367ca08ac5db6aaadc1062491f061fafddea357439569b9590864666839bff",
+   "ac-rules.jsonl": "9036e049f211a74d65f760b32706a2b5f0ae07954239b5a05ec76911de538901",
    "ac-setups.jsonl": "d32c37ad4c4121db408c99cc590658fee407573cfa104e2054aed380e6b24c90",
-   "ac-swap.jsonl": "5b8eadd1c7ff590289db0b74638ddaf34cb85c3fb67f97c3cf8c4449e9225360"
+   "ac-swap.jsonl": "24f05631308708e919e720d5f0c8ec75d25f656d15588ae6117b25ce08eec8fe"
   }
  }
 }
