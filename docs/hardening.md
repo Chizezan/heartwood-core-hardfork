@@ -252,7 +252,10 @@ first and main source of peers, and treat a source as a hint list only.
   own addresses.
 - **Clocks.** NTP or chrony on every host; the forger refuses to sign a slot more than one slot from its
   clock. `heartwood doctor` checks `clock.sync`; `clock.vs-chain` is not built yet (operating
-  guide, section 22), so the doctor always skips it.
+  guide, section 22), so the doctor always skips it. A relay warns in its log when the middle one of the
+  last five new blocks of its peers came half a block time or more from the start of its slot (`This
+  host's clock and the chain are about ... s apart`): its clock may be wrong, or those of the hosts that
+  forge. `heartwood doctor` finds the line in `clock.symptoms`.
 - **One operator, one validator's hosts.** The relay, the forger and the failover relays all work for one
   validator (operating guide, section 1).
 - **Watch.** `heartwood doctor` (also with `--json` for your own tooling) reports the process, peers,

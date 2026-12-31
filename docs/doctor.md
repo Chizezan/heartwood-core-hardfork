@@ -75,6 +75,10 @@ What the doctor reads of this node, and what it says it cannot:
 - `process.roles` knows only Heartwood's own supervisor and the units that `heartwood service install`
   wrote. For a role under a unit of your own it warns that it cannot tell what restarts the role; that
   is no fault.
+- `clock.symptoms` passes for a relay when its log has at least 5 new blocks in the window and no line
+  that points to a wrong clock; with fewer blocks it answers `unknown`: try a longer `--window`. A clock
+  that is less than half a block time off leaves no such line, and neither does a relay of an earlier
+  release.
 - `peers.height` compares the relay with heights that can be 150 seconds old, so it allows the relay to
   be ahead by the blocks of 150 seconds and two more.
 - The doctor reads the sync state, the tip and the peers from `/network/status`. The peers are
