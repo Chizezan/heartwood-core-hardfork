@@ -167,6 +167,10 @@ impl Home {
         for kind in ["CONFIG", "DATA", "CACHE", "LOG", "TEMP"] {
             command.env_remove(format!("HEARTWOOD_PATH_{kind}"));
         }
+        // The address where a stand-in answers for the relay's own API, which no stub node opens.
+        if let Ok(address) = fs::read_to_string(self.dir.join("api-stand-in")) {
+            command.env("HEARTWOOD_TEST_API_STAND_IN", address);
+        }
         command
     }
 
@@ -3543,13 +3547,25 @@ fn relay_api(home: &Home, http: serde_json::Value) {
         ]}
     });
     let config = home.dir.join("config/heartwood/testnet");
-    fs::write(config.join(".env"), "").unwrap();
+    // A peer-to-peer address of its own, which no node on this host can hold.
+    let free = std::net::TcpListener::bind("127.0.0.9:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    let address = format!("HEARTWOOD_P2P_HOST=127.0.0.9\nHEARTWOOD_P2P_PORT={port}\n");
+    fs::write(config.join(".env"), address).unwrap();
     fs::write(config.join("peers.json"), r#"{"list":[]}"#).unwrap();
     fs::create_dir_all(config.join("crypto")).unwrap();
     for file in ["genesisBlock.json", "exceptions.json"] {
         fs::write(config.join("crypto").join(file), "{}").unwrap();
     }
     fs::write(config.join("app.json"), profile.to_string()).unwrap();
+}
+
+/// The peer-to-peer address that [`relay_api`] gives the relay of `home`.
+fn p2p_address(home: &Home) -> std::net::SocketAddr {
+    let env = home.dir.join("config/heartwood/testnet/.env");
+    let env = fs::read_to_string(env).unwrap();
+    let port = env.trim().rsplit('=').next().unwrap();
+    format!("127.0.0.9:{port}").parse().unwrap()
 }
 
 #[test]
@@ -3782,6 +3798,7 @@ fn relay_api_in_sync_when(home: &Home) -> std::sync::Arc<std::sync::atomic::Atom
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     relay_api(home, serde_json::json!({"host": "127.0.0.1", "port": port}));
+    fs::write(home.dir.join("api-stand-in"), format!("127.0.0.1:{port}")).unwrap();
     let synced = std::sync::Arc::new(AtomicBool::new(false));
     let now = std::sync::Arc::clone(&synced);
     std::thread::spawn(move || {
@@ -3950,6 +3967,135 @@ fn a_forger_started_by_hand_while_a_run_waits_for_its_relay_is_left_running_and_
         assert_eq!(stdout.contains(unsure), updated, "{what}: {stdout}");
         assert_eq!(home.inode(&home.bin()) != old, updated, "{what}");
     }
+}
+
+/// Another node on this host listens on the API port of a relay that does not run, and is in sync:
+/// its answer is not taken for the relay's. `start all --forger`, `restart all` and `update
+/// --restart` start neither the relay nor its forger and name the address, and so for the
+/// peer-to-peer address, a core's too.
+#[test]
+fn a_relay_whose_address_another_process_holds_is_not_started_and_neither_is_its_forger() {
+    let (home, synced, pass) = running_pair("address-taken");
+    synced.store(true, std::sync::atomic::Ordering::SeqCst);
+    let net = ["--network", "testnet", "--sync-timeout", "20s"];
+    let file = ["--passphrase-file", &pass];
+    let all = |words: &[&str]| home.run(&[words, &net, &file].concat());
+    let both = |status: &str| {
+        for role in ["relay", "forger"] {
+            assert_eq!(home.status(role), status, "{role}");
+        }
+    };
+    let api = fs::read_to_string(home.dir.join("api-stand-in")).unwrap();
+    let start = ["start", "all", "--forger"];
+    // Until now the stand-in was the API of the relay itself.
+    fs::remove_file(home.dir.join("api-stand-in")).unwrap();
+    let said = format!("another process on this host listens on its API address {api}");
+    ok(&home.run(&["stop", "all", "-q", "--network", "testnet"]));
+    let out = all(&start);
+    refused(&out, 1, &said);
+    both("stopped");
+    // Both roles run, as the relay did not come to its port yet: a run stops them, and says so.
+    for what in ["restart all", "update"] {
+        home.start("relay", &pass);
+        home.start("forger", &pass);
+        let old = home.inode(&home.bin());
+        let out = match what {
+            "update" => home.update(&[&["--yes", "--restart"], &file[..]].concat()),
+            _ => all(&["restart", "all"]),
+        };
+        refused(&out, 1, &said);
+        refused(&out, 1, "left stopped: heartwood-testnet-");
+        both("stopped");
+        assert_eq!(home.inode(&home.bin()), old, "{what}");
+    }
+    fs::write(home.dir.join("api-stand-in"), &api).unwrap();
+    let held = std::net::TcpListener::bind(p2p_address(&home)).unwrap();
+    let said = "listens on its peer-to-peer address";
+    refused(&all(&start), 1, said);
+    both("stopped");
+    // A core listens as its own profile says, not as the relay's does.
+    let app = home.dir.join("config/heartwood/testnet/app.json");
+    let profiles = fs::read_to_string(&app).unwrap();
+    let mut profiles: serde_json::Value = serde_json::from_str(&profiles).unwrap();
+    let mut plugins = profiles["relay"]["plugins"].clone();
+    let forger = serde_json::json!({"package": "heartwood-forger"});
+    plugins.as_array_mut().unwrap().push(forger);
+    profiles["core"]["plugins"] = plugins;
+    fs::write(&app, profiles.to_string()).unwrap();
+    home.start("core", &pass);
+    refused(&all(&["restart", "all"]), 1, said);
+    assert_eq!(home.status("core"), "stopped");
+    drop(held);
+}
+
+/// A start is not refused by mistake: beside another instance with the same port on another
+/// address, when the process that held the address ends in that moment, and for a role that
+/// another hand has started meanwhile, which is said as before.
+#[test]
+fn a_relay_beside_another_instance_or_right_after_its_own_end_is_started() {
+    let (home, synced, pass) = running_pair("address-free");
+    synced.store(true, std::sync::atomic::Ordering::SeqCst);
+    let net = ["--network", "testnet", "--sync-timeout", "20s"];
+    let all = [&["start", "all", "--forger"], &net[..]].concat();
+    let all = [&all[..], &["--passphrase-file", &pass]].concat();
+    let address = p2p_address(&home);
+    let stop = || ok(&home.run(&["stop", "all", "-q", "--network", "testnet"]));
+    let started = |out: &Output| {
+        let stdout = ok(out);
+        for role in ["relay", "forger"] {
+            let line = format!("started heartwood-testnet-{role}");
+            assert!(stdout.contains(&line), "{stdout}");
+            assert_eq!(home.status(role), "online");
+        }
+    };
+    stop();
+    let beside = std::net::SocketAddr::new("127.0.0.10".parse().unwrap(), address.port());
+    let beside = std::net::TcpListener::bind(beside).unwrap();
+    started(&home.run(&all));
+    drop(beside);
+    stop();
+    let ends = std::net::TcpListener::bind(address).unwrap();
+    let ending = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        drop(ends);
+    });
+    started(&home.run(&all));
+    ending.join().unwrap();
+}
+
+/// A relay that its unit runs is refused in the same way, whatever port this command's own
+/// environment names, which the unit does not see; a unit with a setting of its own for that
+/// address, which is not read here, is left to its start.
+#[test]
+fn a_unit_whose_relay_would_find_its_address_held_is_not_started() {
+    let (home, _synced, pass) = running_pair("address-taken-unit");
+    ok(&home.run(&["stop", "all", "-q", "--network", "testnet"]));
+    install_relay_unit(&home, &pass);
+    let units = unit_stand_in(&home);
+    let _roles = UnitRoles(&home, &units);
+    let held = std::net::TcpListener::bind(p2p_address(&home)).unwrap();
+    let start = || {
+        let start = ["start", "all", "--no-wait", "--network", "testnet"];
+        let mut start = under_units(home.command(&start), &units);
+        start.env("HEARTWOOD_P2P_PORT", "9").output().unwrap()
+    };
+    let said = format!(
+        "heartwood-testnet-relay: not started: another process on this host listens on its peer-to-peer address {}",
+        p2p_address(&home)
+    );
+    refused(&start(), 1, &said);
+    let calls = fs::read_to_string(units.join("calls.log")).unwrap_or_default();
+    assert!(!calls.contains(" start "), "{calls}");
+    let unit = "config/systemd/user/heartwood-testnet-relay.service.d";
+    fs::create_dir(home.dir.join(unit)).unwrap();
+    let own = "[Service]\nEnvironment=HEARTWOOD_P2P_PORT=9\n";
+    fs::write(home.dir.join(unit).join("port.conf"), own).unwrap();
+    let stdout = ok(&start());
+    assert!(
+        stdout.contains("started heartwood-testnet-relay"),
+        "{stdout}"
+    );
+    drop(held);
 }
 
 #[test]

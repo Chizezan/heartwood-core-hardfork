@@ -111,6 +111,38 @@ impl CoreNodeView {
         let p2p = p2p.map_err(|_| options_refused(&config.paths.config))?;
         Ok((config, p2p))
     }
+
+    /// The addresses a start of `instance` listens on, as that start reads them, each with what it
+    /// is: its peer-to-peer address and its API's, when it serves one. None for a forger.
+    pub(crate) fn listens(
+        &self,
+        instance: &Instance,
+    ) -> Result<Vec<(&'static str, SocketAddr)>, NodeViewError> {
+        let role = match instance.role {
+            heartwood_cli::Role::Forger => return Ok(Vec::new()),
+            heartwood_cli::Role::Relay => config::Role::Relay,
+            heartwood_cli::Role::Core => config::Role::Core,
+            heartwood_cli::Role::Indexer => config::Role::Indexer,
+        };
+        let (config, p2p) = self.load_relay(instance, role)?;
+        let refused = |_| options_refused(&config.paths.config);
+        let ports = config.crypto.network.ports.as_ref();
+        let api = if role == config::Role::Indexer {
+            let port = ports.map(|ports| ports.indexer);
+            let server = options::indexer(&config.entry(Package::Indexer), port);
+            server.map_err(refused)?.map(|server| server.address)
+        } else if config.components.contains(&Package::Api) {
+            let port = ports.map(|ports| ports.api);
+            let api = options::api(&config.entry(Package::Api), port).map_err(refused)?;
+            api.filter(|api| api.enabled).map(|api| api.address)
+        } else {
+            None
+        };
+        let p2p = ("peer-to-peer", SocketAddr::new(p2p.host, p2p.port));
+        Ok(std::iter::once(p2p)
+            .chain(api.map(|api| ("API", api)))
+            .collect())
+    }
 }
 
 /// A refusal of a component's options, which live in `app.json`.

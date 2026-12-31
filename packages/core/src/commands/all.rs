@@ -239,7 +239,9 @@ impl Lifecycle for Ops {
             Role::Indexer => &[Role::Core, Role::Relay],
         };
         super::core::refuse_running(instance, others)?;
-        if let Some(unit) = self.unit(instance)? {
+        let unit = self.unit(instance)?;
+        refuse_taken(instance, unit.as_ref())?;
+        if let Some(unit) = unit {
             let mut out = |line: String| say(self.quiet, line);
             let pid = match self.undoing.get() {
                 true => unit.start_again(instance, &mut out)?,
@@ -306,6 +308,64 @@ impl Lifecycle for Ops {
         unit.wants_stopped_relay(instance)
             .filter(|_| instance.role == Role::Forger)
     }
+}
+
+/// Refuse the start of `instance`, which does not run, while another process listens on an address
+/// it is to listen on: it would end at its start, again and again, and the answers of that other
+/// process, another node perhaps, would be taken for its own. An address that cannot be read, and
+/// any other trouble with one, is left to the start itself. For the node of `unit` the settings of
+/// this command's own environment do not count, and nothing is refused where the unit has some of
+/// its own for the peer-to-peer address.
+fn refuse_taken(instance: &Instance, unit: Option<&UnitNode>) -> Result<(), ProcessError> {
+    let mut view = crate::doctor_view::CoreNodeView::from_process();
+    if let Some(unit) = unit {
+        let set = |key: &str| {
+            let file = unit.file.as_deref()?;
+            let lines = systemctl::unit_lines(file, &unit.drop_in_paths(), key).ok()?;
+            let own = |value: &str| key != "Environment" || value.contains("HEARTWOOD_P2P_");
+            Some(lines.iter().any(|(_, value)| own(value)))
+        };
+        let keys = ["Environment", "EnvironmentFile", "PassEnvironment"];
+        if keys.into_iter().any(|key| set(key).unwrap_or(true)) {
+            return Ok(());
+        }
+        view.process
+            .retain(|(name, _)| !name.starts_with("HEARTWOOD_P2P_"));
+    }
+    let listens = view.listens(instance).unwrap_or_default();
+    // Test seam: the address where a test answers for the API of a stub node, which opens none.
+    #[cfg(feature = "test-program")]
+    let listens = {
+        let stand_in = std::env::var("HEARTWOOD_TEST_API_STAND_IN").unwrap_or_default();
+        let mut listens = listens;
+        listens.retain(|(_, address)| address.to_string() != stand_in);
+        listens
+    };
+    // Bound as the node binds it (with SO_REUSEADDR), and let go at once.
+    let taken = |address: std::net::SocketAddr| {
+        let bound = std::net::TcpListener::bind(address);
+        bound.is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+    };
+    for (what, address) in listens {
+        // A process that ends in this moment may hold it a little longer.
+        let held = (0..20).all(|look| {
+            if look > 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            taken(address)
+        });
+        if held {
+            // Its own, started by another hand meanwhile.
+            super::core::refuse_running(instance, &[instance.role])?;
+            return Err(ProcessError::Refused {
+                name: instance.name(),
+                reason: format!(
+                    "not started: another process on this host listens on its {what} address {address}: stop that process, or give each instance on this host its own ports"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Why a relay's sync cannot be read when it serves no API.
