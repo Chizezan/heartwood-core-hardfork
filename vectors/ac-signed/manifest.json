@@ -117,7 +117,7 @@
   "sha256": "fb7ce7b79cd4c39b408af86d18c0395a1ab42f3497947b58d41c6d23be47ef2f"
  },
  "signatures": "real ML-DSA-65, deterministic (FIPS 204, rnd = 0), made by tools/sign-fixtures and accepted by both verifiers",
- "spec_sha256": "7c89fa9012fe65d2a77a355dcaa96de49eb33bc2ae5ee856500233804c629acd",
+ "spec_sha256": "2f922669aa64184d0a65d9e6cefcad545c58340d4f7edf88211066a568e4c480",
  "status": "the twin of vectors/ac with real keys: vectors/ac is the rule set; candidates as it is",
  "total_records": 895,
  "twin_of": {

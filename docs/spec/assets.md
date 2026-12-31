@@ -183,13 +183,10 @@ point to the names, bodies and rules in this file.
 
 **The last slot.** A block's slot comes from the header's timestamp, a `u32` count of seconds, at 8 seconds a
 slot (`blocks.md`). The last slot any header can express is `floor((2^32 - 1) / blockTime)`, which is 536,870,911 at the `blockTime`
-of 8 that holds on every network of this release, about 136 years after the epoch. An unlock slot above it is refused at decode, so, while `blockTime` keeps its value, no entry is created that no block could
-ever release (a network by height may change it, below). A hash lock's expiry height needs no such bound: its claim stays possible whatever the expiry. An unlock slot is
-a slot number. On a network whose rounds are by slot, every network that enforces finality among them, the block time
-is the first milestone entry's for the life of the chain (`config.md` refuses another value, `block_time_changed`;
-`docs/finality.md` section 3.3), so the clock time of a stored slot never moves. On a network whose rounds are by
-height a later milestone could change `blockTime`; the clock time of every stored slot would then move with it, and the
-`unlock_time` of a view is the time for the `blockTime` in force.
+of 8 that holds on every network of this release, about 136 years after the epoch. An unlock slot above it is refused at decode, so no entry is created that no block could
+ever release. A hash lock's expiry height needs no such bound: its claim stays possible whatever the expiry. An unlock slot is
+a slot number. The block time is the first milestone entry's for the life of the chain (`config.md` refuses another value,
+`block_time_changed`; `docs/finality.md` section 3.3), so the clock time of a stored slot never moves.
 
 ```example last_slot
 header_timestamp_maximum = 4294967295
