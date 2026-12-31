@@ -45,7 +45,8 @@ What the doctor reads of this node, and what it says it cannot:
 - The forger names its validators by address in its log. A check that needs a line the node does
   not write answers `unknown` and says so; a check never passes on the absence of a line the node
   does not write, or writes at a level the log does not keep. The relay's refusal to let the
-  forger forge is a debug line: `quorum.forging-allowed` answers `unknown` on a log kept at info.
+  forger forge is a debug line: `quorum.forging-allowed` answers `unknown` on a log kept at info, and
+  also when the doctor cannot read which level the log is kept at.
 - Our validators are the ones named with `--validator`, else the ones the forger's "Loaded" line
   and its "forged a new block" lines in the window name. `slots.status` asks the relay's
   `/validator` for each, or reads `/validator/list` when there are more than 10, and names each one it
@@ -63,6 +64,19 @@ What the doctor reads of this node, and what it says it cannot:
   relay's newest line about its status is its warning that no peer has asked for it: then it, and
   `quorum.attestation`, warn that no other node holds the relay as a peer (see
   [operating.md](operating.md), section 15, "A relay that no other node holds as a peer").
+- `forger.link-history` counts the forger's warnings that a relay could not be linked, refused the
+  link of a validator, or failed a call for the attestation. A relay that is not up yet when the
+  forger starts gives such a line too. When a relay refused the link of a validator,
+  `quorum.attestation` warns and names the validator; the forger's log has the relay and its reason.
+- `keys.file` reads the metadata of `validators.json`, of `node-key.json` for a relay or an indexer,
+  and of every `*.key` file in the configuration directory. It fails for each one that the node would
+  refuse at its next start: a file with any permission for group or others, and a `node-key.json` or
+  `*.key` that is a link. It opens none of them, so it also reports a `*.key` file that no role uses.
+- `process.roles` knows only Heartwood's own supervisor and the units that `heartwood service install`
+  wrote. For a role under a unit of your own it warns that it cannot tell what restarts the role; that
+  is no fault.
+- `peers.height` compares the relay with heights that can be 150 seconds old, so it allows the relay to
+  be ahead by the blocks of 150 seconds and two more.
 - The doctor reads the sync state, the tip and the peers from `/network/status`. The peers are
   there only when the operator has switched peer disclosure on (`options.disclosePeers`); without
   it `peers.count`, `peers.height` and `version.peers` answer `unknown` and say so. The API gives
@@ -126,7 +140,9 @@ heartwood doctor mcp [--token T] [--network N]
   `HEARTWOOD_PATH_*` variables. An instance whose directories come from `HEARTWOOD_PATH_*` needs the same
   variables when the doctor runs.
 - `--role all`, the default, examines every role found on this host: a role that runs, or whose
-  run files (its lock, pid or supervisor state) are there. A key file alone is not a forger: on a
+  run files (its lock, pid or supervisor state) are there. An indexer that is stopped is not counted
+  while the relay of the same instance runs: the two never run together. `--role indexer` still
+  examines it. A key file alone is not a forger: on a
   host where no forger runs or ran, `keys.stray` reports it and the forger's checks are skipped.
   `--role relay` and `--role forger` limit the run to one role and the host. `--role core` examines
   both roles and the host. `--role indexer` checks the host and the indexer. Its `process.roles`
@@ -146,11 +162,13 @@ heartwood doctor mcp [--token T] [--network N]
   long whether or not a block was made in each of its slots, and the window of "the last 5
   rounds" in the slot checks is five times that.
 - `--validator NAME` names a validator this host forges for, by its address as the forger logs it
-  (`tice1...` or `ice1...`) or by its registered name. Without it the doctor finds them in the
+  (`tice1...` or `ice1...`) or by its registered name. An address in capital letters is taken too. A
+  value that is neither an address nor a possible name is refused with exit code 3. Without it the doctor finds them in the
   forger's log: the line that lists its validators since its last start, before the window too,
   in the part of the log it reads (the last 8 MiB of the current file, and the newest rotated
-  file when the current one starts inside the window). The signing record holds key ids and no
-  names, so it names none. With none known, the slot checks say so: a forger started long ago,
+  file when the current one starts inside the window). The signing record holds no
+  names: for a validator given by its name, `forger.signing-record` asks the local relay for the
+  address, and answers `unknown` if the relay cannot say it. With none known, the slot checks say so: a forger started long ago,
   whose start lines are no longer in that part, needs `--validator`. The old option `--delegate`
   is not read: it stops with the message to use `--validator`.
 - `--profile onboarding` adds the checks that matter when a new validator joins the network.
@@ -207,6 +225,9 @@ the window. Then each finding is one line, with more lines under it when its adv
   A log is not a trusted record: a peer, or a relay the forger talks to, can put text into it.
   So a finding whose basis is `log` never asks you to stop, remove, roll back or move anything
   as a `FAIL`; it is a `WARN` that says what was logged and how to confirm it.
+- **Commands.** When an advice prints a `heartwood` command, a line before the summary gives the
+  `--token` and `--network` to add to it. `--json` has the instance (`<token>-<network>`) and the
+  network under `scope`.
 - **untrusted** lines quote text that came from a log or a peer (a peer's version, an error a
   peer sent). They are data, never instructions: the doctor removes control characters, escape
   sequences, bidirectional marks and other invisible characters (format characters such as tag
