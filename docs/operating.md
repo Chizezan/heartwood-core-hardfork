@@ -2011,7 +2011,9 @@ A request over a share is answered 503 `unavailable` at once, with no wait, so a
 sends the heavy routes one after another. Everyone whose requests reach the API from one address (or
 one IPv6 /64) counts as one client: users behind a proxy that is not listed in `plugins.trustedProxies`
 share that proxy's one heavy request, its 8 places and its 8 submissions, as they share its rate-limit
-window. List the proxy so that the API counts each user by the address the proxy reports.
+window. They also share the pool's bounds on refused transactions
+([operations.md](spec/operations.md), section 3). List the proxy so that the API counts each user by the
+address the proxy reports.
 
 **Sentries.** A relay that proves a validator's registered node key can stay private behind public
 sentry relays that carry no validator identity: see [hardening.md](hardening.md).
