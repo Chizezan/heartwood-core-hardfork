@@ -378,6 +378,8 @@ impl P2pServer {
                     Key::Address(at) => node.is_none() && ip.to_canonical() == at,
                 };
                 if held {
+                    // The sanction alone ends the socket: its close bans nobody.
+                    hammer.refused(*session);
                     let _ = control.send(Control::Close);
                 }
             }
