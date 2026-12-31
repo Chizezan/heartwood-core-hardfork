@@ -225,6 +225,17 @@ class Codec(unittest.TestCase):
             self.assertEqual(MK.payload_root(ids).hex(), r["output"]["payload_root"])
             self.assertEqual(MK.witness_root([t[len(M.encode_u(x, None)):] for t, x in zip(ts, txs)]).hex(), r["output"]["witness_root"])
 
+    def test_each_reserved_header_field_has_a_record_with_a_byte_in_it_alone(self):
+        # blocks.md section 1: the three fields that are zero until finality is switched on
+        whole = [r for r in by_op("I04", "header_decode") if r["output"].get("refusal") == "reserved_field_nonzero"
+                 and len(r["input"]["header"]) == 2 * 249]
+        for first, end, name in ((209, 213, "max_height_previously_forged"), (213, 217, "max_height_prevoted"),
+                                 (217, 249, "validator_set_hash")):
+            alone = [r for r in whole if [i for i, x in enumerate(bytes.fromhex(r["input"]["header"])[209:], 209) if x]
+                     and all(first <= i < end for i, x in enumerate(bytes.fromhex(r["input"]["header"])[209:], 209) if x)]
+            self.assertEqual(len(alone), 1, name)
+            self.assertEqual(alone[0]["note"], name + " nonzero")
+
     def test_hashes_roots_and_numbers(self):
         for r in by_op("I05", "economics_hash"):
             i = r["input"]
