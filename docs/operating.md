@@ -225,6 +225,11 @@ process's environment (under a unit, its `Environment=` lines), never from `.env
 before it reads that file. `env set` refuses these five names, and a start whose `.env` holds one warns
 that the line is not read.
 
+SQLite's own temporary files, up to about 170 MB for a moment with the largest block, go to the data
+directory of a node that `start` or an installed unit runs. Set `SQLITE_TMPDIR` to choose another folder;
+under `start` a `TMPDIR` that is set is kept too, and an empty `SQLITE_TMPDIR` gives the system's folder. A
+node run by hand with `<role> run` uses `SQLITE_TMPDIR`, `TMPDIR` or `/var/tmp`, in this order.
+
 The configuration directory holds:
 
 | File | Read by | What it is |
@@ -1562,7 +1567,10 @@ the new file in place and run `systemctl --user daemon-reload`.
 `XDG_*_HOME` values (section 4). The node under the unit therefore uses the same database, signing
 record and lock as the `heartwood` commands you run from that shell, whatever the service manager's own
 environment holds. If you move a directory later, install the unit again. Stop a role you started with
-`start` before you enable its unit: the unit's node refuses to start while it runs.
+`start` before you enable its unit: the unit's node refuses to start while it runs. The unit also sets
+`SQLITE_TMPDIR` to the data directory; a `TMPDIR` does not change that, a line
+`Environment=SQLITE_TMPDIR=...` in a drop-in does. A unit written by an earlier version has no such line:
+install it again.
 
 **The service manager.** The unit sets `HEARTWOOD_SERVICE_MANAGER=systemd`, `HEARTWOOD_SERVICE_UNIT`
 to its own name and `HEARTWOOD_SERVICE_SCOPE` to `user` or `system`, which the node records at its
@@ -2511,6 +2519,9 @@ of every asset's counters (form 2 of the layer part, [state.md](spec/state.md));
 grows with the number of assets. A build that does not know form 2 refuses those records at its start and replays the
 relay's state from the stored blocks, which writes every undo record again: nothing is lost, and that start takes the
 time of a replay. A chain without the asset layer is not affected: its records are unchanged.
+
+At a start the relay puts the undo records of the last blocks back in memory, at most 256 MiB and one record.
+When it leaves older ones in the store, it says so in one line of its log; nothing has to be done.
 
 Upgrade well before the earliest activation height. With failover relays, upgrade them one at a time and
 keep the forger pointing at one that runs. Before an activation, the first relay in the forger's list
