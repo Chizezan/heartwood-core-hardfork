@@ -83,7 +83,13 @@ pub(super) fn read_block(
             if index > tip.height {
                 return Err(ApiError::new(ApiCode::IndexerBehind));
             }
-            let found = by_height(index)?.ok_or_else(|| ApiError::new(ApiCode::BlockNotFound))?;
+            let Some(found) = by_height(index)? else {
+                // The hash of a block names another block than an index that has none.
+                return Err(ApiError::new(match hash {
+                    Some(hash) if by_hash(&hash)?.is_some() => ApiCode::BlockIdentifierConflict,
+                    _ => ApiCode::BlockNotFound,
+                }));
+            };
             match hash {
                 Some(hash) if hash != found.id => {
                     Err(ApiError::new(ApiCode::BlockIdentifierConflict))

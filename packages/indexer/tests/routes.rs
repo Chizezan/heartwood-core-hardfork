@@ -741,6 +741,74 @@ fn terms_sharing_and_declarations_are_read_at_the_block_a_request_names() {
     }
 }
 
+/// The routes that are read at the block a `block_identifier` names, with what else each needs.
+fn routes_of_a_named_block() -> Vec<(&'static str, Value)> {
+    let of_validator = json!({ "validator_identifier": { "name": "alpha" } });
+    vec![
+        ("/validator/declarations", of_validator.clone()),
+        ("/validator/penalties", of_validator.clone()),
+        ("/name/list", json!({})),
+        ("/validator/sharing", of_validator.clone()),
+        ("/validator/funding", of_validator.clone()),
+        ("/validator/reliability", of_validator.clone()),
+        ("/validator/snapshot", json!({})),
+        ("/validator/terms", of_validator),
+    ]
+}
+
+#[test]
+fn an_index_and_a_hash_that_disagree_are_refused_alike_by_every_route_that_names_a_block() {
+    let c = chain("named-block");
+    let known = hex(&block_id(2));
+    let unknown = "ab".repeat(32);
+    let cases = [
+        // No block has an index below 1: the hash of a block names another one.
+        (
+            json!({ "index": 0, "hash": known }),
+            (400, "block_identifier_conflict"),
+        ),
+        (
+            json!({ "index": -3, "hash": known }),
+            (400, "block_identifier_conflict"),
+        ),
+        (
+            json!({ "index": 0, "hash": unknown }),
+            (404, "block_not_found"),
+        ),
+        (json!({ "index": 0 }), (404, "block_not_found")),
+        (json!({ "hash": unknown }), (404, "block_not_found")),
+        (
+            json!({ "index": 3, "hash": known }),
+            (400, "block_identifier_conflict"),
+        ),
+        (
+            json!({ "index": 3, "hash": unknown }),
+            (400, "block_identifier_conflict"),
+        ),
+        (
+            json!({ "index": 99, "hash": known }),
+            (503, "indexer_behind"),
+        ),
+    ];
+    for (named, wanted) in &cases {
+        let block = c
+            .fixture
+            .ask("/block", json!({ "block_identifier": named }));
+        assert_eq!(refusal(&block), *wanted, "/block {named}");
+        for (path, mut body) in routes_of_a_named_block() {
+            body["block_identifier"] = named.clone();
+            let reply = c.fixture.ask(path, body);
+            assert_eq!(refusal(&reply), *wanted, "{path} {named}");
+            assert_eq!(reply.body, block.body, "{path} {named}");
+        }
+    }
+    for (path, mut body) in routes_of_a_named_block() {
+        body["block_identifier"] = json!({ "index": 2, "hash": known });
+        let reply = c.fixture.ask(path, body);
+        assert_eq!(ok(&reply)["block_identifier"]["hash"], known, "{path}");
+    }
+}
+
 #[test]
 fn a_revert_takes_back_the_key_events_and_the_round_snapshots_with_the_blocks() {
     let mut c = chain("revert");
