@@ -94,7 +94,7 @@ fn the_configuration_lists_the_milestones_up_to_the_tip_and_names_the_next_one()
     first["height"] = json!(1);
     let mut later = configuration["milestone"].clone();
     later["height"] = json!(50);
-    later["blockTime"] = json!(4);
+    later["feeBasisPoints"] = json!(4);
     let milestones = heartwood_crypto::Milestones::load(
         &json!({ "milestones": [first, later] }).to_string(),
         heartwood_primitives::Hrp::Tice,
@@ -116,7 +116,7 @@ fn the_configuration_lists_the_milestones_up_to_the_tip_and_names_the_next_one()
     let body = answered(&reply);
     assert_eq!(body["milestones"].as_array().map(Vec::len), Some(1));
     assert_eq!(body["next_milestone"], json!({ "height": 50 }));
-    assert_eq!(body["milestone"]["blockTime"], 8);
+    assert_eq!(body["milestone"]["feeBasisPoints"], 9000);
 }
 
 #[test]

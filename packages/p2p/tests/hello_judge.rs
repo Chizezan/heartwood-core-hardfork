@@ -68,7 +68,7 @@ fn the_protocol_version_is_the_latest_entry_at_or_below_the_tip_and_the_next_the
     let entries = json!({"milestones": [
         {"height": 1, "activeValidators": 53, "blockTime": 8, "protocolVersion": 1},
         {"height": 1000, "protocolVersion": 2},
-        {"height": 2000, "blockTime": 7},
+        {"height": 2000, "validator.revokeDelay": 107},
         {"height": 3000, "protocolVersion": 3},
     ]});
     let milestones =

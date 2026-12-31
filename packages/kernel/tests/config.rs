@@ -43,9 +43,9 @@ fn entry() -> Value {
     })
 }
 
-/// The four texts of a devnet: two entries, the second raising the block time.
+/// The four texts of a devnet: two entries, the second raising the revoke delay.
 fn devnet() -> CryptoTexts {
-    let milestones = json!({"milestones": [entry(), {"height": 2, "blockTime": 9}]});
+    let milestones = json!({"milestones": [entry(), {"height": 2, "validator.revokeDelay": 107}]});
     CryptoTexts {
         network: Some(NETWORK.to_owned()),
         milestones: Some(milestones.to_string()),
@@ -104,8 +104,8 @@ fn the_devnet_files_load_and_are_complete() {
     let files = crypto::parse(&devnet()).expect("the texts load");
     assert_eq!(files.network.chain_id, 27668);
     assert_eq!(files.milestones.all().len(), 2);
-    assert_eq!(files.milestones.at(1).block_time, Some(8));
-    assert_eq!(files.milestones.at(54).block_time, Some(9));
+    assert_eq!(files.milestones.at(1).revoke_delay, Some(106));
+    assert_eq!(files.milestones.at(54).revoke_delay, Some(107));
     files
         .milestones
         .require_complete()
@@ -622,7 +622,7 @@ fn a_file_with_entries_appended_after_the_recorded_ones_passes_and_a_changed_rec
     crypto::check_manifest(&dir, &files).expect("every appended entry follows the recorded ones");
     // A recorded entry that changed: refused as before, whatever follows it.
     let changed = with_entries(|entries| {
-        entries[1]["blockTime"] = json!(10);
+        entries[1]["validator.revokeDelay"] = json!(108);
         entries.push(json!({"height": 3, "blockTime": 8}));
     });
     let files = crypto::parse(&changed).expect("the texts load");
