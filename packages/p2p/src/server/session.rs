@@ -480,6 +480,8 @@ impl ServerSession {
                 "Peer {} needs a protocol upgrade (incompatible_protocol). Closing the old session",
                 gate.ip
             );
+            // The change alone ends the socket: its close bans nobody.
+            gate.bans.refused(gate.session);
             return Some(Stop::Close(1005));
         }
         None
