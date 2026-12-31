@@ -121,6 +121,9 @@ pub struct Update {
     /// Print nothing but errors and questions.
     #[arg(long, short)]
     pub quiet: bool,
+    /// Exit with 10 when --check finds a newer release and with 11 when a release was installed; 0 then means there was nothing to do.
+    #[arg(long, conflicts_with = "rollback")]
+    pub exit_code: bool,
     /// Test builds only: trust this ML-DSA-65 key (DER SubjectPublicKeyInfo) instead of the pinned
     /// release keys.
     #[cfg(feature = "test-program")]
@@ -226,11 +229,29 @@ fn app_refusal(command: &super::Command) -> Option<String> {
     ))
 }
 
+/// How a run of `update` that did not fail ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Done {
+    /// The newest release, or the one asked for, is installed: nothing to install.
+    Nothing,
+    /// `--check` found a newer release.
+    Available,
+    /// A release was installed, or the previous binary put back.
+    Installed,
+}
+
 /// Run `update`.
 pub fn run(update: Update) -> ExitCode {
     let quiet = update.quiet || update.json;
+    let told = update.exit_code;
     let mut say = |line: String| super::say(quiet, line);
-    crate::exit(Run::new(update).and_then(|run| run.go(&mut say)))
+    match Run::new(update).and_then(|run| run.go(&mut say)) {
+        // Only with `--exit-code`: a script or a timer that takes every other status for a failure
+        // runs on as before.
+        Ok(Done::Available) if told => ExitCode::from(10),
+        Ok(Done::Installed) if told => ExitCode::from(11),
+        done => crate::exit(done.map(drop)),
+    }
 }
 
 fn message(e: impl std::fmt::Display) -> String {
@@ -309,7 +330,7 @@ impl Run {
         Ok(Box::new(source))
     }
 
-    fn go(self, say: &mut dyn FnMut(String)) -> Result<(), String> {
+    fn go(self, say: &mut dyn FnMut(String)) -> Result<Done, String> {
         if self.update.check {
             return self.check(say);
         }
@@ -327,7 +348,7 @@ impl Run {
         swap::sweep(&self.target, &self.update_dir());
         staging::sweep(&self.data_root);
         if self.update.rollback {
-            return self.rollback(say);
+            return self.rollback(say).map(|()| Done::Installed);
         }
         let (channel, note) = self.channel()?;
         let request = decide::Request {
@@ -351,7 +372,7 @@ impl Run {
                 }
                 self.print_json(&format!(r#"{{"installed":"{tag}","up_to_date":true}}"#));
                 say(behind.unwrap_or_else(|| format!("up to date: {tag}")) + &note);
-                return Ok(());
+                return Ok(Done::Nothing);
             }
             Step::Install { from, to, .. } => (from, to),
         };
@@ -368,7 +389,7 @@ impl Run {
         drop(source);
         let done = self.install(&staged, from.as_ref(), say);
         let _ = staged.staging.remove();
-        done
+        done.map(|()| Done::Installed)
     }
 
     /// The network's channel file, checked, and refused when it was issued before the newest one
@@ -426,18 +447,25 @@ impl Run {
     }
 
     /// `--check`: the newest release against the installed one.
-    fn check(&self, say: &mut dyn FnMut(String)) -> Result<(), String> {
+    fn check(&self, say: &mut dyn FnMut(String)) -> Result<Done, String> {
         let (channel, note) = self.channel()?;
         let channel = channel.current().map_err(message)?;
-        let installed = crate::RELEASE.unwrap_or("none");
-        let (newer, line) = check_line(installed, &channel.newest);
+        let installed = match installed() {
+            Installed::Stamped(tag) => tag.to_string(),
+            Installed::Unstamped => "none".to_owned(),
+        };
+        let (newer, line) = check_line(&installed, &channel.newest);
         let (newest, lowest) = (&channel.newest, &channel.lowest_supported);
         self.print_json(&format!(
             r#"{{"network":"{}","installed":"{installed}","newest":"{newest}","lowest_supported":"{lowest}","update_available":{newer}}}"#,
             self.network
         ));
         say(line + &note);
-        Ok(())
+        Ok(if newer {
+            Done::Available
+        } else {
+            Done::Nothing
+        })
     }
 
     fn print_json(&self, text: &str) {

@@ -614,6 +614,47 @@ fn check_does_not_take_a_release_to_install_and_restart_is_not_one_of_the_role_f
     assert!(!home.update_dir().exists());
 }
 
+/// `--exit-code` tells the three good ends apart: 0 for nothing to do, 10 for a newer release that
+/// `--check` found, 11 for a release installed. Without it each of them ends with 0, and a failure
+/// ends with 1 in both cases.
+#[test]
+fn with_exit_code_the_status_says_whether_there_was_an_update() {
+    let home = Home::new("exit-code");
+    home.good_release();
+    let code = |args: &[&str], installed: Option<&str>| {
+        let mut update = built_updater(&home, args);
+        if let Some(tag) = installed {
+            update.env("HEARTWOOD_TEST_INSTALLED_TAG", tag);
+        }
+        update.output().unwrap().status.code()
+    };
+    let (older, newer) = (Some("v0.1.0-testnet.3"), Some("v0.3.0-testnet.1"));
+    for (args, installed, wanted) in [
+        (&["--check"][..], older, 10),
+        (&["--check", "--json"], None, 10),
+        (&["--check"], Some(TAG), 0),
+        (&["--check"], newer, 0),
+        (&["--yes"], Some(TAG), 0),
+        (&["--yes"], newer, 0),
+        (&["--yes", "--json"], older, 11),
+        (&["--yes", "--reinstall"], Some(TAG), 11),
+        (&["--yes", "--to", "v0.2.0"], older, 1),
+    ] {
+        let with = [args, &["--exit-code"]].concat();
+        assert_eq!(
+            code(&with, installed),
+            Some(wanted),
+            "{with:?} {installed:?}"
+        );
+        let plain = if wanted == 1 { 1 } else { 0 };
+        assert_eq!(code(args, installed), Some(plain), "{args:?} {installed:?}");
+    }
+    fs::remove_file(home.release().join("channel-testnet.json")).unwrap();
+    assert_eq!(code(&["--check", "--exit-code"], older), Some(1));
+    let out = rollback_with(&home, &["--exit-code"]);
+    refused(&out, 2, "cannot be used with");
+}
+
 #[test]
 fn an_expired_or_missing_channel_file_is_an_error_and_never_up_to_date() {
     let home = Home::new("stale");
