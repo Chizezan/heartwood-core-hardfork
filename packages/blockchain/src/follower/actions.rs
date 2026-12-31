@@ -18,8 +18,8 @@ use super::{
 };
 use crate::errors::NodeError;
 use crate::fork_choice::{
-    ABANDON_FOR, ABANDONED_KEPT, ASIDE_KEPT, ASIDE_MOST, ASIDE_TIMES, BranchOffer, RETRY_FIRST,
-    RETRY_STEPS, SwitchOutcome, TipClaim,
+    ABANDON_FOR, ABANDONED_KEPT, ASIDE_KEPT, ASIDE_MOST, ASIDE_TIMES, BranchOffer, Choice,
+    RETRY_FIRST, RETRY_STEPS, SwitchOutcome, TipClaim,
 };
 use crate::node::ChainStatus;
 use crate::processor::{BAD_BLOCK_SIGNATURE, IncomingBlock, Verdict};
@@ -406,11 +406,22 @@ impl<N: Network, H: Handoff> Follower<N, H> {
         Ok(Event::Quiet)
     }
 
+    /// The node's choice among `claims`; `None` when it did not answer.
+    async fn choice(&self, claims: Vec<TipClaim>) -> Result<Option<Choice>, FollowerError> {
+        match self.p.node.choose(claims).await {
+            Ok(choice) => Ok(Some(choice)),
+            Err(NodeError::Stopped(_)) => Err(FollowerError::NodeStopped),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Ask the node to choose among the tips the peers name, without the candidates that failed
     /// lately and the peers left alone; true when it chose one ([`Follower::candidate`]). Unless
     /// `always`, only when the claims or the tip changed since the last look. The peers whose
     /// branch conflicts with local finality are told to the network side. A parked branch goes on
     /// when its wait is over, and no other is chosen before: the node keeps one copy at a time.
+    /// The claim of a peer whose last branch failed is chosen when no other peer's is
+    /// ([`super::turns`]).
     async fn look_for_candidate(&mut self, always: bool) -> Result<bool, FollowerError> {
         let now = Instant::now();
         if let Some((claim, spent, judged, until)) = self.parked {
@@ -422,6 +433,7 @@ impl<N: Network, H: Handoff> Follower<N, H> {
             return Ok(true);
         }
         (self.aside).retain(|(_, until)| now < *until);
+        self.failed.forget(now);
         // A candidate that waited is remembered a while longer, to count its waits in a row.
         self.abandoned.retain(|(_, _, until, waits)| {
             now < *until || (*waits > 0 && now.saturating_duration_since(*until) < ABANDON_FOR)
@@ -446,11 +458,19 @@ impl<N: Network, H: Handoff> Follower<N, H> {
         if claims.is_empty() {
             return Ok(false);
         }
-        let choice = match self.p.node.choose(claims).await {
-            Ok(choice) => choice,
-            Err(NodeError::Stopped(_)) => return Err(FollowerError::NodeStopped),
-            Err(_) => return Ok(false),
+        let others: Vec<TipClaim> = (claims.iter())
+            .filter(|claim| !self.failed.holds(claim.peer))
+            .copied()
+            .collect();
+        let Some(mut choice) = self.choice(claims).await? else {
+            return Ok(false);
         };
+        if (choice.chosen).is_some_and(|claim| self.failed.holds(claim.peer))
+            && !others.is_empty()
+            && let Some(first) = self.choice(others).await?.and_then(|other| other.chosen)
+        {
+            choice.chosen = Some(first);
+        }
         for (peer, claimed) in &choice.conflicting {
             self.p.network.conflicting(*peer, *claimed);
         }
@@ -721,10 +741,14 @@ impl<N: Network, H: Handoff> Follower<N, H> {
             } else {
                 self.leave_alone(claim.peer, wait);
             }
-        } else if !served && !own_trouble && !self.stopped() {
+        } else if served {
+            self.failed.good(claim.peer);
+        } else if !own_trouble && !self.stopped() {
             let once = if not_yet.is_some() { spent } else { judged };
             let rest = spent.saturating_sub(once).saturating_mul(ASIDE_TIMES);
             self.leave_alone(claim.peer, once.saturating_add(rest).min(ASIDE_MOST));
+            let behind = spent.saturating_mul(ASIDE_TIMES).min(ASIDE_MOST);
+            self.failed.mark(claim.peer, after(behind));
         }
         if let Some(slot_start) = not_yet {
             let by = slot_start.filter(|_| !of_the_tip).map(|_| claim.peer);

@@ -43,12 +43,15 @@
 //! first page the peer cut short below the tip ([`Page::Last`]), a peer with no page left is not
 //! waited for ([`Page::Wait`]: its claims are left alone until then, and a branch it has served
 //! pages of goes on then), and the blocks the node commits while a page is awaited are announced.
+//! The bound of the time is one for each peer; among several, a peer whose last branch failed comes
+//! after the others (`turns`).
 
 mod actions;
 pub mod machine;
 pub mod pacing;
 mod probe;
 mod transactions;
+mod turns;
 mod upkeep;
 
 use std::collections::VecDeque;
@@ -72,6 +75,7 @@ use crate::processor::IncomingBlock;
 use crate::queue::QueueLimits;
 use machine::State;
 use pacing::{Pace, Pacing};
+use turns::Failed;
 use upkeep::PeerGate;
 
 /// The wire's byte limit of a getBlocks reply: the message limit less the margin the reply keeps
@@ -595,6 +599,8 @@ pub struct Follower<N, H> {
     /// The peers no claim of which is chosen for a while, and until when: they served no tip they
     /// named, or have no page left.
     aside: Vec<(IpAddr, tokio::time::Instant)>,
+    /// The peers whose last branch failed: their claims come after the other peers'.
+    failed: Failed,
     /// A branch that waits for its peer to have a page again: the claim, after which height it
     /// goes on, the time it took so far, the part of it up to the last page judged valid (with
     /// the waits for a page), and until when it waits.
@@ -677,6 +683,7 @@ impl<N: Network, H: Handoff> Follower<N, H> {
             last_look: None,
             abandoned: VecDeque::new(),
             aside: Vec::new(),
+            failed: Failed::default(),
             parked: None,
             handed: VecDeque::new(),
             downloaded: 0,
