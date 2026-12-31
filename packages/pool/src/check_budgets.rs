@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr};
 
-/// How many evidence verifications of one peer may fail at one block before the pool answers that
-/// peer's next evidence `view_unavailable` (`Retry`) without verifying it.
+/// How many evidence verifications of one peer, or of one client of the API, may fail at one block
+/// before the pool answers its next evidence `view_unavailable` (`Retry`) without verifying it.
 pub const EVIDENCE_CHECK_BUDGET: usize = 4;
 
 /// How many witnesses of transactions whose nonce is not their sender's next the pool verifies at
@@ -36,7 +36,10 @@ const PEERS_KEPT: usize = 4_096;
 /// Where a batch of entries came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
-    /// This node: its own API, its own observer, its stored rows. Never limited per peer.
+    /// The client of this node's API at this address. Its evidence has the limit of a peer's, in a
+    /// count of its own; everything else of it is judged as this node's own.
+    Api(IpAddr),
+    /// This node: its own observer, its stored rows. Never limited per peer.
     Local,
     /// The peer at this address.
     Peer(IpAddr),
@@ -215,6 +218,23 @@ mod tests {
         assert!(!offers.spent(peer(2), 5), "another peer's share is its own");
         assert!(!offers.spent(Source::Local, 5));
         assert!(!offers.spent(peer(1), 6), "a new tip");
+    }
+
+    #[test]
+    fn a_client_of_the_api_has_no_share_of_its_own_of_the_checks_of_transactions() {
+        let client = Source::Api(IpAddr::from([10, 0, 0, 1]));
+        let mut checks = OffNonceChecks::default();
+        for _ in 0..OFF_NONCE_CHECK_BUDGET {
+            assert!(checks.take(client, 7));
+        }
+        assert!(!checks.take(client, 7), "the bound of all sources");
+        let (mut views, mut offers) = (UncheckedViews::default(), FailedOffers::default());
+        for _ in 0..=UNCHECKED_VIEW_BUDGET_PER_PEER.max(OFFER_CHECK_BUDGET) {
+            assert!(views.take(client, 7));
+            assert!(!offers.spent(client, 7));
+            offers.charge(client);
+        }
+        assert!(!offers.spent(peer(1), 7), "nor does it use a peer's");
     }
 
     fn v6(block: u16, host: u16) -> IpAddr {

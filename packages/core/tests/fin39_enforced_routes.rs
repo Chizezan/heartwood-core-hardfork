@@ -30,7 +30,7 @@ mod common;
 mod lifted;
 
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -53,7 +53,7 @@ use heartwood_crypto::{Milestones, Network};
 use heartwood_database::{ReaderPool, StoredBlock};
 use heartwood_finality::set_change::CheckOutcome;
 use heartwood_kernel::ManualClock;
-use heartwood_pool::ValidatorVersions;
+use heartwood_pool::{EVIDENCE_CHECK_BUDGET, Entry, Options, Pool, Source, ValidatorVersions};
 use heartwood_primitives::{Address, Hrp};
 use heartwood_state::State;
 use heartwood_state::accounts::VoteWeightRules;
@@ -117,6 +117,11 @@ fn network() -> Network {
 
 impl Served {
     fn start(net: &Arc<Net>, name: &str) -> Served {
+        Served::start_with(net, name, 10_000_000, false)
+    }
+
+    /// A node whose clock is at `now_ms`, with a pool of its own when `pool`.
+    fn start_with(net: &Arc<Net>, name: &str, now_ms: i64, pool: bool) -> Served {
         let scratch = Scratch::new(name);
         let config = NodeConfig {
             rules: Rules(Arc::clone(net)),
@@ -127,8 +132,12 @@ impl Served {
             limits: QueueLimits::default(),
             journal_budget: 1 << 20,
         };
-        let clock = Arc::new(ManualClock::new(10_000_000));
-        let parts = NodeParts::new(clock.clone());
+        let clock = Arc::new(ManualClock::new(now_ms));
+        let mut parts = NodeParts::new(clock.clone());
+        if pool {
+            let options = Options::defaults(&scratch.dir.join("pool"), 2);
+            parts.pool = Some(Box::new(Pool::open(options, None).expect("a pool")));
+        }
         let online = Arc::clone(&parts.online);
         let node = Node::spawn(config, parts, BlockProcessor).expect("the node starts");
         let handle = node.handle();
@@ -555,6 +564,52 @@ fn double_sign(
     let evidence = evidence_transaction(&object.encode(), &tx_rules(net.milestones.at(2)))
         .expect("an evidence");
     (accused, [first, second], evidence)
+}
+
+/// The evidence of the header of the block `bytes` and of a second header that differs from it by
+/// `content` and carries the witness of the first, which does not verify over it.
+fn unverifiable_evidence(net: &Net, bytes: &[u8], content: u8) -> Transaction<Operation> {
+    let block = decode_block(bytes, |version, _| version == 1, true).expect("a block");
+    let mut header = block.header;
+    header.payload_root = [content; 32];
+    let second = SignedHeader::new(&header, &block.witness).expect("a header and a witness");
+    let object = Evidence::new(signed_header(bytes), second).expect("an object");
+    evidence_transaction(&object.encode(), &tx_rules(net.milestones.at(2))).expect("an evidence")
+}
+
+/// The refusal the submission of `transaction` by the client at `client` is answered with, `None`
+/// when it is accepted.
+async fn submitted(
+    served: &Served,
+    client: IpAddr,
+    transaction: &Transaction<Operation>,
+) -> Option<String> {
+    let mut body = identified();
+    body["transactions"] = json!([{ "signed_transaction": hex::encode(transaction.bytes()) }]);
+    let request = PlainRequest {
+        client: SocketAddr::from((client, 4000)),
+        ..request("/transaction/submit", &body)
+    };
+    let response = served.gateway.respond(request).await;
+    let body: Value = serde_json::from_slice(&response.body).expect("a JSON answer");
+    if response.status == 200 {
+        return None;
+    }
+    let refusal = &body["invalid"][0]["error"]["details"]["refusal"];
+    Some(refusal.as_str().expect("a refusal").to_owned())
+}
+
+/// The refusal of `transaction` posted to the pool from `source`.
+async fn refused_from(
+    served: &Served,
+    source: Source,
+    transaction: &Transaction<Operation>,
+) -> &'static str {
+    let bytes = transaction.bytes().to_vec();
+    let posted = served
+        .handle
+        .post_transactions_from(source, vec![Entry { bytes }]);
+    posted.await.expect("a batch").refused[0].refusal.reason
 }
 
 /// The jail keys of a short test: a jail of two election checks and a withheld period of four
@@ -1015,6 +1070,43 @@ const FROZEN: [&str; 7] = [
     "/validator/list",
     "/finality/stall",
 ];
+
+/// The evidence of a client of the API is verified until its failures at the block reach the bound
+/// of a peer; a second client, a peer at the first one's address and the node itself have their own
+/// checks still.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_evidence_of_a_client_of_the_api_has_the_bound_of_a_peers() {
+    let net = net_of(lifted::milestones_enforced(1));
+    let mut chain = Lifted::new(&net);
+    // Half a second into slot 3, in the round of the tip.
+    let served = Served::start_with(&net, "fin39-evidence-clients", 24_500, true);
+    let everyone: BTreeSet<Address> = net.validators.iter().map(|v| v.account.address).collect();
+    forge_until(&served, &mut chain, 1, &everyone, |_| {}).await;
+    let (_, [first, _], good) = double_sign(&net, &chain, 2);
+    let mut contents = 1..;
+    let mut bad = || unverifiable_evidence(&net, &first, contents.next().expect("a byte"));
+    let (one, two) = (
+        IpAddr::from([203, 0, 113, 7]),
+        IpAddr::from([203, 0, 113, 8]),
+    );
+    for n in 0..EVIDENCE_CHECK_BUDGET {
+        let refusal = submitted(&served, one, &bad()).await;
+        assert_eq!(refusal.as_deref(), Some("evidence_signature"), "{n}");
+    }
+    let beyond = submitted(&served, one, &bad()).await;
+    assert_eq!(beyond.as_deref(), Some("view_unavailable"));
+    let beyond = submitted(&served, one, &good).await;
+    assert_eq!(beyond.as_deref(), Some("view_unavailable"));
+    // A peer at the same address has not used its bound, and the node itself has none.
+    for source in [Source::Peer(one), Source::Local] {
+        let refusal = refused_from(&served, source, &bad()).await;
+        assert_eq!(refusal, "evidence_signature", "{source:?}");
+    }
+    let refusal = submitted(&served, two, &bad()).await;
+    assert_eq!(refusal.as_deref(), Some("evidence_signature"));
+    assert_eq!(submitted(&served, two, &good).await, None, "accepted");
+    served.stop();
+}
 
 /// The frozen answers and the two finality routes of a network that does not enforce finality:
 /// the same bytes with and without the node's finality figures in the chain view.

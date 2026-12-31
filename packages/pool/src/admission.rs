@@ -244,8 +244,8 @@ pub(crate) fn evidence_stage_three(
 /// An `EVIDENCE` for the pool (`api.md` section 3): stage 3, then one per accused (`pending` tells
 /// whether one against the accused is held: `evidence_pending`), then stage 5. A pool on a chain
 /// that does not enforce finality judges none. The witnesses are verified last, and for a peer
-/// only while its failed verifications at this block are within `EVIDENCE_CHECK_BUDGET`: beyond
-/// it the answer is `view_unavailable` without a verification.
+/// or a client of the API only while its failed verifications at this block are within
+/// `EVIDENCE_CHECK_BUDGET`: beyond it the answer is `view_unavailable` without a verification.
 pub(crate) fn judge_evidence(
     ctx: &ApplyContext<'_>,
     finality: Option<&PoolFinality<'_>>,

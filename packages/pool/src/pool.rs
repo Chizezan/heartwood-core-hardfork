@@ -431,7 +431,8 @@ impl Pool {
 
     /// [`Pool::add_batch`] for a batch that came from `source`: the checks the pool runs to
     /// refuse an entry are bounded for each peer (`EVIDENCE_CHECK_BUDGET`,
-    /// `OFF_NONCE_CHECK_BUDGET_PER_PEER`, `OFFER_CHECK_BUDGET`).
+    /// `OFF_NONCE_CHECK_BUDGET_PER_PEER`, `OFFER_CHECK_BUDGET`), and those of evidence for each
+    /// client of the API too.
     pub fn add_batch_from(
         &mut self,
         source: Source,
@@ -441,7 +442,7 @@ impl Pool {
         let max = self.options.max_transactions_per_request;
         let max = match source {
             Source::Peer(_) => max.max(crate::options::PEER_BATCH),
-            Source::Local => max,
+            Source::Api(_) | Source::Local => max,
         };
         if entries.len() > max {
             return Err(AddError::TooManyEntries {

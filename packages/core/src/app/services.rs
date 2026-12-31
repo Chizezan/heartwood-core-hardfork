@@ -525,7 +525,7 @@ impl RelayServices {
                 .into_iter()
                 .map(|bytes| Entry { bytes })
                 .collect();
-            // A peer's posts are the pool's per peer; the node's own API and CLI are its own.
+            // A peer's posts are the pool's per peer; a post of no peer is the node's own.
             let source = from.map_or(PoolSource::Local, PoolSource::Peer);
             let result = (self.node)
                 .post_transactions_as(source, entries.clone())
