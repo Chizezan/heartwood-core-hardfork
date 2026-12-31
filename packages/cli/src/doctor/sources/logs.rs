@@ -276,6 +276,17 @@ pub enum LineKind {
     RelayRequestFailed,
     /// "... didn't respond. Trying again later".
     HostsDidNotRespond,
+    /// "The relay at ... could not be linked: ..." or "The relay at ... was not linked: ...": carries
+    /// the reason of a relay's host, kept only as an excerpt.
+    RelayNotLinked,
+    /// "The relay at ... refused the link of validator V: `<code>`".
+    LinkRefused {
+        /// V: its address.
+        name: Id,
+    },
+    /// "Attestation: ...": a call of the attester failed; carries a relay's text, kept only as an
+    /// excerpt.
+    AttestationCallFailed,
     /// A session error the forger logs at error level: kept only as an excerpt.
     SessionError,
     /// "Could not sync check: ...".
@@ -459,6 +470,9 @@ pub fn carries_outside(kind: &LineKind) -> bool {
         kind,
         K::DownloadFailed
             | K::RelayRequestFailed
+            | K::RelayNotLinked
+            | K::LinkRefused { .. }
+            | K::AttestationCallFailed
             | K::SessionError
             | K::SyncCheckFailed
             | K::BroadcastFailed

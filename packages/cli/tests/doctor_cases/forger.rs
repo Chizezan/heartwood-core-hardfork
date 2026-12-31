@@ -293,6 +293,14 @@ pub fn cases() -> Vec<Case> {
             &[(F, Status::Fail, "broadcast")],
         ),
     ];
+    let kinds = super::classified(Role::Forger, Level::Warning, &super::LINK_WARNINGS);
+    let now = kinds.into_iter().map(|kind| (NOW_MS - 60_000, kind));
+    cases.push(case(
+        "history: the forger's warnings about its relays, no connection now",
+        "forger.link-history",
+        linked(with_log(now.collect()), &[]),
+        &[(F, Status::Fail, "down")],
+    ));
     let mut syncing = history(vec![(at(30), LineKind::WaitingForRelayReady)]);
     syncing.api_syncing = Ok(ApiSyncing {
         syncing: true,
@@ -787,6 +795,25 @@ fn the_signing_record_check_looks_up_a_validator_given_by_its_name() {
         .insert(NodeFile::SigningRecordValidators, Ok(None));
     assert_eq!(answer(&none, &[]), [missing]);
     assert_eq!(answer(&none, &["example"]), [unresolved, missing]);
+}
+
+/// Each warning the forger writes about a relay it could not link to, or whose call of the attester
+/// failed, is a link failure, also while the forger holds a link to another relay.
+#[test]
+fn every_warning_of_the_forger_about_a_relay_is_a_link_failure() {
+    let check = |events| {
+        let options = DoctorOptions::default();
+        let view = history(events);
+        let findings = run("forger.link-history", &view, &options);
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        (findings[0].status, findings[0].advice.key)
+    };
+    for line in super::LINK_WARNINGS {
+        let kinds = super::classified(Role::Forger, Level::Warning, &[line]);
+        let events = kinds.into_iter().map(|kind| (at(30), kind)).collect();
+        assert_eq!(check(events), (Status::Warn, "failures"), "{line}");
+    }
+    assert_eq!(check(Vec::new()), (Status::Pass, "none"));
 }
 
 #[test]

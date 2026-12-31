@@ -102,6 +102,7 @@ pub fn link_history(input: &CheckInput<'_>) -> Vec<Finding> {
                 K::WaitingForHost | K::NoOpenSocket | K::RelayRequestFailed => true,
                 K::HostsDidNotRespond | K::SessionError | K::SyncCheckFailed => true,
                 K::BroadcastFailed | K::EmitFailed => true,
+                K::RelayNotLinked | K::LinkRefused { .. } | K::AttestationCallFailed => true,
                 K::WaitingForRelayReady => ready,
                 _ => false,
             })

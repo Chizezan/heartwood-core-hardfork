@@ -1009,17 +1009,17 @@ const CALLS: &[(&str, &str, Class)] = &[
     (
         "forger/src/attestation.rs",
         "Attestation: {failure}",
-        Class::Untyped,
+        Class::Carrier("AttestationCallFailed"),
     ),
     (
         "forger/src/client.rs",
         "The relay at {address} could not be linked: {failure} :bangbang:",
-        Class::Untyped,
+        Class::Carrier("RelayNotLinked"),
     ),
     (
         "forger/src/client.rs",
         "The relay at {address} was not linked: {failure} :bangbang:",
-        Class::Untyped,
+        Class::Carrier("RelayNotLinked"),
     ),
     (
         "forger/src/first_start.rs",

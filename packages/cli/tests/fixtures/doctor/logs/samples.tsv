@@ -60,6 +60,11 @@ forger	info	WaitingForRelayReady	Waiting for relay to become ready
 forger	debug	NoOpenSocket	No open socket connection to any host: 192.0.2.7
 forger	warning	RelayRequestFailed	Request to 192.0.2.7 failed, because of 'timeout'
 forger	warning	HostsDidNotRespond	192.0.2.7 didn't respond. Trying again later
+forger	warning	RelayNotLinked	The relay at 192.0.2.7:4002 could not be linked: Connection refused (os error 111)
+forger	warning	RelayNotLinked	The relay at 192.0.2.7:4002 was not linked: bad_hello
+forger	warning	LinkRefused	The relay at 192.0.2.7:4002 refused the link of validator tice1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sfws6vj: validator_key_mismatch
+forger	warning	AttestationCallFailed	Attestation: Request to 192.0.2.7:4002<p2p.internal.getAttestationRequest> failed, because of 'Request failed - server disconnected' ‼️
+forger	warning	AttestationCallFailed	Attestation: 192.0.2.7 didn't respond. Trying again later 🎇
 forger	error	SyncCheckFailed	Could not sync check: timeout
 forger	error	BroadcastFailed	Broadcast block failed: timeout
 forger	error	EmitFailed	Failed to emit "block.forged" to "192.0.2.7"

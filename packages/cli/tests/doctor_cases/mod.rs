@@ -36,6 +36,19 @@ pub fn classified(role: Role, level: Level, lines: &[&str]) -> Vec<LineKind> {
     kinds.collect()
 }
 
+/// The forger's warnings about a relay it could not link to or whose calls failed, as it writes
+/// them: the relay that is down, the one whose hello does not fit, a poll and a selection of the
+/// attester that failed, and the relay that refused a validator's key.
+pub const LINK_WARNINGS: [&str; 5] = [
+    "The relay at 127.0.0.3:6002 could not be linked: Connection refused (os error 111) ‼️",
+    "The relay at 127.0.0.3:6002 was not linked: bad_hello ‼️",
+    "Attestation: Request to 127.0.0.1:6002<p2p.internal.getAttestationRequest> failed, because of 'Request failed - server disconnected' ‼️",
+    "Attestation: 127.0.0.1,127.0.0.2 didn't respond. Trying again later 🎇",
+    LINK_REFUSED,
+];
+/// The last of them, for the validator of [`slots::ADDRESS`].
+pub const LINK_REFUSED: &str = "The relay at 127.0.0.2:6002 refused the link of validator tice1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sfws6vj: validator_key_mismatch ‼️";
+
 /// The relay's warning that no peer has asked for its status, as the node writes it.
 pub const UNASKED: &str = "No peer has asked this relay for its status for 25 minutes, so the attestations of its 2 linked validators reach no other node: other relays count them offline and refuse their revokes as validator_offline. Make the relay's P2P port reachable so that other nodes hold it as a peer, or list a reachable relay first in the forgers' relays, which also moves their block calls to it (docs/operating.md, section 15)";
 /// The relay's line when a peer asks again, as the node writes it.

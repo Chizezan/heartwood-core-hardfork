@@ -120,6 +120,10 @@ pub const TEMPLATES: &[Template] = &[
     t("WaitingForHost", Forger, Warning, &["Waiting for a responsive host"], None, "packages/forger/src/forger_service.rs"),
     t("WaitingForRelayReady", Forger, Info, &["Waiting for relay to become ready"], None, "packages/forger/src/forger_service.rs"),
     t("NoOpenSocket", Forger, Debug, &["No open socket connection to any host: ", ""], Some("‼️"), "packages/forger/src/client.rs"),
+    t("RelayNotLinked", Forger, Warning, &["The relay at ", " could not be linked: ", ""], Some("‼️"), "packages/forger/src/client.rs"),
+    t("RelayNotLinked", Forger, Warning, &["The relay at ", " was not linked: ", ""], Some("‼️"), "packages/forger/src/client.rs"),
+    t("LinkRefused", Forger, Warning, &["The relay at ", " refused the link of validator ", ": ", ""], Some("‼️"), "packages/forger/src/client.rs"),
+    t("AttestationCallFailed", Forger, Warning, &["Attestation: ", ""], None, "packages/forger/src/attestation.rs"),
     t("RelayRequestFailed", Forger, Warning, &["Request to ", " failed, because of '", "'"], Some("‼️"), "packages/forger/src/errors.rs"),
     t("HostsDidNotRespond", Forger, Warning, &["", " didn't respond. Trying again later"], Some("🎇"), "packages/forger/src/errors.rs"),
     t("SyncCheckFailed", Forger, Error, &["Could not sync check: ", ""], Some("‼️"), "packages/forger/src/client.rs"),
@@ -359,6 +363,8 @@ fn plain(kind: &str) -> Option<(LineKind, bool)> {
         "ApiNotStarted" => free(K::ApiNotStarted),
         "RemoteAccessNoMatch" => free(K::RemoteAccessNoMatch),
         "NoOpenSocket" => free(K::NoOpenSocket),
+        "RelayNotLinked" => free(K::RelayNotLinked),
+        "AttestationCallFailed" => free(K::AttestationCallFailed),
         "RelayRequestFailed" => free(K::RelayRequestFailed),
         "HostsDidNotRespond" => free(K::HostsDidNotRespond),
         "SyncCheckFailed" => free(K::SyncCheckFailed),
@@ -485,6 +491,9 @@ fn build(kind: &str, c: &[&str]) -> Option<LineKind> {
         },
         "WillNotSign" => K::WillNotSign {
             far_slot: far(FAR_SIGN, c.first()),
+        },
+        "LinkRefused" => K::LinkRefused {
+            name: Id::new(IdKind::Address, c.get(1)?)?,
         },
         "HeightsOutOfSync" => K::HeightsOutOfSync {
             ours: n(0)?,

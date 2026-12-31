@@ -6,6 +6,7 @@
 //! forging. The forger link is authenticated, so a relay attests a forger on another machine as it
 //! does one on the same machine: a relay off loopback is no finding of its own.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use heartwood_kernel::log::Level;
@@ -113,6 +114,19 @@ pub fn attestation(input: &CheckInput<'_>) -> Vec<Finding> {
             let values = counted(refused.len(), last.at_ms);
             findings.push(out.to(Warn, Log, "not-attesting", values));
         }
+        // The links a relay refused, by validator: how many, and when the newest.
+        let mut unlinked: BTreeMap<&str, (usize, i64)> = BTreeMap::new();
+        for event in events(Role::Forger) {
+            if let K::LinkRefused { name } = &event.kind {
+                let (count, newest) = unlinked.entry(name.as_str()).or_default();
+                (*count, *newest) = (count.saturating_add(1), event.at_ms);
+            }
+        }
+        findings.extend(unlinked.into_iter().map(|(name, (count, at_ms))| {
+            let mut values = vec![slots::named_as(name)];
+            values.extend(counted(count, at_ms));
+            out.to(Warn, Log, "link-refused", values)
+        }));
         let started = events(Role::Forger)
             .iter()
             .filter(|e| e.kind == K::ForgerStarted);

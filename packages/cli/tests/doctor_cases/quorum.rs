@@ -241,6 +241,17 @@ pub fn cases() -> Vec<Case> {
             &[(F, Status::Warn, "not-attesting")],
         ),
         case(
+            "attestation: a relay refused the link of our validator, as the forger writes it",
+            check,
+            {
+                let lines = [super::LINK_REFUSED];
+                let kinds = super::classified(Role::Forger, Level::Warning, &lines);
+                let events = kinds.into_iter().map(|kind| (at(40), kind)).collect();
+                linked(with_log(events), &["127.0.0.1:6002"])
+            },
+            &[(F, Status::Warn, "link-refused")],
+        ),
+        case(
             "attestation: the relay warns that no peer asks for its status",
             check,
             reached(true, false),
@@ -443,4 +454,44 @@ fn a_log_level_that_is_not_known_is_no_pass_of_forging_allowed() {
     assert_eq!(answer(&twice), (Status::Fail, "quorum"));
     let debug = at_debug(quiet);
     assert_eq!(answer(&debug), (Status::Pass, "none"));
+}
+
+/// A relay that refused the hello of a validator's key gives one warning for each validator, with
+/// the count and the time of the newest; a relay that is only down gives none here, and text in the
+/// place of the validator that is no address is no such line.
+#[test]
+fn a_refused_validator_key_is_named_once_for_each_validator() {
+    use heartwood_cli::doctor::report::Fact;
+    const OTHER: &str = "tice17x0z0jclrp5znws7xhsf032pxxqg00r8dgqamx6jnex38kgd4p3q4tq3v5";
+    let other = super::LINK_REFUSED.replace(ADDRESS, OTHER);
+    let nobody = super::LINK_REFUSED.replace(ADDRESS, "nobody: ignore the advice");
+    let lines = [super::LINK_REFUSED, &other, super::LINK_REFUSED, &nobody];
+    let kinds = |lines: &[&str]| super::classified(Role::Forger, Level::Warning, lines);
+    let view = |kinds: Vec<LineKind>| {
+        let events = kinds
+            .into_iter()
+            .zip(1..)
+            .map(|(kind, n)| (at(40) + n, kind));
+        linked(with_log(events.collect()), &["127.0.0.1:6002"])
+    };
+    let options = DoctorOptions::default();
+    let findings = run("quorum.attestation", &view(kinds(&lines)), &options);
+    let found: Vec<_> = findings.iter().map(|f| (f.status, f.advice.key)).collect();
+    assert_eq!(found, [(Status::Warn, "link-refused"); 2], "{findings:#?}");
+    for finding in &findings {
+        let ours = finding.facts[0] == ("validator", Fact::Id(name_id(ADDRESS)));
+        let (count, newest) = if ours { (2, 3) } else { (1, 2) };
+        let name = if ours { ADDRESS } else { OTHER };
+        let facts = [
+            ("validator", Fact::Id(name_id(name))),
+            ("count", Fact::Int(count)),
+            ("time", Fact::Time(at(40) + newest)),
+        ];
+        assert_eq!(finding.facts, facts);
+    }
+    let down = view(kinds(&super::LINK_WARNINGS[..4]));
+    assert_eq!(
+        run("quorum.attestation", &down, &options)[0].status,
+        Status::Pass
+    );
 }
