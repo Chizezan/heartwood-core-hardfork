@@ -1032,7 +1032,9 @@ CHECKS=(
     # measures 14,812, nothing trimmed.
     # heartwood-indexer goes from 14,850 to 15,000 for the list of the voters of an interval and the way out of a damaged
     # index; it measures 14,945.
-    "heartwood-indexer:packages/indexer/src:15000"
+    # heartwood-indexer goes from 15,000 to 15,100 for the second measurement kept of each validator's reward sharing and
+    # the older one that stays when a newer one does not fit; it measures 15,053, nothing trimmed.
+    "heartwood-indexer:packages/indexer/src:15100"
     "heartwood-api in-memory listings:packages/api/src/search:"
     "heartwood-api store listings:packages/api/src/controllers/validator_history.rs packages/api/src/controllers/rounds.rs packages/api/src/controllers/votes.rs packages/api/src/controllers/blockchain.rs packages/api/src/resources/missed_block.rs packages/api/src/resources/round.rs packages/api/src/resources/fee_statistics.rs:"
     # heartwood-core goes from 5,050 to 5,100: the relay builds the TLS side of its listener and its

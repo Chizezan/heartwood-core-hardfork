@@ -119,6 +119,8 @@
 - The commands on `validators.json` take a validator under `ice1` and `tice1` as one, and the forger refuses a file that lists it under both. An address of another network is still refused at the start (#330).
 - A name given twice in one object of a configuration, network or key file is refused, and the name is told. Before, the last one counted and nothing was said. Correct such a file before the update (#356).
 - The refusal of a wrong address in `validators.json` or `--never-signed` names the place and the address, before the forger or the core starts. A name in `validators.json` that is not known, such as a mistyped `pendingConsensus`, is a warning at the start (#381).
+- The indexer answered `/validator/snapshot`, `/validator/sharing` and `/validator/sharing/voters` slowly at a block just below the newest one, and more slowly with every day. It now keeps a second measurement for each validator, 50 to 100 blocks older, and starts from it.
+- When the indexer's memory for these measurements was full, a validator could be measured from its first day at every new block. The older measurement now stays, and the log says that the memory is full, at most once an hour.
 
 ## v0.2.3-testnet.1
 
