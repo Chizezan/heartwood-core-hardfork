@@ -17,6 +17,9 @@
 //!   not replaced by the next sweep, since a handshake takes more than one sweep on a slow path,
 //!   and a key whose hello the relay refused (for another reason than the protocol version) is
 //!   offered again only after 10 s.
+//!   A relay whose answers used up a slot ([`RelayLink::mark_slow`]) is chosen when no other is
+//!   ready that is neither passed over nor slow, as if it were not marked, until it has answered a
+//!   round quickly ([`RelayLink::time_slow`]).
 //!   No ready relay after the sweeps is [`RelayError::HostNoResponse`]. The attestation routes
 //!   select nothing: each key has a link to every relay of the list ([`KeyLink`]) and is asked on
 //!   each. A failed call there passes over that relay for that key alone
@@ -177,6 +180,8 @@ pub struct Client {
     selected: AtomicUsize,
     /// Until when each relay is passed over, by scope (the calls without a key, then each key).
     demoted: Mutex<Vec<Vec<Option<Instant>>>>,
+    /// Whether each relay is marked slow, for the calls without a key.
+    slow: Vec<AtomicBool>,
     /// What each relay's operator was last told of it, and when.
     warned: Vec<Told>,
     /// The same for each key's refused hellos, `[relay * keys + key]`.
@@ -264,6 +269,7 @@ impl Client {
             sessions: Mutex::new(sessions),
             selected: AtomicUsize::new(0),
             demoted: Mutex::new(vec![vec![None; relays_len]; keys_len.saturating_add(1)]),
+            slow: (0..relays_len).map(|_| AtomicBool::new(false)).collect(),
             warned: (0..relays_len).map(|_| Arc::default()).collect(),
             refusals: (0..relays_len.saturating_mul(keys_len))
                 .map(|_| Arc::default())
@@ -364,23 +370,27 @@ impl Client {
         Err(RelayError::host_no_response(relays))
     }
 
-    /// One pass over the relays in order: the first with a ready session that is not passed over is
-    /// chosen; with `connect`, every relay before it that has none gets sessions; with `fallback`, a
-    /// relay that is passed over is chosen when it is the only one ready.
+    /// One pass over the relays in order: the first with a ready session that is not passed over nor
+    /// marked slow is chosen, else the first that is not passed over; with `connect`, every relay
+    /// before it that has none gets sessions; with `fallback`, a relay that is passed over is chosen
+    /// when no other is ready.
     fn sweep(&self, connect: bool, fallback: bool) -> Option<usize> {
-        let mut passed_over = None;
+        let (mut slow, mut passed_over) = (None, None);
         for index in 0..self.options.relays.len() {
             if self.ready_at(index, None, true).is_some() {
-                if !self.is_demoted(index, None) {
+                if self.is_demoted(index, None) {
+                    passed_over.get_or_insert(index);
+                } else if self.is_slow(index) {
+                    slow.get_or_insert(index);
+                } else {
                     self.selected.store(index, Ordering::Release);
                     return Some(index);
                 }
-                passed_over.get_or_insert(index);
             } else if connect {
                 self.connect_missing(index, None, Duration::ZERO);
             }
         }
-        let relay = passed_over.filter(|_| fallback)?;
+        let relay = slow.or(passed_over.filter(|_| fallback))?;
         self.selected.store(relay, Ordering::Release);
         Some(relay)
     }
@@ -441,6 +451,10 @@ impl Client {
             .copied()
             .flatten();
         until.is_some_and(|until| Instant::now() < until)
+    }
+
+    fn is_slow(&self, relay: usize) -> bool {
+        (self.slow.get(relay)).is_some_and(|slow| slow.load(Ordering::Acquire))
     }
 
     /// The relay of a call: the link's own, or the one last selected for the calls without a key.
@@ -1066,6 +1080,38 @@ impl RelayLink for Client {
 
     fn pass_over(&self) {
         self.demote(None);
+    }
+
+    fn mark_slow(&self) {
+        if let Some(slow) = self.slow.get(self.chosen(None)) {
+            slow.store(true, Ordering::Release);
+        }
+    }
+
+    async fn time_slow(&self, within: Duration) {
+        for (relay, slow) in self.slow.iter().enumerate() {
+            // A key whose calls the relay answers: it may serve one key and refuse another.
+            let serves = |link: &Option<Link>| {
+                (link.as_ref()).is_some_and(|link| {
+                    link.session.is_ready() && link.answered.load(Ordering::Acquire)
+                })
+            };
+            let key = (self.sessions().get(relay)).and_then(|row| row.iter().position(serves));
+            let Some(key) = key.filter(|_| slow.load(Ordering::Acquire)) else {
+                continue;
+            };
+            let (route, link) = (RouteId::GetCurrentRound, Some((relay, key)));
+            let deadline = Deadline::after(within);
+            let round = (self.call::<CurrentRound>(route, b"{}".to_vec(), deadline, link)).await;
+            if round.is_ok() {
+                slow.store(false, Ordering::Release);
+                let host = self.host(relay);
+                info!(
+                    "The relay {}:{} answers quickly again: it is used as before",
+                    host.hostname, host.port
+                );
+            }
+        }
     }
 
     fn relays(&self) -> usize {

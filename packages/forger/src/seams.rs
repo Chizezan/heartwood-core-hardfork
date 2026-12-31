@@ -197,6 +197,18 @@ pub trait RelayLink: Send + Sync {
     /// the next relay that is ready for a while. Nothing to do by default.
     fn pass_over(&self) {}
 
+    /// The answers of the relay last selected used up a slot of the forger: the next selections take
+    /// another relay that is ready and not marked so, if there is one, until
+    /// [`RelayLink::time_slow`] finds this one quick. Nothing to do by default.
+    fn mark_slow(&self) {}
+
+    /// Ask each relay marked slow for its round: one that answers `within` the time is slow no
+    /// more. The relay last selected stays selected. Nothing to do by default.
+    fn time_slow(&self, within: Duration) -> impl Future<Output = ()> + Send {
+        let _ = within;
+        async {}
+    }
+
     /// How many relays the link holds. One by default: the slot loop then reads a relay's network
     /// state in the validators' own slots alone.
     fn relays(&self) -> usize {

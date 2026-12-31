@@ -6,7 +6,7 @@
 mod links;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -363,5 +363,106 @@ async fn a_relay_that_links_but_never_answers_the_round_is_passed_over_by_the_sl
         (1, 1),
         "the second call went to the second relay"
     );
+    client.dispose();
+}
+
+/// A relay that answers the slot at once, and the round only while `quick` is set.
+async fn relay_of_changing_speed(seed: u8, quick: &Arc<AtomicBool>) -> Relay {
+    let mut tip = serde_json::Map::new();
+    tip.insert("height".to_owned(), 1.into());
+    let round = CurrentRound {
+        all_validators: Vec::new(),
+        can_forge: true,
+        current: 1,
+        current_forger: None,
+        validators: Vec::new(),
+        last_block: LastBlockData::new(tip).expect("a tip"),
+        next_forger: None,
+        reward: "0".to_owned(),
+        timestamp: 8,
+    };
+    let quick = quick.clone();
+    let serving: Answer = Arc::new(move |route, payload| match route {
+        RouteId::GetCurrentRound if quick.load(Ordering::SeqCst) => {
+            Reply::Payload(internal::encode(&round))
+        }
+        _ => match answer(route, payload) {
+            Some(bytes) => Reply::Payload(bytes),
+            None => Reply::Silence,
+        },
+    });
+    Relay::start(seed, None, serving).await
+}
+
+/// A relay marked slow leaves the slot loop's calls to the next relay that is ready, and the
+/// attestation links do not change; once it answers a round within the time it is the first again.
+#[tokio::test]
+async fn a_relay_marked_slow_is_left_for_a_ready_one_until_it_answers_a_round_in_time() {
+    let quick = Arc::new(AtomicBool::new(false));
+    let a = relay_of_changing_speed(127, &quick).await;
+    let b = relay_of_changing_speed(128, &quick).await;
+    let hosts = [a.host(), b.host()];
+    let client = Arc::new(Client::new(options(hosts.to_vec()), vec![link_key(1)]).unwrap());
+    call_until_on(&client, &hosts[0]).await;
+    client.mark_slow();
+    call_until_on(&client, &hosts[1]).await;
+    let link = client.key_link(0).unwrap();
+    link.select().await.unwrap();
+    assert_eq!(
+        link.attestation_request().await,
+        Ok(AttestationRequest::Idle)
+    );
+    assert_eq!(a.count(RouteId::GetAttestationRequest), 1);
+    // It is asked for its round and does not answer in time: it stays marked.
+    client.time_slow(Duration::from_millis(300)).await;
+    assert_eq!(a.count(RouteId::GetCurrentRound), 1);
+    assert_eq!(client.select_host().await.unwrap(), hosts[1]);
+    // It answers in time: the next selection takes it, and until then the other stays selected.
+    quick.store(true, Ordering::SeqCst);
+    client.time_slow(Duration::from_secs(10)).await;
+    assert_eq!(client.selected(), hosts[1]);
+    assert_eq!(client.select_host().await.unwrap(), hosts[0]);
+    // A relay that is not marked is not asked.
+    client.time_slow(Duration::from_secs(10)).await;
+    assert_eq!(
+        (
+            a.count(RouteId::GetCurrentRound),
+            b.count(RouteId::GetCurrentRound)
+        ),
+        (2, 0)
+    );
+    client.dispose();
+}
+
+/// A mark changes nothing where no quicker relay is ready: with every relay marked the first is
+/// chosen, and a marked relay goes before one that is passed over.
+#[tokio::test]
+async fn a_relay_marked_slow_stays_the_one_chosen_when_no_better_one_is_ready() {
+    let quick = Arc::new(AtomicBool::new(false));
+    let a = relay_of_changing_speed(129, &quick).await;
+    let b = relay_of_changing_speed(130, &quick).await;
+    let hosts = [a.host(), b.host()];
+    let client = Client::new(options(hosts.to_vec()), vec![link_key(1)]).unwrap();
+    call_until_on(&client, &hosts[0]).await;
+    client.mark_slow();
+    call_until_on(&client, &hosts[1]).await;
+    client.mark_slow();
+    assert_eq!(client.select_host().await.unwrap(), hosts[0], "both marked");
+    client.dispose();
+    let client = Client::new(options(hosts.to_vec()), vec![link_key(2)]).unwrap();
+    call_until_on(&client, &hosts[0]).await;
+    client.mark_slow();
+    call_until_on(&client, &hosts[1]).await;
+    client.pass_over();
+    assert_eq!(
+        client.select_host().await.unwrap(),
+        hosts[0],
+        "the second is passed over"
+    );
+    client.dispose();
+    let client = Client::new(options(vec![a.host()]), vec![link_key(3)]).unwrap();
+    call_until_on(&client, &hosts[0]).await;
+    client.mark_slow();
+    assert_eq!(client.select_host().await.unwrap(), hosts[0], "one relay");
     client.dispose();
 }

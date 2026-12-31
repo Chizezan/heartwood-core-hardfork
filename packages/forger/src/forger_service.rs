@@ -17,6 +17,12 @@
 //!   round loaded again, since a relay cut off from the network gives the forging order of its own
 //!   tip, and a validator's slot there is not its slot. An own slot is left to the attempt, which
 //!   reads the state itself, unless the relay did not allow forging at its last read.
+//! - **A slow relay.** When the relay's answers to an attempt take so long that no time is left for a
+//!   block, the relay is told to the operator, once for the slot, and marked slow: while another
+//!   relay is ready that is neither passed over nor marked, that one is used, in the own slots too.
+//!   A marked relay is asked for its round again in a slot that is not the forger's and not just
+//!   before one, once in 30 s, and is used as before once it answers quickly. An attempt that began
+//!   late, or a time in which the forger's own machine stood still, says nothing of the relay.
 //! - **An attempt**: the slot's producer from the round's forging order (the relay's current forger
 //!   must be the same validator), the relay's network state (its tip must be the round's, its
 //!   slot must have no block yet, and its quorum must allow forging), the round of the block's
@@ -105,8 +111,14 @@ const MAX_SLOTS_OFF: u64 = 1;
 const PASS_OVER_AFTER: u32 = 2;
 /// The wait between two attempts in a slot.
 pub const ATTEMPT_PAUSE_MS: u64 = 1_000;
-/// The least time between two reads of a relay's network state at the slot check.
+/// The least time between two reads of a relay's network state at the slot check, and between two
+/// timings of the relays marked slow.
 const CHECK_GAP: Duration = Duration::from_secs(30);
+/// How many answers of the relay an attempt waits for, one after another: the round, the network
+/// state, the validator's latest block, the finality view, the round again and the transactions.
+const ANSWERS: u32 = 6;
+/// The step in which the wait for the relay is counted ([`waited`]).
+const WAIT_STEP: Duration = Duration::from_millis(100);
 
 /// The cross-check a block signature is verified under: every consensus object, no transaction.
 pub(crate) const POLICY: CrossCheckPolicy = CrossCheckPolicy {
@@ -556,6 +568,11 @@ struct State {
     checked_relay: Option<Option<String>>,
     network_checks: Vec<(Option<String>, tokio::time::Instant, bool)>,
     first_check: Duration,
+    /// How long the relay took to answer the round kept.
+    round_took: Duration,
+    /// The slot whose slow relay was told last, and when the relays marked slow were last timed.
+    slow_told: Option<i64>,
+    slow_timed: Option<tokio::time::Instant>,
     /// For each validator this forger holds, whether the last round read seated it.
     seated: Option<Vec<bool>>,
 }
@@ -986,7 +1003,8 @@ impl<L: RelayLink + 'static> Inner<L> {
     /// keep the answer.
     async fn load_round(&self) -> Result<CurrentRound, Failure> {
         let _one_at_a_time = self.loading.lock().await;
-        let round = match self.link.get_round().await {
+        let (answer, took) = waited(self.link.get_round()).await;
+        let round = match answer {
             Ok(round) => round,
             Err(error) => {
                 // A refusal of a run: link again, stating the facts at the relay's tip now, until
@@ -1011,6 +1029,7 @@ impl<L: RelayLink + 'static> Inner<L> {
         let first = {
             let mut state = self.state();
             state.round = Some(round.clone());
+            state.round_took = took;
             state.version_refused = false;
             state.relinked = false;
             !std::mem::replace(&mut state.initialised, true)
@@ -1103,6 +1122,8 @@ impl<L: RelayLink + 'static> Inner<L> {
             if self.ours(self.scheduled(&round, 1)?).is_some() {
                 info!("A validator of this forger is due to forge next");
                 self.link.sync_with_network().await?;
+            } else {
+                self.time_slow_relays(&round).await;
             }
             return Ok(self.until_slot_end(&round));
         };
@@ -1205,6 +1226,51 @@ impl<L: RelayLink + 'static> Inner<L> {
             check.1 = now;
             relay
         })
+    }
+
+    /// Outside the own slots, with more than one relay, once in [`CHECK_GAP`]: the relays marked slow are asked for a round,
+    /// and one that answers in half of its share of an attempt ([`answer_time`]) is used as before.
+    async fn time_slow_relays(&self, round: &CurrentRound) {
+        if self.link.relays() < 2 {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        {
+            let mut state = self.state();
+            let last = state.slow_timed;
+            if last.is_some_and(|last| now.saturating_duration_since(last) < CHECK_GAP) {
+                return;
+            }
+            state.slow_timed = Some(now);
+        }
+        let height = round.last_block.height.saturating_add(1);
+        let share = answer_time(self.block_time(height).unwrap_or(1));
+        let quick = share.checked_div(2).unwrap_or_default();
+        self.link.time_slow(quick).await;
+    }
+
+    /// An attempt on `round` ended late, `took` of it a wait for the answers of `relay`. When the
+    /// answers took as long as [`ANSWERS`] less one may, an attempt begun at the slot's start is
+    /// late as well (the rest is for the start itself): the relay is marked slow and told, once
+    /// for each slot. It is not when the link has gone over to another relay meanwhile.
+    fn judge_late(&self, round: &CurrentRound, relay: Option<String>, took: Duration) {
+        let height = round.last_block.height.saturating_add(1);
+        let block_time = self.block_time(height).unwrap_or(1);
+        let most = answer_time(block_time).saturating_mul(ANSWERS.saturating_sub(1));
+        if took < most || relay != self.link.relay_name() {
+            return;
+        }
+        self.link.mark_slow();
+        let slot = self.slot_of(round);
+        if std::mem::replace(&mut self.state().slow_told, slot) == slot {
+            return;
+        }
+        let left = self.time_left(round.timestamp, block_time).max(0);
+        let relay = relay.unwrap_or_else(|| "in use".into());
+        warning!(
+            "The relay {relay} answers too slowly: its answers took {} ms and {left} ms of the slot were left for the block, which needs {MINIMUM_MS} ms. Another relay is used, if one is ready, until this one answers quickly again",
+            took.as_millis()
+        );
     }
 
     /// The slot the round is for, by the block time at the height of its block.
@@ -1337,7 +1403,12 @@ impl<L: RelayLink + 'static> Inner<L> {
         if !self.delay.is_zero() && !first {
             until(shutdown, tokio::time::sleep(self.delay)).await?;
         }
-        let ready = until(shutdown, self.prepare(index, first, round)).await?;
+        let (relay, round_took) = (self.link.relay_name(), self.state().round_took);
+        let prepare = waited(self.prepare(index, first, round));
+        let (ready, took) = until(shutdown, prepare).await?;
+        if matches!(ready, Ok(Err(AttemptEnd::Late))) {
+            self.judge_late(round, relay, round_took.saturating_add(took));
+        }
         Some(match ready {
             Ok(Ok(ready)) => self.forge(index, round, ready).await,
             Ok(Err(end)) => Ok(end),
@@ -2321,6 +2392,28 @@ fn pick_key(
         .iter()
         .find(|key| key.key_id() == enacted && key.schedule.is_active(round))
         .ok_or(SignFailure::KeyMismatch { round })
+}
+
+/// The time a slot of `block_time` seconds has for each of the [`ANSWERS`] an attempt waits for:
+/// what is left of it without the [`MINIMUM_MS`] of the block itself, in equal shares.
+fn answer_time(block_time: u64) -> Duration {
+    let margin = Duration::from_millis(MINIMUM_MS.unsigned_abs());
+    let left = Duration::from_secs(block_time).saturating_sub(margin);
+    left.checked_div(ANSWERS).unwrap_or_default()
+}
+
+/// `future` with the time waited for it, counted in steps of [`WAIT_STEP`]: a stretch in which this
+/// forger's own machine stood still is one step, however long it was.
+async fn waited<T>(future: impl Future<Output = T>) -> (T, Duration) {
+    tokio::pin!(future);
+    let mut waited = Duration::ZERO;
+    loop {
+        tokio::select! {
+            biased;
+            value = &mut future => return (value, waited),
+            () = tokio::time::sleep(WAIT_STEP) => waited = waited.saturating_add(WAIT_STEP),
+        }
+    }
 }
 
 /// The places of the validators that `seated` (one flag a validator) leaves without a seat and that
