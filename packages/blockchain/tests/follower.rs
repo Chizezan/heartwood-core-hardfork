@@ -143,6 +143,10 @@ struct Peers {
     branch_of: Mutex<Vec<(IpAddr, Vec<Vec<u8>>)>>,
     /// Every page asked: the peer, the height after which, the limit.
     pages: Mutex<Vec<(IpAddr, u32, u32)>>,
+    /// When each page of `pages` was asked, and when it was answered.
+    page_times: Mutex<Vec<(tokio::time::Instant, tokio::time::Instant)>>,
+    /// The next page asked of this peer after this height is lost: it answers none, at once.
+    lost_page: Mutex<Option<(IpAddr, u32)>>,
     /// The next pages asked answer that the peer's budget is used.
     page_waits: AtomicUsize,
     /// The peers whose page budget is used: how long each answers to wait.
@@ -227,6 +231,28 @@ impl Peers {
         (self.pages.lock().unwrap().iter())
             .filter(|(of, ..)| *of == peer)
             .count()
+    }
+
+    /// The branches asked of `peer` after `common` that another one followed: how long its pages
+    /// took from the first asked to the last answered, how long the last alone took, and how long
+    /// the peer was then left alone.
+    fn held_and_left(&self, peer: IpAddr, common: u32) -> Vec<[Duration; 3]> {
+        let mut branches: Vec<[tokio::time::Instant; 3]> = Vec::new();
+        let (pages, times) = (self.pages.lock().unwrap(), self.page_times.lock().unwrap());
+        for ((_, after, _), (asked, answered)) in
+            (pages.iter().zip(times.iter())).filter(|((of, ..), _)| *of == peer)
+        {
+            match branches.last_mut() {
+                Some(branch) if *after != common => *branch = [branch[0], *asked, *answered],
+                _ => branches.push([*asked, *asked, *answered]),
+            }
+        }
+        (branches.windows(2))
+            .map(|two| {
+                let [first, last, end] = two[0];
+                [end - first, end - last, two[1][0] - end]
+            })
+            .collect()
     }
 }
 
@@ -317,6 +343,8 @@ impl Network for Scripted {
 
     async fn fetch_page(&self, peer: IpAddr, after: u32, limit: u32) -> Page {
         self.0.pages.lock().unwrap().push((peer, after, limit));
+        let asked_at = tokio::time::Instant::now();
+        (self.0.page_times.lock().unwrap()).push((asked_at, asked_at));
         if self.0.hold_after_page.swap(false, Ordering::SeqCst) {
             self.0.hold_downloads.store(true, Ordering::SeqCst);
         }
@@ -332,8 +360,18 @@ impl Network for Scripted {
         if let Some(wait) = listed(&self.0.budget_used, peer) {
             return Page::Wait(wait);
         }
+        let lost = &self.0.lost_page;
+        if (lost.lock().unwrap())
+            .take_if(|page| *page == (peer, after))
+            .is_some()
+        {
+            return Page::Unavailable;
+        }
         if let Some(delay) = listed(&self.0.slow_pages, peer) {
             tokio::time::sleep(delay).await;
+            if let Some(times) = self.0.page_times.lock().unwrap().last_mut() {
+                times.1 = tokio::time::Instant::now();
+            }
         }
         let asked = usize::try_from(limit).unwrap();
         let limit = listed(&self.0.small_pages, peer).map_or(asked, |most| most.min(asked));
@@ -639,6 +677,24 @@ impl Fixture {
                 .expect("a valid block");
             blocks.push(bytes);
         }
+        blocks
+    }
+
+    /// [`Fixture::branch`], its first block `skip` slots later: past the slots of another branch,
+    /// so that no validator signs two blocks for one slot.
+    fn branch_later(&self, state: &State, count: usize, skip: u64) -> Vec<Vec<u8>> {
+        let mut state = state.clone();
+        let to = self.net.others[2].address;
+        let tx = self.net.transfer(&state, 1, to, 7_000);
+        let knobs = Knobs {
+            skip,
+            ..Knobs::default()
+        };
+        let mut blocks = vec![self.net.forge(&state, &[tx], &knobs)];
+        (self.net)
+            .process(&mut state, blocks[0].clone(), common::LATE)
+            .expect("a valid block");
+        blocks.extend(self.branch(&state, count - 1));
         blocks
     }
 
@@ -1871,6 +1927,134 @@ fn a_peer_that_serves_no_tip_it_names_is_left_alone_for_many_times_the_time_it_t
     );
 }
 
+/// The time a peer takes from its last good page on counts ten times, whether the branch was wrong
+/// from its first page on or only later.
+#[test]
+fn the_time_after_the_last_good_page_counts_ten_times() {
+    for good in [0, 2] {
+        let mut fixture = Fixture::new(&format!("branch-wrong-after-{good}"));
+        fixture.chunk_blocks = 2;
+        let (ours, states) = fixture.chain(12);
+        let mut theirs = ours[..3].to_vec();
+        theirs.extend(fixture.branch(&states[3], 8));
+        fixture.clock_after(ours.last().unwrap());
+        let node = holding(&fixture, &ours);
+        let peers = Peers::new(100, ours.clone());
+        // A block is missing at the start of the page after the good ones.
+        let (kept, rest) = theirs.split_at(3 + 2 * good);
+        *peers.branch.lock().unwrap() = [kept, &rest[1..]].concat();
+        *peers.slow_pages.lock().unwrap() = vec![(ip(3), Duration::from_millis(150))];
+        *peers.renewed_claim.lock().unwrap() = Some(claim_far_above(4, 3));
+        runtime().block_on(async {
+            until("our chain", || node.handle().status().unwrap().height == 13).await;
+            let (task, handle, _hands) = follow(&fixture, &node, &peers, Vec::new());
+            until("two branches", || !peers.held_and_left(ip(3), 4).is_empty()).await;
+            assert_eq!(peers.pages.lock().unwrap()[good + 1].1, 4, "good {good}");
+            let [held, last, left] = peers.held_and_left(ip(3), 4)[0];
+            println!("{good} good pages: {held:?} held, {last:?} by the last, {left:?} left alone");
+            assert!(left >= held + last * 9, "good {good}: {held:?}, {left:?}");
+            handle.stop();
+            task.await.unwrap().unwrap();
+        });
+        node.stop().unwrap();
+    }
+}
+
+/// A peer that names one tip after another above every other peer's and serves slow pages toward
+/// them for ever, good ones of a real fork or ones the node can never judge, does not keep the
+/// follower from the branch another peer serves: after each branch it is left alone for as long
+/// as the branch took, so it holds the follower for half of the time at most.
+#[test]
+fn a_peer_of_slow_pages_that_lead_to_no_tip_holds_the_follower_for_half_of_the_time_at_most() {
+    for judged in [true, false] {
+        let mut fixture = Fixture::new(&format!("branch-half-{judged}"));
+        fixture.chunk_blocks = 2;
+        let (ours, states) = fixture.chain(7);
+        let mut theirs = ours[..3].to_vec();
+        theirs.extend(fixture.branch_later(&states[3], 5, 20));
+        let mut fork = ours[..2].to_vec();
+        fork.extend(fixture.branch_later(&states[2], 3, 10));
+        fixture.clock_after(theirs.last().unwrap());
+        let processor = NotJudgedOn {
+            bytes: fork[2].clone(),
+            at: (1..=if judged { 0 } else { 1_000 }).collect(),
+            seen: AtomicUsize::new(0),
+        };
+        let node = holding_with(&fixture, &ours, processor);
+        let peers = Peers::new(100, theirs.clone());
+        *peers.branch_of.lock().unwrap() = vec![(ip(3), fork)];
+        *peers.slow_pages.lock().unwrap() = vec![(ip(3), Duration::from_millis(300))];
+        *peers.renewed_claim.lock().unwrap() = Some(claim_far_above(3, 3));
+        *peers.claims.lock().unwrap() = vec![claim_of(&theirs, 4, 1)];
+        *peers.branch.lock().unwrap() = theirs.clone();
+        let theirs_tip = peer_block(theirs.last().unwrap(), ip(1)).id;
+        runtime().block_on(async {
+            until("our chain", || node.handle().status().unwrap().height == 8).await;
+            let (task, handle, _hands) = follow(&fixture, &node, &peers, Vec::new());
+            until("their tip", || {
+                node.handle().status().unwrap().id == theirs_tip
+            })
+            .await;
+            assert_eq!(peers.pages.lock().unwrap()[0].0, ip(3));
+            until("four more branches", || {
+                peers.held_and_left(ip(3), 3).len() >= 4
+            })
+            .await;
+            let branches = peers.held_and_left(ip(3), 3);
+            let sum = |of: usize| branches.iter().map(|times| times[of]).sum::<Duration>();
+            let (held, left) = (sum(0), sum(2));
+            let share = held.as_secs_f64() / (held + left).as_secs_f64();
+            println!("judged {judged}: {held:?} held, {left:?} left alone, a share of {share:.3}");
+            assert!(
+                (branches.iter()).all(|[held, _, left]| left >= held),
+                "judged {judged}: {branches:?}"
+            );
+            assert_eq!(node.handle().status().unwrap().id, theirs_tip);
+            handle.stop();
+            task.await.unwrap().unwrap();
+        });
+        node.stop().unwrap();
+    }
+}
+
+/// A peer that loses one request after many good pages is left alone for about the time those
+/// took, not for many times it: the only peer with the better branch is followed soon after, by
+/// the next tip it names.
+#[test]
+fn a_peer_that_loses_one_request_after_good_pages_is_followed_again_soon() {
+    let mut fixture = Fixture::new("branch-lost-page");
+    fixture.chunk_blocks = 2;
+    let (ours, states) = fixture.chain(20);
+    let mut theirs = ours[..3].to_vec();
+    theirs.extend(fixture.branch_later(&states[3], 20, 20));
+    fixture.clock_after(theirs.last().unwrap());
+    let node = holding(&fixture, &ours);
+    let peers = Peers::new(100, theirs.clone());
+    *peers.claims.lock().unwrap() = vec![claim_of(&theirs[..21], 4, 1)];
+    *peers.branch.lock().unwrap() = theirs.clone();
+    *peers.slow_pages.lock().unwrap() = vec![(ip(1), Duration::from_millis(250))];
+    // The ninth page.
+    *peers.lost_page.lock().unwrap() = Some((ip(1), 20));
+    let theirs_tip = peer_block(theirs.last().unwrap(), ip(1)).id;
+    runtime().block_on(async {
+        until("our chain", || node.handle().status().unwrap().height == 21).await;
+        let (task, handle, _hands) = follow(&fixture, &node, &peers, Vec::new());
+        until("the lost page", || peers.pages_of(ip(1)) == 9).await;
+        *peers.claims.lock().unwrap() = vec![claim_of(&theirs, 4, 1)];
+        until("their tip", || {
+            node.handle().status().unwrap().id == theirs_tip
+        })
+        .await;
+        let [held, _, left] = peers.held_and_left(ip(1), 4)[0];
+        println!("{held:?} held, {left:?} left alone");
+        assert!(left >= held, "left alone for {left:?} after {held:?}");
+        assert!(left < held * 5, "left alone for {left:?} after {held:?}");
+        handle.stop();
+        task.await.unwrap().unwrap();
+    });
+    node.stop().unwrap();
+}
+
 /// A peer that serves blocks the node holds, one at a time, toward a tip far above them does not
 /// reach it: a page with room for more that ends below the tip named is the last.
 #[test]
@@ -2328,6 +2512,44 @@ fn a_branch_the_node_could_not_judge_is_fetched_again_when_the_next_look_comes_a
         })
         .await;
         assert_eq!(*peers.pages.lock().unwrap(), vec![(ip(1), 4, 400); 2]);
+        assert!(peers.bad_objects.lock().unwrap().is_empty());
+        assert!(peers.bad_branches.lock().unwrap().is_empty());
+        handle.stop();
+        task.await.unwrap().unwrap();
+    });
+    node.stop().unwrap();
+}
+
+/// A branch the node could not judge the first time, whose page takes long, is fetched again after
+/// about the time it took: its peer, the only one that serves it, is not left alone for many times
+/// that time.
+#[test]
+fn a_slow_branch_the_node_could_not_judge_is_fetched_again_soon() {
+    let fixture = Fixture::new("branch-not-judged-slow");
+    let (ours, theirs) = two_branches(&fixture);
+    fixture.clock_after(theirs.last().unwrap());
+    let processor = NotJudgedOn {
+        bytes: theirs[3].clone(),
+        at: vec![1],
+        seen: AtomicUsize::new(0),
+    };
+    let node = holding_with(&fixture, &ours, processor);
+    let peers = Peers::new(100, ours.clone());
+    *peers.claims.lock().unwrap() = vec![claim_of(&theirs, 4, 1)];
+    *peers.branch.lock().unwrap() = theirs.clone();
+    *peers.slow_pages.lock().unwrap() = vec![(ip(1), Duration::from_millis(1_500))];
+    let theirs_tip = peer_block(theirs.last().unwrap(), ip(1)).id;
+    runtime().block_on(async {
+        until("our chain", || node.handle().status().unwrap().height == 8).await;
+        let (task, handle, _hands) = follow(&fixture, &node, &peers, Vec::new());
+        until("their tip", || {
+            node.handle().status().unwrap().id == theirs_tip
+        })
+        .await;
+        let [held, _, left] = peers.held_and_left(ip(1), 4)[0];
+        println!("{held:?} held, {left:?} left alone");
+        assert!(left >= held, "left alone for {left:?} after {held:?}");
+        assert!(left < held * 5, "left alone for {left:?} after {held:?}");
         assert!(peers.bad_objects.lock().unwrap().is_empty());
         assert!(peers.bad_branches.lock().unwrap().is_empty());
         handle.stop();

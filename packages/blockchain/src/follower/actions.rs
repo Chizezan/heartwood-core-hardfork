@@ -413,12 +413,12 @@ impl<N: Network, H: Handoff> Follower<N, H> {
     /// when its wait is over, and no other is chosen before: the node keeps one copy at a time.
     async fn look_for_candidate(&mut self, always: bool) -> Result<bool, FollowerError> {
         let now = Instant::now();
-        if let Some((claim, spent, until)) = self.parked {
+        if let Some((claim, spent, judged, until)) = self.parked {
             if now < until {
                 return Ok(false);
             }
             self.parked = None;
-            self.candidate = Some((claim, spent));
+            self.candidate = Some((claim, spent, judged));
             return Ok(true);
         }
         (self.aside).retain(|(_, until)| now < *until);
@@ -454,7 +454,9 @@ impl<N: Network, H: Handoff> Follower<N, H> {
         for (peer, claimed) in &choice.conflicting {
             self.p.network.conflicting(*peer, *claimed);
         }
-        self.candidate = choice.chosen.map(|claim| (claim, Duration::ZERO));
+        self.candidate = choice
+            .chosen
+            .map(|claim| (claim, Duration::ZERO, Duration::ZERO));
         Ok(self.candidate.is_some())
     }
 
@@ -555,9 +557,11 @@ impl<N: Network, H: Handoff> Follower<N, H> {
     ///
     /// A peer whose branch did not hold the tip it named is left alone for a while
     /// ([`Follower::leave_alone`]). A peer that has no page left is not waited for: a branch with
-    /// no page yet is given up until then, and one with pages is parked and goes on then.
+    /// no page yet is given up until then, and one with pages is parked and goes on then. The time
+    /// up to the last page judged valid counts once in how long a peer is left alone, as does all
+    /// of it when a block could not be judged yet; the rest counts [`ASIDE_TIMES`] times.
     pub(super) async fn branch(&mut self) -> Result<Event, FollowerError> {
-        let Some((claim, spent_before)) = self.candidate.take() else {
+        let Some((claim, spent_before, mut judged)) = self.candidate.take() else {
             return Ok(Event::Quiet);
         };
         let began = Instant::now();
@@ -618,7 +622,17 @@ impl<N: Network, H: Handoff> Follower<N, H> {
                     .collect(),
                 received: claim.received_at.map(|at| (claim.id, at)),
             };
-            match self.p.node.offer_branch(offer).await {
+            let answer = self.p.node.offer_branch(offer).await;
+            if let Ok(
+                SwitchOutcome::Validated { .. }
+                | SwitchOutcome::Applied {
+                    holds_last: true, ..
+                },
+            ) = answer
+            {
+                judged = spent_before.saturating_add(began.elapsed());
+            }
+            match answer {
                 Ok(SwitchOutcome::Applied {
                     removed,
                     holds_last,
@@ -701,13 +715,14 @@ impl<N: Network, H: Handoff> Follower<N, H> {
             if common > claim.common || !spent_before.is_zero() {
                 // No other branch is fetched meanwhile, so the wait is time the branch takes.
                 let spent = spent.saturating_add(wait);
-                self.parked = Some((TipClaim { common, ..claim }, spent, after(wait)));
+                self.parked = Some((TipClaim { common, ..claim }, spent, judged, after(wait)));
             } else {
                 self.leave_alone(claim.peer, wait);
             }
         } else if !served && !own_trouble && !self.stopped() {
-            let wait = spent.saturating_mul(ASIDE_TIMES).min(ASIDE_MOST);
-            self.leave_alone(claim.peer, wait);
+            let once = if not_yet.is_some() { spent } else { judged };
+            let rest = spent.saturating_sub(once).saturating_mul(ASIDE_TIMES);
+            self.leave_alone(claim.peer, once.saturating_add(rest).min(ASIDE_MOST));
         }
         if let Some(slot_start) = not_yet {
             let by = slot_start.filter(|_| !of_the_tip).map(|_| claim.peer);

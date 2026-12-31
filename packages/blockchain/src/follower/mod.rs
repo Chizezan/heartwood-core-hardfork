@@ -37,7 +37,9 @@
 //!
 //! A claim is a reason to fetch and no more. A peer whose branches do not hold the tips it names is
 //! kept from taking the follower's time: after such a branch none of its claims is chosen for
-//! [`crate::fork_choice::ASIDE_TIMES`] times the time it took, a branch ends at the
+//! [`crate::fork_choice::ASIDE_TIMES`] times the time it took after its last page judged valid and
+//! once the time before (once all of it when a block could not be judged yet), so that one peer has
+//! about half of the follower's time at most, a branch ends at the
 //! first page the peer cut short below the tip ([`Page::Last`]), a peer with no page left is not
 //! waited for ([`Page::Wait`]: its claims are left alone until then, and a branch it has served
 //! pages of goes on then), and the blocks the node commits while a page is awaited are announced.
@@ -581,8 +583,9 @@ pub struct Follower<N, H> {
     last_downloaded: Option<Link>,
     /// The downloads in a row that gave nothing to follow.
     empties: u32,
-    /// The claim the node chose, to fetch, and the time its branch took so far.
-    candidate: Option<(TipClaim, Duration)>,
+    /// The claim the node chose, to fetch, the time its branch took so far, and the part of it up
+    /// to the last page judged valid.
+    candidate: Option<(TipClaim, Duration, Duration)>,
     /// The tip and the claims of the last look for a candidate.
     last_look: Option<(BlockId, Vec<TipClaim>)>,
     /// The candidates not chosen again for a while, by tip id and, for a peer that did not serve
@@ -593,8 +596,9 @@ pub struct Follower<N, H> {
     /// named, or have no page left.
     aside: Vec<(IpAddr, tokio::time::Instant)>,
     /// A branch that waits for its peer to have a page again: the claim, after which height it
-    /// goes on, the time it took so far, and until when it waits.
-    parked: Option<(TipClaim, Duration, tokio::time::Instant)>,
+    /// goes on, the time it took so far, the part of it up to the last page judged valid, and until
+    /// when it waits.
+    parked: Option<(TipClaim, Duration, Duration, tokio::time::Instant)>,
     /// The ids of the blocks handed or announced, newest last: the node's peers have these
     /// already.
     handed: VecDeque<BlockId>,

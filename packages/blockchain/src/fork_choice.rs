@@ -46,7 +46,8 @@ pub const RECEIPT_FLAGS_KEPT: usize = 4_096;
 pub const ABANDON_FOR: Duration = Duration::from_secs(600);
 
 /// A peer whose branch did not hold the tip it named is left alone for this many times the time
-/// the branch took.
+/// the branch took after its last page judged valid (the time before counts once, and so does all
+/// of it when the node could not judge a block yet).
 pub const ASIDE_TIMES: u32 = 10;
 
 /// The longest a peer is left alone so.
