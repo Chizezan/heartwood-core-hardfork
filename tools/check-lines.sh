@@ -1396,7 +1396,9 @@ CHECKS=(
     # heartwood-cli goes from 20,400 to 20,450 for the version and the names of nodes started through a link; it measures 20,417.
     # And to 20,550 for the forger's warnings and the validator names that the doctor reads; it measures 20,477.
     # And to 20,650 for the doctor's key files, refused options and commands; it measures 20,583.
-    "heartwood-cli:packages/cli/src !packages/cli/src/bin:20650"
+    # From there to 20,800 for what a command does whose output is closed or full, and for the variables that a node is
+    # started with; it measures 20,713.
+    "heartwood-cli:packages/cli/src !packages/cli/src/bin:20800"
     "heartwood-cli supervisor, commands and network generate:packages/cli/src/argv.rs packages/cli/src/instance.rs packages/cli/src/supervisor packages/cli/src/process.rs packages/cli/src/process_table.rs packages/cli/src/network.rs packages/cli/src/lifecycle.rs:"
     "heartwood-cli devnet:packages/cli/src/devnet packages/cli/src/http.rs:"
     "heartwood-cli recovery commands:packages/cli/src/recovery.rs:"
