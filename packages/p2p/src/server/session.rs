@@ -40,7 +40,8 @@
 //! - A WebSocket ping or pong frame ends the socket ("Malicious ping frame received", "Malicious
 //!   pong frame received"), and so does a frame fault, with the WebSocket library's text.
 //!
-//! A socket ended with a reason is banned with it when it closes (see [`super::ban_hammer`]). The
+//! A socket ended with a reason is banned with it when it closes, unless the reason is an error of
+//! the node itself, a 500 (see [`super::ban_hammer`]). The
 //! transport faults no honest client causes (a WebSocket control frame, a text message, a frame or
 //! message that does not parse or is over 20 MiB, a bad or repeated hello) are also recorded as
 //! the caller's protocol violations, the forger's addresses excepted.

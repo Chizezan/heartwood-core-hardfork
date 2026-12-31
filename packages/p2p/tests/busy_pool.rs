@@ -190,7 +190,7 @@ async fn the_forgers_request_and_post_fail_on_a_busy_pool() {
 }
 
 /// "Busy" passes, "stopped" does not: a stopped node still ends the socket at the first request
-/// or post, with the reason its close bans the caller for.
+/// or post. The caller is not banned for it.
 #[tokio::test(start_paused = true)]
 async fn a_stopped_node_is_not_answered_as_a_busy_one() {
     for post in [false, true] {
@@ -205,11 +205,8 @@ async fn a_stopped_node_is_not_answered_as_a_busy_one() {
         assert!(failed, "post {post}");
         // The close is noted by a task of the server.
         tokio::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(
-            bench.server.ban_reason(bench.caller).as_deref(),
-            Some("An internal server error occurred"),
-            "post {post}"
-        );
+        assert_eq!(bench.server.sessions_of(bench.caller), [], "post {post}");
+        assert_eq!(bench.server.ban_reason(bench.caller), None, "post {post}");
     }
 }
 

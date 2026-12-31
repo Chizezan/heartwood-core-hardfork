@@ -7,7 +7,8 @@
 //! readiness (499 "App is not ready" before the blockchain starts). Before the handler: every
 //! public route tries to accept the caller as a peer at its headers' port or the node's. Then the
 //! handler, and before the response: the ban of a refusal below 499 (a 404 as "Not a websocket
-//! connection") and `connection: close` on a refusal to a caller that is not the forger.
+//! connection"; an error of the node itself, a 500, bans nobody) and `connection: close` on a
+//! refusal to a caller that is not the forger.
 //!
 //! A request whose body the route's codec cannot decode is also a transport violation of its
 //! caller (no honest client sends one); the forger's addresses are never recorded.
@@ -173,6 +174,10 @@ impl Plugins {
                 };
                 bans.offend(&source, offence, reason, now);
             }
+        }
+        if (result.as_ref()).is_err_and(|refusal| refusal.status >= 500) {
+            // An error of this node is no fault of the caller: the socket's close bans nobody.
+            self.parts.ban_hammer.refused(session);
         }
         let close = !from_forger && result.is_err();
         let pool = pool.get();
