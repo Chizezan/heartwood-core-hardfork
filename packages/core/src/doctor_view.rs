@@ -97,7 +97,8 @@ impl CoreNodeView {
         NodeViewError::Refused { kind, file }
     }
 
-    /// The relay's configuration and its peer-to-peer options, as its start reads them.
+    /// The relay's configuration and its peer-to-peer options, as its start reads them: an option of
+    /// the pool, the database or the blockchain that the start refuses is refused here too.
     fn load_relay(
         &self,
         relay: &Instance,
@@ -107,8 +108,12 @@ impl CoreNodeView {
         (run.token, run.network) = (Some(relay.token.clone()), Some(relay.network.clone()));
         let loaded = RelayConfig::load_as(role, &run, &self.vars(relay), self.home()?, &self.cwd);
         let config = loaded.map_err(|_| self.refusal(relay, role))?;
-        let p2p = options::p2p(&config.entry(Package::P2p), &config.env);
-        let p2p = p2p.map_err(|_| options_refused(&config.paths.config))?;
+        let refused = |_| options_refused(&config.paths.config);
+        let (pool, hrp) = (config.entry(Package::Pool), config.crypto.network.hrp);
+        options::pool(&pool, &config.env, &config.paths.data, 1, hrp).map_err(refused)?;
+        options::database(&config.entry(Package::Database)).map_err(refused)?;
+        let p2p = options::p2p(&config.entry(Package::P2p), &config.env).map_err(refused)?;
+        options::blockchain(&config.entry(Package::Blockchain)).map_err(refused)?;
         Ok((config, p2p))
     }
 

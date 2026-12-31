@@ -536,6 +536,10 @@ pub trait View {
     fn forger_config(&self) -> Result<&ForgerFacts, Unknown>;
     /// Warnings from the indexer's loader.
     fn indexer_config(&self) -> Result<&[String], Unknown>;
+    /// The file that `role`'s loader named when it refused the configuration, once it was asked.
+    fn refused_file(&self, _role: Role) -> Option<PathBuf> {
+        None
+    }
     /// The version floor's verdict on `version` at `height`.
     fn floor(
         &self,
@@ -619,6 +623,7 @@ struct Cells {
     presence: Slot<RolePresence>,
     processes: [Slot<ProcessFacts>; Role::ALL.len()],
     indexer: Slot<Vec<String>>,
+    refused: RefCell<BTreeMap<Role, PathBuf>>,
     statuses: [Slot<ProcStatus>; Role::ALL.len()],
     open_files: [Slot<OpenFilesLimit>; Role::ALL.len()],
     open_files_needed: [Slot<u64>; Role::ALL.len()],
@@ -727,6 +732,18 @@ impl<'w> Gathered<'w> {
         let dir = self.file(NodeFile::Dir(NodeDir::Config))?;
         let parent = self.file(NodeFile::ConfigParent)?;
         loader_gate(dir.as_ref(), parent.as_ref(), self.own_uid().ok())
+    }
+
+    /// The unknown of a configuration that `role`'s loader gave nothing for; the file it names is
+    /// kept for [`View::refused_file`].
+    fn not_loaded(&self, role: Role, error: &NodeViewError) -> Unknown {
+        if let NodeViewError::Refused {
+            file: Some(file), ..
+        } = error
+        {
+            self.cells.refused.borrow_mut().insert(role, file.clone());
+        }
+        Unknown::from_node(Source::Config, error)
     }
 
     /// The network the node serves, asked once a run.
@@ -1090,9 +1107,13 @@ impl View for Gathered<'_> {
             self.world
                 .node()
                 .indexer(&self.scope.instance(Role::Indexer))
-                .map_err(|error| Unknown::from_node(Source::Config, &error))
+                .map_err(|error| self.not_loaded(Role::Indexer, &error))
         }))
         .map(Vec::as_slice)
+    }
+
+    fn refused_file(&self, role: Role) -> Option<PathBuf> {
+        self.cells.refused.borrow().get(&role).cloned()
     }
 
     fn relay_config(&self) -> Result<&RelayFacts, Unknown> {
@@ -1100,7 +1121,7 @@ impl View for Gathered<'_> {
             self.time(Source::Config)?;
             self.loaders_allowed()?;
             let relay = self.world.node().relay(&self.scope.instance(Role::Relay));
-            relay.map_err(|error| Unknown::from_node(Source::Config, &error))
+            relay.map_err(|error| self.not_loaded(Role::Relay, &error))
         }))
     }
 
@@ -1109,7 +1130,7 @@ impl View for Gathered<'_> {
             self.time(Source::Config)?;
             self.loaders_allowed()?;
             let forger = self.world.node().forger(&self.scope.instance(Role::Forger));
-            forger.map_err(|error| Unknown::from_node(Source::Config, &error))
+            forger.map_err(|error| self.not_loaded(Role::Forger, &error))
         }))
     }
 

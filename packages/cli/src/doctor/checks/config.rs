@@ -93,7 +93,7 @@ fn path(input: &CheckInput<'_>, file: NodeFile) -> (&'static str, Fact) {
 
 /// `config.load`.
 pub fn load(input: &CheckInput<'_>) -> Vec<Finding> {
-    per_role(input, |_, subject| {
+    per_role(input, |of, subject| {
         let view = input.view;
         let loaded = match subject {
             Subject::Indexer => view.indexer_config().map(<[String]>::to_vec),
@@ -104,7 +104,11 @@ pub fn load(input: &CheckInput<'_>) -> Vec<Finding> {
         let config = |status| (status, Basis::Config);
         match loaded {
             Err(unknown) if unknown.reason == Reason::LoaderRefused => {
-                found(input, subject, config(Fail), "refused", vec![role])
+                let Some(file) = view.refused_file(of) else {
+                    return found(input, subject, config(Fail), "refused", vec![role]);
+                };
+                let values = vec![role, ("path", Fact::Path(file))];
+                found(input, subject, config(Fail), "refused-file", values)
             }
             Err(unknown) => Finding::unknown(input.id(), subject, &unknown),
             Ok(warnings) if warnings.is_empty() => {
