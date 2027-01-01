@@ -48,7 +48,7 @@ use heartwood_kernel::{Clock, SystemClock};
 use nix::sys::signal::Signal;
 
 use crate::errors::ProcessError;
-use crate::instance::{flag_option, flag_words, path_vars, token_option};
+use crate::instance::{flag_option, flag_words, instance_options, path_vars, token_option};
 use crate::output::written;
 use crate::process_table;
 use crate::seams::{Env, Instance, ProcessOps, Role, StatusRow, SupervisedStatus};
@@ -750,7 +750,9 @@ fn exited_at_start(
     let why = last.lines().map(str::trim).rfind(|line| !line.is_empty());
     let why = why.map_or_else(String::new, |line| format!("{line}: "));
     let role = instance.role;
-    let reason = format!("it exited at its start{exit}: {why}see `heartwood {role} log --error`");
+    let options = instance_options(&instance.token, &instance.network);
+    let reason =
+        format!("it exited at its start{exit}: {why}see `heartwood {role} log --error{options}`");
     ProcessError::Refused {
         name: instance.name(),
         reason,

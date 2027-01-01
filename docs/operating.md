@@ -2178,7 +2178,8 @@ start the forger.
   role is `errored`), or when after the 10 seconds it has restarted the node and no node stayed up
   that long, the node is not a started node: the command exits with status 1 and says
   `it exited at its start (exit status: N): <the last line of its error log>` (with `; it keeps
-  restarting` after N in the second case), then names `heartwood <role> log --error`. When the
+  restarting` after N in the second case), then names `heartwood <role> log --error` with
+  the `--token` and the `--network` of the role. When the
   first node has neither stayed up nor been given up after the 10 seconds (a very slow machine),
   `<role> start` and `restart` say `not confirmed yet: ...; look with heartwood <role> status` and
   exit with status 3: the supervisor runs on, and `status` shows what became of the node. In

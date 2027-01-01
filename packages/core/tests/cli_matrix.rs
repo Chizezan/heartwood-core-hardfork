@@ -1537,6 +1537,11 @@ fn a_node_that_dies_at_its_start_is_not_a_started_node_and_the_error_log_says_wh
     refused(&out, 1, "it exited at its start");
     refused(&out, 1, "the stub node has no profile to run");
     refused(&out, 1, "heartwood relay log --error");
+    refused(
+        &out,
+        1,
+        "`heartwood relay log --error --token m22 --network devnet`",
+    );
     assert!(!text(&out.stdout).contains("started"), "{out:?}");
     assert_eq!(home.status("relay"), "errored");
     // A restart of a node that dies at its start says the same.
