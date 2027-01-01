@@ -1636,6 +1636,57 @@ fn when_no_supplier_serves_a_page_each_is_asked_once() {
     node.stop().unwrap();
 }
 
+/// Peers that answer with the same tips as before, or with tips that are no better than the node's,
+/// leave an idle follower in sync and at rest: no page is asked and no peer is looked at again.
+#[test]
+fn the_same_answers_of_the_peers_leave_an_idle_follower_in_sync_and_at_rest() {
+    let fixture = Fixture::new("answers-unchanged");
+    let (ours, theirs) = two_branches(&fixture);
+    fixture.clock_after(theirs.last().unwrap());
+    let node = holding(&fixture, &ours);
+    let peers = Peers::new(100, ours.clone());
+    runtime().block_on(async {
+        until("our chain", || node.handle().status().unwrap().height == 8).await;
+        let (task, handle, _hands) = follow(&fixture, &node, &peers, Vec::new());
+        until("synced", || status(&handle).synced).await;
+        // The node's own tip, a block below it, and a branch that is no better.
+        let none_better = vec![
+            claim_of(&ours, 8, 1),
+            claim_of(&ours[..5], 6, 2),
+            claim_of(&theirs[..5], 4, 3),
+        ];
+        // Then a better tip whose branch its peer does not serve, asked for once.
+        for (claims, pages) in [(none_better, 0), (vec![claim_of(&theirs, 4, 4)], 1)] {
+            *peers.claims.lock().unwrap() = claims.clone();
+            until("the page", || peers.pages.lock().unwrap().len() >= pages).await;
+            until("synced", || {
+                let now = status(&handle);
+                now.synced && now.state == FollowState::Idle
+            })
+            .await;
+            let synced = peers.synced_calls.load(Ordering::SeqCst);
+            let rounds = peers.refreshes.lock().unwrap().len();
+            let polls = peers.asked().len();
+            // The peers answer the same again and again, for many polls of the idle follower.
+            until("thirty polls", || {
+                *peers.claims.lock().unwrap() = claims.clone();
+                let now = status(&handle);
+                assert!(now.synced, "{now:?}");
+                assert_eq!(now.state, FollowState::Idle);
+                peers.asked().len() >= polls + 30
+            })
+            .await;
+            assert_eq!(peers.synced_calls.load(Ordering::SeqCst), synced);
+            assert_eq!(peers.refreshes.lock().unwrap().len(), rounds);
+            assert_eq!(peers.pages.lock().unwrap().len(), pages);
+            assert!(peers.asked().iter().skip(polls).all(|from| *from == 8));
+        }
+        handle.stop();
+        task.await.unwrap().unwrap();
+    });
+    node.stop().unwrap();
+}
+
 /// A peer whose page is not the branch of the tip it named (it does not follow the common block,
 /// has a gap, breaks a rule, ends below the tip, or holds a block whose slot is far ahead) is left
 /// out for that tip alone: another peer that names the same tip is asked for it, and it is taken.
