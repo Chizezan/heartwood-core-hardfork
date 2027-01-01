@@ -590,8 +590,9 @@ class Units(unittest.TestCase):
         relay = peers["list"][0]["ip"]
         self.assertNotEqual(relay, address)
         self.assertNotIn(relay, p2p["remoteAccess"])
-        # The role's rule (`check_one_relay`): exactly one entry, with its node id, and no seed source.
-        self.assertIn("[only] if only.node_id.is_some() && peers.sources.is_empty() => Ok(())", read(os.path.join(REPO, "packages/core/src/app/indexer.rs")))
+        # The role's rule (`check_one_relay`): exactly one entry, with its node id and a single address, and no seed source.
+        self.assertIn("[only] if only.node_id.is_some() && peers.sources.is_empty() => match seed_ip(only) {", read(os.path.join(REPO, "packages/core/src/app/indexer.rs")))
+        g.ipaddress.ip_address(relay)
         self.assertEqual(list(peers), ["list"])
         self.assertEqual(len(peers["list"]), 1)
         # ... node 1's peer-to-peer address and port, from the devnet library's own constants.
