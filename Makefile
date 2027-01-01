@@ -371,6 +371,7 @@ fuzz-manifest: ## every fuzz/fuzz_targets/*.rs has one [[bin]] entry and every e
 # deliberate breaks, and the verdicts of the model suite and of the two readings of the asset rules. The finality
 # simulator answers the stored vectors of the rounds, the codec, the evidence, the sets and the recovery (seconds).
 gate-tool-test: ## the tests of the gate tools (tools/gate-devnet-test.sh, tools/id-clean-check.sh, GATE_TESTED, the texts of the deliberate breaks, the verdicts of the model checks) and the finality simulator against its stored vectors
+	tools/check-governance-test.sh
 	tools/gate-devnet-test.sh
 	python3 -W error -B tools/id_clean_check_test.py
 	python3 -W error -B tools/gate_tested_test.py
