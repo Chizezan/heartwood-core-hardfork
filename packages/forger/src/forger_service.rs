@@ -109,7 +109,8 @@ const MAX_SLOTS_OFF: u64 = 1;
 /// How many attempts in a row may end out of sync, or on answers of the relay that cannot be signed
 /// on, before the relay is passed over for another.
 const PASS_OVER_AFTER: u32 = 2;
-/// The wait between two attempts in a slot.
+/// The wait between two attempts in a slot: from the end of the first one, or from its start when it
+/// ended because the tip moved.
 pub const ATTEMPT_PAUSE_MS: u64 = 1_000;
 /// The least time between two reads of a relay's network state at the slot check, and between two
 /// timings of the relays marked slow.
@@ -117,6 +118,8 @@ const CHECK_GAP: Duration = Duration::from_secs(30);
 /// How many answers of the relay an attempt waits for, one after another: the round, the network
 /// state, the validator's latest block, the finality view, the round again and the transactions.
 const ANSWERS: u32 = 6;
+/// How many slots back a slot is remembered as told or as having its block.
+const SETTLED_SLOTS: u64 = 8;
 /// The step in which the wait for the relay is counted ([`waited`]).
 const WAIT_STEP: Duration = Duration::from_millis(100);
 
@@ -251,6 +254,8 @@ pub enum AttemptEnd {
     NotOurs,
     /// The validator is no longer the slot's forger on the round the attempt reloaded.
     Stopped,
+    /// The chain has a block of a later slot already.
+    Passed,
     /// The relay's quorum does not allow forging.
     Gate,
     /// Less than 2,000 ms were left, or the forger's clock is in another slot than the round's.
@@ -556,6 +561,14 @@ struct State {
     refusals_logged: (Option<i64>, Vec<std::mem::Discriminant<SignFailure>>),
     /// The slot whose failures that are no relay's were logged last, with the texts logged in it.
     failures_logged: (Option<i64>, Vec<String>),
+    /// The next slot of the last round checked and the place of the validator whose it is, when that
+    /// is one of this forger's.
+    next_own: Option<(i64, usize)>,
+    /// The latest slots that were told without a block or have one of this forger's.
+    settled: Vec<i64>,
+    /// Whether a slot was told without a block because the relay is not ready or does not answer,
+    /// and no block was sent since.
+    not_ready_told: bool,
     /// The slot of the forger's own clock in which a round off the clock was logged last.
     round_off_logged: Option<i64>,
     /// How many attempts in a row ended out of sync, on a relay that does not allow forging or on
@@ -1124,8 +1137,10 @@ impl<L: RelayLink + 'static> Inner<L> {
         if round.timestamp < 0 {
             return Ok(self.until_slot_end(&round));
         }
+        self.tell_untried(&round);
         let round = self.round_of_a_relay_that_allows_forging(round).await?;
         let current = self.scheduled(&round, 0)?;
+        self.keep_next_own(&round);
         let Some(index) = self.ours(current) else {
             if self.ours(self.scheduled(&round, 1)?).is_some() {
                 info!("A validator of this forger is due to forge next");
@@ -1297,7 +1312,13 @@ impl<L: RelayLink + 'static> Inner<L> {
         shutdown: ShutdownSignal,
     ) {
         let slot = self.slot_of(&round);
-        self.attempts_of(slot, index, round, shutdown).await;
+        let mut tally = Tally::default();
+        self.attempts_of(slot, index, round, shutdown.clone(), &mut tally)
+            .await;
+        // A forger that is stopped says so itself.
+        if let Some(slot) = slot.filter(|_| !shutdown.is_requested()) {
+            self.settle(slot, index, tally);
+        }
         let mut state = self.state();
         if state.attempting == slot {
             state.attempting = None;
@@ -1310,23 +1331,36 @@ impl<L: RelayLink + 'static> Inner<L> {
         index: usize,
         mut round: CurrentRound,
         mut shutdown: ShutdownSignal,
+        tally: &mut Tally,
     ) {
         let mut first = true;
         loop {
+            let begun = tokio::time::Instant::now();
             let Some(end) = self.attempt(index, first, &round, &mut shutdown).await else {
                 return;
             };
             self.failed(&end);
             self.count_out_of_sync(&end);
-            // Stopped: the slot has its block, or is another's. Superseded: the slot's block is on
-            // a tip that is gone, and no other can be signed for it.
+            tally.note(&end);
+            // Stopped: the slot has its block, or is another's. Passed: the chain is past the slot.
+            // Superseded: the slot's block is on a tip that is gone, and no other can be signed for
+            // it.
             if matches!(
                 end,
-                Ok(AttemptEnd::Stopped | AttemptEnd::Unsigned(SignFailure::Superseded { .. }))
+                Ok(AttemptEnd::Stopped
+                    | AttemptEnd::Passed
+                    | AttemptEnd::Unsigned(SignFailure::Superseded { .. }))
             ) {
                 return;
             }
-            let pause = tokio::time::sleep(Duration::from_millis(ATTEMPT_PAUSE_MS));
+            // The time a try took counts when the tip moved under it: the relay may have waited for
+            // its peers that long, and the next try, on a new round, needs the time.
+            let spent = match tip_moved(&end, &round) {
+                true => begun.elapsed(),
+                false => Duration::ZERO,
+            };
+            let pause = Duration::from_millis(ATTEMPT_PAUSE_MS).saturating_sub(spent);
+            let pause = tokio::time::sleep(pause);
             if shutdown.is_requested() || until(&mut shutdown, pause).await.is_none() {
                 return;
             }
@@ -1334,6 +1368,9 @@ impl<L: RelayLink + 'static> Inner<L> {
                 return;
             };
             let reload_failed = self.failed(&reloaded);
+            if let Err(failure) = &reloaded {
+                tally.note(&Err(failure.clone()));
+            }
             // A relay that refuses the round gets no further attempt on the one before it.
             if matches!(&reloaded, Err(Failure::Relay(error)) if error.is_version_refusal()) {
                 return;
@@ -1359,6 +1396,68 @@ impl<L: RelayLink + 'static> Inner<L> {
                 return;
             }
             first = false;
+        }
+    }
+
+    /// Keep whose the slot after the one of `round` is, when it is this forger's, for
+    /// [`Inner::tell_untried`]. Not across the end of a round by slot: the next one has an order of
+    /// its own.
+    fn keep_next_own(&self, round: &CurrentRound) {
+        let index = (self.scheduled(round, 1).ok()).and_then(|wallet| self.ours(wallet));
+        let next = (self.slot_of(round))
+            .filter(|slot| self.round_of_slot(*slot) == self.round_of_slot(slot.saturating_add(1)))
+            .map(|slot| slot.saturating_add(1));
+        self.state().next_own = next.zip(index);
+    }
+
+    /// Tell the own slot that [`Inner::keep_next_own`] kept when it is over, by `round` and by this
+    /// forger's own clock, and no slot check came to it: the relay's answers took until after it, or
+    /// there were none.
+    fn tell_untried(&self, round: &CurrentRound) {
+        let height = round.last_block.height.saturating_add(1);
+        let block_time = self.block_time(height).unwrap_or(1);
+        let now = slots::epoch_time(self.clock.now_ms(), self.epoch_ms);
+        let reached = slots::slot_number(now.min(round.timestamp), block_time);
+        let kept = self.state().next_own;
+        if let Some((slot, index)) = kept.filter(|(slot, _)| *slot < reached) {
+            self.state().next_own = None;
+            let lost = Lost {
+                why: "no try was made, the relay gave no round to forge on in its time".to_owned(),
+                ..Lost::default()
+            };
+            let tally = Tally {
+                sent: false,
+                lost: Some(lost),
+            };
+            self.settle(slot, index, tally);
+        }
+    }
+
+    /// Tell the operator, once for `slot`, that it ends without a block of the validator at `index`.
+    /// Nothing is told when a block was sent, or when nothing was lost ([`Tally::note`]). A relay that
+    /// is not ready or does not answer is told at its first such slot, and then not again until a
+    /// block was sent: it may last for hours, and has warnings of its own.
+    fn settle(&self, slot: i64, index: usize, tally: Tally) {
+        if !tally.sent && tally.lost.is_none() {
+            return;
+        }
+        let not_ready = tally.lost.as_ref().is_some_and(|lost| lost.not_ready);
+        {
+            let mut state = self.state();
+            if state.settled.contains(&slot) {
+                return;
+            }
+            (state.settled).retain(|settled| settled.abs_diff(slot) < SETTLED_SLOTS);
+            state.settled.push(slot);
+            let told = state.not_ready_told;
+            state.not_ready_told = !tally.sent && (told || not_ready);
+            if told && not_ready {
+                return;
+            }
+        }
+        if let Some((lost, validator)) = tally.lost.zip(self.validators.get(index)) {
+            let (name, why) = (validator.address.to_text(self.scope.chain.hrp), lost.why);
+            warning!("Slot {slot} of validator {name} ends without a block: {why}");
         }
     }
 
@@ -1471,8 +1570,11 @@ impl<L: RelayLink + 'static> Inner<L> {
         self.state().out_of_sync = false;
         // The slot has its block (this forger's, taken by the relay, or another's): nothing more
         // is forged for it.
-        if state.last_slot_number.is_some_and(|last| last >= slot) {
-            return Ok(Err(AttemptEnd::Stopped));
+        if let Some(last) = state.last_slot_number.filter(|last| *last >= slot) {
+            return Ok(Err(match last == slot {
+                true => AttemptEnd::Stopped,
+                false => AttemptEnd::Passed,
+            }));
         }
         let synced = matches!(
             state.status,
@@ -2340,6 +2442,79 @@ struct ChainInputs {
     fresh_start: bool,
 }
 
+/// What the attempts of one slot came to.
+#[derive(Default)]
+struct Tally {
+    /// Whether a block was sent for the slot.
+    sent: bool,
+    /// Why there is none, by the last attempt; `None` when one was sent or no slot was lost.
+    lost: Option<Lost>,
+}
+
+/// Why a slot ends without a block.
+#[derive(Default)]
+struct Lost {
+    /// The reason, in plain words.
+    why: String,
+    /// Whether it is that the relay is not ready or does not answer.
+    not_ready: bool,
+    /// Whether the last attempt was late.
+    late: bool,
+}
+
+impl Tally {
+    /// Count an attempt, or the read of the next round, that ended with `end`. [`AttemptEnd::Stopped`]
+    /// is no loss: the slot has its block (from a second forger of the same validator, or as the last
+    /// block of the round before), or the relay's newer round gives the slot to another validator.
+    /// A late end keeps what ended the attempt before it, which used up the time.
+    fn note(&mut self, end: &Result<AttemptEnd, Failure>) {
+        if self.sent {
+            return;
+        }
+        let why = match end {
+            Ok(AttemptEnd::Forged { .. } | AttemptEnd::Resent { .. }) => {
+                self.sent = true;
+                self.lost = None;
+                return;
+            }
+            Ok(AttemptEnd::NotOurs | AttemptEnd::Stopped) => {
+                self.lost = None;
+                return;
+            }
+            Ok(AttemptEnd::Late) => {
+                let late = "too little of the slot was left for a block";
+                let why = match self.lost.take() {
+                    Some(lost) if lost.late => lost.why,
+                    Some(lost) => format!("{}; then {late}", lost.why),
+                    None => late.to_owned(),
+                };
+                self.lost = Some(Lost {
+                    why,
+                    late: true,
+                    ..Lost::default()
+                });
+                return;
+            }
+            Ok(AttemptEnd::Passed) => "the chain has a block of a later slot already".to_owned(),
+            Ok(AttemptEnd::Gate) => {
+                "the relay does not allow forging (not synced, or its quorum is too small)"
+                    .to_owned()
+            }
+            Ok(AttemptEnd::OutOfSync) => {
+                "the relay's answers name two tips (its tip moved, as by a late block)".to_owned()
+            }
+            Ok(AttemptEnd::Unsigned(refusal)) => refusal.to_string(),
+            Err(failure) => failure.to_string(),
+        };
+        let not_ready = matches!(end, Ok(AttemptEnd::Gate) | Err(Failure::Relay(_)));
+        self.lost = Some(Lost {
+            why,
+            not_ready,
+            ..Lost::default()
+        });
+    }
+}
+
 /// A block's inputs, checked for the slot of the round.
 struct Ready {
     /// The round the block's height is in.
@@ -2402,6 +2577,16 @@ fn pick_key(
         .ok_or(SignFailure::KeyMismatch { round })
 }
 
+/// Whether an attempt on `round` ended because the relay's tip is another than the round's by now: the
+/// next attempt may start at once. A round that names no id for its tip shows nothing of the kind.
+fn tip_moved(end: &Result<AttemptEnd, Failure>, round: &CurrentRound) -> bool {
+    match end {
+        Ok(AttemptEnd::OutOfSync) => tip_id_of(round).is_some(),
+        Ok(AttemptEnd::Unsigned(SignFailure::ViewForAnotherTip { .. })) => true,
+        _ => false,
+    }
+}
+
 /// The time a slot of `block_time` seconds has for each of the [`ANSWERS`] an attempt waits for:
 /// what is left of it without the [`MINIMUM_MS`] of the block itself, in equal shares.
 fn answer_time(block_time: u64) -> Duration {
@@ -2448,6 +2633,8 @@ async fn until<T>(signal: &mut ShutdownSignal, future: impl Future<Output = T>) 
 
 #[cfg(test)]
 mod tests {
+    use heartwood_p2p_wire::internal::LastBlockData;
+
     use super::*;
 
     /// `round_1_of_53` of the specification (`blocks.md`, The forging order): indices into the
@@ -2543,6 +2730,42 @@ mod tests {
             SignFailure::VerifierUnavailable,
         ] {
             assert!(!own.is_of_the_answer(), "{own:?}");
+        }
+    }
+
+    /// The pause is shortened for a tip that moved alone.
+    #[test]
+    fn only_an_end_on_a_tip_that_moved_shortens_the_pause() {
+        let round = |tip: Value| CurrentRound {
+            all_validators: Vec::new(),
+            can_forge: true,
+            current: 1,
+            current_forger: None,
+            validators: Vec::new(),
+            last_block: LastBlockData::new(tip.as_object().expect("fields").clone())
+                .expect("a tip"),
+            next_forger: None,
+            reward: "0".to_owned(),
+            timestamp: 0,
+        };
+        let named = round(json!({"height": 2, "id": "07".repeat(32)}));
+        let (view_tip, tip) = (3, 2);
+        let view = SignFailure::ViewForAnotherTip { view_tip, tip };
+        assert!(tip_moved(&Ok(AttemptEnd::OutOfSync), &named));
+        assert!(tip_moved(&Ok(AttemptEnd::Unsigned(view)), &named));
+        let unnamed = round(json!({"height": 2}));
+        assert!(!tip_moved(&Ok(AttemptEnd::OutOfSync), &unnamed));
+        for other_end in [
+            Ok(AttemptEnd::Gate),
+            Ok(AttemptEnd::Late),
+            Ok(AttemptEnd::Resent {
+                id: BlockId::from_bytes([7; 32]),
+                height: 3,
+            }),
+            Ok(AttemptEnd::Unsigned(SignFailure::NoView)),
+            Err(other("another failure")),
+        ] {
+            assert!(!tip_moved(&other_end, &named), "{other_end:?}");
         }
     }
 

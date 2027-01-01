@@ -3361,6 +3361,15 @@ the round or pending for the next, of a validator that has not resigned for good
   back to the first one when it answers quickly again ("answers quickly again" in the log). With one
   relay, or when all are slow, nothing changes: look at the relay's load and at the line between the two
   hosts.
+- "Slot ... of validator ... ends without a block: ...": the slot is lost, and the line gives the last
+  reason, with what came before it when the last try was merely too late. It comes once for a slot, and
+  not for a slot that has its block, from this forger or from a second one of the same validator, nor for
+  one the relay's newer round gives to another validator, nor when you stop the forger inside the slot.
+  While the relay is not ready or does not answer, only the first such slot is told, until the forger
+  has sent a block again; a relay that gives no round at all shows the forger no slots, so an outage of
+  hours makes one or two such lines. "... the relay's answers name two tips" means that a block came late,
+  often the one of the slot before: a single one is no fault of yours; many of them call for a look at the
+  relay's clock, load and peers.
 
 **The validator forges no block although its relay and forger run.** A seated validator that makes no
 block for 24 whole rounds in a row (about 2 hours 50 minutes with 53 seats and 8-second slots), as when

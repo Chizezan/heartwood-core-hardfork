@@ -580,6 +580,8 @@ const FORGER_NOT_READ: &[&str] = &[
     "is passed over: its network state does not allow forging",
     // A relay whose answers used up an own slot: the line names the relay and what follows.
     "answers too slowly",
+    // An own slot without a block: slots.* read the chain itself, and the line says why for a person.
+    "ends without a block",
     "showed its latest block at height",
     // A validator without a seat may be resigned or ranked below the seats: slots.status reads
     // which from the relay's /validator.

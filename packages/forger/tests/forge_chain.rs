@@ -2594,6 +2594,10 @@ struct TroubledLink {
     timed: Mutex<Vec<i64>>,
     /// For each block sent: the relay it was sent to and its slot.
     sent: Mutex<Vec<(usize, i64)>>,
+    /// When each of them was sent, in ms of the clock.
+    sent_at: Mutex<Vec<i64>>,
+    /// How long a wake-up call before an own slot takes, in ms.
+    wake_ms: AtomicU64,
 }
 
 /// The seats of the table's network, and its slot in ms.
@@ -2749,6 +2753,7 @@ impl RelayLink for TroubledLink {
         let relay = self.using.load(Ordering::SeqCst);
         let slot = i64::from(decode(bytes).0.timestamp) / 8;
         self.sent.lock().unwrap().push((relay, slot));
+        self.sent_at.lock().unwrap().push(self.clock.now_ms());
         let sent = self.call(self.plans[relay].2, Some(deadline)).await;
         if sent.is_ok_and(|relay| !self.plans[relay].0.cut_off()) {
             self.live.broadcast_block(bytes, deadline).await;
@@ -2756,6 +2761,8 @@ impl RelayLink for TroubledLink {
     }
 
     async fn sync_with_network(&self) -> Result<(), RelayError> {
+        let wake = self.wake_ms.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(wake)).await;
         self.select().map(drop)
     }
 
@@ -2841,6 +2848,8 @@ async fn run_beside(
         slow: Mutex::default(),
         timed: Mutex::default(),
         sent: Mutex::default(),
+        sent_at: Mutex::default(),
+        wake_ms: AtomicU64::new(0),
     });
     let scratch = Scratch::new(name);
     let service = ForgerService::new(ForgerParts {
@@ -3141,6 +3150,230 @@ async fn an_attempt_late_for_this_forgers_own_reasons_marks_no_relay() {
     assert!(told.is_empty(), "{told:?}");
 }
 
+/// A forger that holds the seat of slot 2 alone, over a [`TroubledLink`] of two live relays that
+/// both answer by `plan`, from 100 ms into slot 1 until the clock is at `until_ms`. `beside` runs
+/// next to it. The link, and the lines that tell a slot without a block.
+async fn around_slot_2<F: Future<Output = ()>>(
+    name: &str,
+    plan: Plan,
+    until_ms: i64,
+    beside: impl FnOnce(Arc<TroubledLink>) -> F,
+) -> (Arc<TroubledLink>, Vec<String>) {
+    let lines = capture_lines();
+    let net = Arc::new(Net::new(53, 2, Limits::default()));
+    let clock: Arc<dyn Clock> = Arc::new(LoopClock {
+        base_ms: 8_100,
+        start: tokio::time::Instant::now(),
+    });
+    let live = ChainRelay::with_clock(&net, clock.clone());
+    let wallet = live.round_ahead(1).current_forger.expect("a forger");
+    let ours = wallet.address(Hrp::Tice).expect("an address");
+    let link = Arc::new(TroubledLink {
+        live: live.clone(),
+        clock: clock.clone(),
+        plans: [plan, plan],
+        run: 0,
+        using: std::sync::atomic::AtomicUsize::new(0),
+        demoted: Mutex::default(),
+        slow: Mutex::default(),
+        timed: Mutex::default(),
+        sent: Mutex::default(),
+        sent_at: Mutex::default(),
+        wake_ms: AtomicU64::new(0),
+    });
+    let scratch = Scratch::new(name);
+    let service = ForgerService::new(ForgerParts {
+        link: link.clone(),
+        chain: chain_of(&net),
+        validators: (hold_all(&net).into_iter())
+            .filter(|validator| validator.address == ours)
+            .collect(),
+        milestones: Arc::new(milestones(53, Limits::default(), 5)),
+        record: Some(open_record(&scratch, &net)),
+        clock,
+        epoch_ms: 0,
+        delay: Duration::ZERO,
+    })
+    .expect("a service");
+    service.boot().await;
+    let (trigger, shutdown) = ShutdownSignal::new();
+    let run = service.run(shutdown);
+    let beside = async {
+        beside(link.clone()).await;
+        at(&link, until_ms).await;
+        trigger.trigger();
+    };
+    tokio::join!(biased; beside, run);
+    let told = lines_with(&lines, "ends without a block");
+    for line in &told {
+        assert!(line.contains("WARN"), "{line}");
+        let named = format!("Slot 2 of validator {} ends", ours.to_text(Hrp::Tice));
+        assert!(line.contains(&named), "{line}");
+    }
+    (link, told)
+}
+
+/// Wait until the clock of `link` is at `ms`.
+async fn at(link: &TroubledLink, ms: i64) {
+    let left = u64::try_from(ms - link.clock.now_ms()).unwrap_or(0);
+    tokio::time::sleep(Duration::from_millis(left)).await;
+}
+
+/// At `ms` of the clock the live chain takes a block of `slot` that this forger did not send.
+async fn block_of(link: Arc<TroubledLink>, slot: u64, ms: i64) {
+    at(&link, ms).await;
+    let knobs = Knobs {
+        slot: Some(slot),
+        ..Knobs::default()
+    };
+    let bytes = (link.live).with_state(|state| link.live.net.forge(state, &[], &knobs));
+    link.live.take_block(&bytes);
+}
+
+/// The block of the slot before comes 1.5 s into our slot, while the relay asks the network for its
+/// state (2.5 s at most). The try ends out of sync, and the next one, which takes as long, still has
+/// the time for the block: one block, on the late one, sent with 2 s or more left.
+#[tokio::test(start_paused = true)]
+async fn a_block_that_comes_late_while_the_network_is_read_leaves_our_slot_its_block() {
+    let plan = Plan(Kind::Live, 2_500, 20);
+    let (link, told) =
+        around_slot_2("late-block", plan, 31_000, |link| block_of(link, 1, 17_500)).await;
+    let sent = link.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "one block for the slot: {sent:?}");
+    assert_eq!(sent[0].1, 2);
+    let sent_at = link.sent_at.lock().unwrap()[0];
+    assert!(sent_at <= 24_000 - 2_000, "sent at {sent_at}");
+    accepted(&link.live, 2);
+    assert_eq!(decode(&link.live.posted()[0]).0.height, 3);
+    assert!(told.is_empty(), "{told:?}");
+}
+
+/// The same with a state read so slow that the second try is late too: one warning for the slot,
+/// with what came first and what came last. None when the forger is stopped inside the slot.
+#[tokio::test(start_paused = true)]
+async fn an_own_slot_that_ends_without_a_block_is_told_once() {
+    let plan = Plan(Kind::Live, 3_100, 20);
+    for (until_ms, wanted) in [(31_000, 1), (21_000, 0)] {
+        let (link, told) = around_slot_2("lost-slot", plan, until_ms, |link| {
+            block_of(link, 1, 17_500)
+        })
+        .await;
+        assert!(link.sent.lock().unwrap().is_empty());
+        assert_eq!(told.len(), wanted, "{told:?}");
+        for line in &told {
+            assert!(line.contains("tip moved"), "{line}");
+            assert!(line.contains("too little of the slot was left"), "{line}");
+        }
+    }
+}
+
+/// The wake-up call before the slot comes back after it: no try was made for the slot, and that is
+/// told.
+#[tokio::test(start_paused = true)]
+async fn an_own_slot_no_try_was_made_for_is_told_once() {
+    let plan = Plan(Kind::Live, 0, 0);
+    let (link, told) = around_slot_2("no-try", plan, 60_000, |link| async move {
+        link.wake_ms.store(20_000, Ordering::SeqCst);
+    })
+    .await;
+    assert!(link.sent.lock().unwrap().is_empty());
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("no try was made"), "{told:?}");
+}
+
+/// A slot that has its block already, as from a second forger of the same validator, is not lost; a
+/// slot the chain has gone past is.
+#[tokio::test(start_paused = true)]
+async fn a_slot_that_has_its_block_is_not_told_and_one_the_chain_has_passed_is() {
+    let plan = Plan(Kind::Live, 2_500, 20);
+    for (slot, wanted) in [(2, 0), (3, 1)] {
+        let (link, told) = around_slot_2("slot-taken", plan, 31_000, |link| {
+            block_of(link, slot, 17_500)
+        })
+        .await;
+        assert!(link.sent.lock().unwrap().is_empty());
+        accepted(&link.live, 1);
+        assert_eq!(told.len(), wanted, "slot {slot}: {told:?}");
+        assert!(told.iter().all(|line| line.contains("a later slot")));
+    }
+}
+
+/// Tries that end out of sync at once stay a second apart, and a try that ends for another reason
+/// than a tip that moved is followed by the whole pause, however long it took.
+#[tokio::test(start_paused = true)]
+async fn quick_tries_stay_a_second_apart_and_the_other_ends_keep_the_pause() {
+    for (name, plan, until_ms, wanted) in [
+        ("quick-out-of-sync", Plan(Kind::Live, 0, 0), 19_500, 4),
+        ("slow-gate", Plan(Kind::Live, 2_500, 20), 21_600, 1),
+    ] {
+        let calls = Arc::new(AtomicU64::new(0));
+        let counted = calls.clone();
+        let (_, _) = around_slot_2(name, plan, until_ms, |link| async move {
+            at(&link, 15_999).await;
+            if wanted == 1 {
+                *link.live.status.lock().unwrap() = NetworkStateStatus::ColdStart;
+            } else {
+                *link.live.network_tip_override.lock().unwrap() = Some([9; 32]);
+            }
+            let before = link.live.state_calls.load(Ordering::SeqCst);
+            at(&link, until_ms).await;
+            let after = link.live.state_calls.load(Ordering::SeqCst);
+            counted.store(after - before, Ordering::SeqCst);
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), wanted, "{name}");
+    }
+}
+
+/// A relay that does not allow forging, or does not give its round, for a long time: the first slot
+/// without a block is told, and the next ones only once a block has been sent again.
+#[tokio::test(start_paused = true)]
+async fn a_relay_that_is_not_ready_for_hours_makes_one_line_and_not_one_for_each_slot() {
+    let lines = capture_lines();
+    let net = Arc::new(Net::new(3, 2, Limits::default()));
+    let clock: Arc<dyn Clock> = Arc::new(LoopClock {
+        base_ms: 8_100,
+        start: tokio::time::Instant::now(),
+    });
+    let relay = ChainRelay::with_clock(&net, clock.clone());
+    let scratch = Scratch::new("lost-slots-bounded");
+    let service = ForgerService::new(ForgerParts {
+        link: relay.clone(),
+        chain: chain_of(&net),
+        validators: hold_all(&net),
+        milestones: Arc::new(milestones(3, Limits::default(), 5)),
+        record: Some(open_record(&scratch, &net)),
+        clock,
+        epoch_ms: 0,
+        delay: Duration::ZERO,
+    })
+    .expect("a service");
+    let set = |status| *relay.status.lock().unwrap() = status;
+    let pass = |secs| tokio::time::sleep(Duration::from_secs(secs));
+    let told = || lines_with(&lines, "ends without a block");
+    service.boot().await;
+    let (trigger, shutdown) = ShutdownSignal::new();
+    let beside = async {
+        set(NetworkStateStatus::ColdStart);
+        pass(3_600).await;
+        assert_eq!(told().len(), 1, "{:?}", told());
+        assert!(told()[0].contains("does not allow forging"), "{:?}", told());
+        set(NetworkStateStatus::Default);
+        pass(40).await;
+        assert!(relay.posted().len() >= 4);
+        set(NetworkStateStatus::ColdStart);
+        pass(3_600).await;
+        assert_eq!(told().len(), 2, "{:?}", told());
+        set(NetworkStateStatus::Default);
+        pass(40).await;
+        relay.refuse_round.store(true, Ordering::SeqCst);
+        pass(3_600).await;
+        assert!((2..=3).contains(&told().len()), "{:?}", told());
+        trigger.trigger();
+    };
+    tokio::join!(biased; beside, service.run(shutdown));
+}
+
 /// On a chain whose rounds are counted by height the round is the relay's word, but it cannot be
 /// above what the forger's own clock allows: a relay that names a round far ahead does not open the
 /// window of the keys for it.
@@ -3298,7 +3531,7 @@ async fn a_failure_that_is_no_relays_is_logged_once_for_each_slot_and_kind() {
     assert!(relay.posted().is_empty(), "nothing is signed");
     let told = lines_with(
         &lines,
-        "the key is not available: the signer is not running",
+        "Forging failed: the key is not available: the signer is not running",
     );
     // Five slots of eight seconds pass, with several attempts in each: a line for each slot.
     assert!((1..=6).contains(&told.len()), "{told:?}");
