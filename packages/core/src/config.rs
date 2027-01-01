@@ -295,6 +295,14 @@ impl RelayConfig {
             if let Some(Ok(p2p)) = p2p {
                 warnings.extend(p2p.warnings);
             }
+            // A server that is off reads none of its other options: a wrong one is named here.
+            if package == Package::Indexer && role == Role::Indexer {
+                let off = options::server_off_warnings(options::INDEXER, &plugin.options);
+                warnings.extend(off);
+            } else if package == Package::Api && role != Role::Indexer {
+                let off = options::server_off_warnings(options::API, &plugin.options);
+                warnings.extend(off);
+            }
             // The core role's forger links to the core's own relay on loopback.
             let linked =
                 (role == Role::Core && package == Package::Forger).then_some(&plugin.options);
@@ -981,6 +989,92 @@ mod tests {
         );
         app(serde_json::json!({"server": {}}));
         assert!(warned(&tree.load()).is_empty());
+    }
+
+    /// While the server of the API or of the indexer is off, each wrong value of its entry is one
+    /// warning that names the key, and the process starts with no server as it does without them.
+    #[test]
+    fn a_wrong_value_of_a_server_that_is_off_is_a_warning_and_stops_nothing() {
+        let tree = crate::app::testing::Tree::new("server-off-warnings");
+        let package = |name: &str| json!({"package": format!("heartwood-{name}")});
+        let common = [
+            "logger",
+            "state",
+            "database",
+            "transactions",
+            "pool",
+            "p2p",
+            "blockchain",
+        ];
+        let load = |role: Role, name: &str, options: Value| {
+            let served = json!({"package": format!("heartwood-{name}"), "options": options});
+            let plugins: Vec<_> = common.into_iter().map(package).chain([served]).collect();
+            let none = json!({"plugins": []});
+            let mut app = json!({"core": none, "relay": none, "forger": none});
+            app[role.profile()] = json!({ "plugins": plugins });
+            fs::write(tree.config().join("app.json"), app.to_string()).unwrap();
+            let config = tree.load_as(role);
+            let named = format!("the heartwood-{name} option ");
+            let warnings = config.warnings.iter().filter(|text| text.contains(&named));
+            let warnings: Vec<String> = warnings.cloned().collect();
+            (config, warnings)
+        };
+        let keys = |warnings: &[String], keys: &[&str]| {
+            assert_eq!(warnings.len(), keys.len(), "{warnings:?}");
+            for (text, key) in warnings.iter().zip(keys) {
+                assert!(
+                    text.contains(&format!(" option {key} is not valid: ")),
+                    "{text}"
+                );
+                assert!(text.contains("server.http.enabled is false"), "{text}");
+            }
+        };
+        let (config, warnings) = load(
+            Role::Relay,
+            "api",
+            json!({
+                "server": {"http": {"enabled": false, "port": 70_000}, "https": {"enabled": true}},
+                "plugins": {"trustedProxies": ["a proxy"]},
+                "options": {"edge": {"maxInFlight": 0, "idleSeconds": 9}},
+            }),
+        );
+        let wrong = [
+            "server.http.port",
+            "server.https.enabled",
+            "plugins.trustedProxies",
+            "options.edge.maxInFlight",
+        ];
+        keys(&warnings, &wrong);
+        let entry = config.entry(Package::Api);
+        assert_eq!(crate::options::api(&entry, None), Ok(None));
+        let (config, warnings) = load(
+            Role::Indexer,
+            "indexer",
+            json!({
+                "server": {"http": {"enabled": "false", "host": "a name"}},
+                "options": {"edge": {"maxStreams": "many"}, "clients": {"trustLoopback": 3}},
+            }),
+        );
+        let wrong = [
+            "server.http.host",
+            "options.edge.maxStreams",
+            "options.clients.trustLoopback",
+        ];
+        keys(&warnings, &wrong);
+        let entry = config.entry(Package::Indexer);
+        assert!(crate::options::indexer(&entry, None).unwrap().is_none());
+        // Right values, or none, give no warning, on a network that states no port either; the
+        // values of a server that is on are refused where they are read.
+        let off = json!({"server": {"http": {"enabled": false}}});
+        let good = json!({"server": {"http": {"enabled": false, "port": 8080}}});
+        let on = json!({"server": {"http": {"port": 70_000}}});
+        for (role, name) in [(Role::Relay, "api"), (Role::Indexer, "indexer")] {
+            for options in [off.clone(), good.clone(), on.clone()] {
+                keys(&load(role, name, options).1, &[]);
+            }
+        }
+        let refused = crate::options::api(&on, None).unwrap_err();
+        assert_eq!(refused.key, "server.http.port");
     }
 
     #[test]

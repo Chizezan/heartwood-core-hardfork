@@ -493,6 +493,37 @@ pub fn api(
     Ok(Some(config))
 }
 
+/// The warnings of `entry`, the options of `package` ([`API`] or [`INDEXER`]), while its server is
+/// turned off: one for each value that [`api`] or [`indexer`] refuses when the server is on. The
+/// start goes on with no server, as without these values; none for a server that is on.
+pub fn server_off_warnings(package: &'static str, entry: &Value) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let enabled = Reader::new(package, entry).boolean("server.http.enabled");
+    if enabled != Ok(Some(false)) {
+        return warnings;
+    }
+    // The entry read as with its server on, again and again without the value refused last. A port
+    // that is not named is no wrong value.
+    let on = serde_json::json!({ "server": { "http": { "enabled": true } } });
+    let mut entry = deep_merge(entry, &on);
+    let refused = |entry: &Value| match package {
+        INDEXER => indexer(entry, Some(1)).err(),
+        _ => api(entry, Some(1)).err(),
+    };
+    while let Some(error) = refused(&entry) {
+        let (within, name) = error.key.rsplit_once('.').unwrap_or_default();
+        let object = entry.pointer_mut(&format!("/{}", within.replace('.', "/")));
+        let object = object.and_then(Value::as_object_mut);
+        if object.and_then(|object| object.remove(name)).is_none() {
+            break;
+        }
+        warnings.push(format!(
+            "{error} (a warning only, because server.http.enabled is false)"
+        ));
+    }
+    warnings
+}
+
 /// The outputs of the log: the variable and the option of each one's level, and its default.
 const LOG_OUTPUTS: [(&str, &str, Level); 2] = [
     ("HEARTWOOD_LOG_LEVEL", "levels.console", Level::Info),

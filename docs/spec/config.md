@@ -266,7 +266,9 @@ that `heartwood config publish` writes does not set them). The earlier node's na
 object (`server.http.port` is `{ "server": { "http": { "port": n } } }`). A whole number is a JSON
 number or text that reads as one (no fraction); a boolean is `true` or `false`, or that text in any
 case. A value of the wrong type or out of its range stops the start with the
-message `the <package> option <key> is not valid: <reason>`, naming the key. An object that the
+message `the <package> option <key> is not valid: <reason>`, naming the key. While `server.http.enabled`
+of `heartwood-api` or `heartwood-indexer` is `false`, a wrong value of another option of that package's table is a
+warning at the start with this message, and the start goes on without the server. An object that the
 table gives is checked to be an object. A key at the top of the entry that the package does not know
 is a warning at the start (`is not known and is not read`); a key inside an object that the package
 does not read is ignored without a message.
