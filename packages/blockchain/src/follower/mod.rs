@@ -34,6 +34,8 @@
 //! its peer did not serve the tip, only that peer's claim of the tip is set aside. One
 //! whose branch the node could not judge yet ([`crate::fork_choice::SwitchOutcome::NotYet`]) is no
 //! failed candidate: it is chosen again once its block's slot has started, or after a short wait.
+//! Its peer is not reported to the network side, and yet the branch counts against it in the next
+//! paragraph: it is left alone for the time the branch took, and it comes after the others.
 //!
 //! A claim is a reason to fetch and no more. A peer whose branches do not hold the tips it names is
 //! kept from taking the follower's time: after such a branch none of its claims is chosen for

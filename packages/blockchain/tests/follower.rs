@@ -2807,6 +2807,54 @@ fn a_slow_branch_the_node_could_not_judge_is_fetched_again_soon() {
     node.stop().unwrap();
 }
 
+/// A branch whose tip's slot has not started, whose page takes long, is fetched again when both the
+/// slot has started and the time the branch took is over once more: not before the slot, and not
+/// after ten times that time. Its peer, the only one that names it, is not reported.
+#[test]
+fn a_slow_branch_whose_tip_slot_has_not_started_waits_for_the_slot_and_once_its_own_time() {
+    // The seconds to the slot when the branch is first fetched, the time of a page, the longer of
+    // the two waits after it, and a bound below ten times the page.
+    for (ahead, page, wait, most) in [(3, 500, 3_000, 4_500), (1, 2_000, 2_000, 10_000)] {
+        let fixture = Fixture::new(&format!("branch-later-slow-{ahead}"));
+        let (ours, states) = fixture.chain(7);
+        let mut theirs = ours[..3].to_vec();
+        theirs.extend(fixture.branch_later(&states[3], 5, 10));
+        fixture.clock_after(ours.last().unwrap());
+        let node = holding(&fixture, &ours);
+        // The downloads serve their chain, whose blocks do not follow our tip.
+        let peers = Peers::new(100, theirs.clone());
+        *peers.claims.lock().unwrap() = vec![claim_of(&theirs, 4, 1)];
+        *peers.branch.lock().unwrap() = theirs.clone();
+        *peers.slow_pages.lock().unwrap() = vec![(ip(1), Duration::from_millis(page))];
+        let tip = peer_block(theirs.last().unwrap(), ip(1));
+        runtime().block_on(async {
+            until("our chain", || node.handle().status().unwrap().height == 8).await;
+            let slot = i64::from(tip.timestamp);
+            fixture.clock.set((slot - ahead) * 1000);
+            let (task, handle, _hands) = follow(&fixture, &node, &peers, Vec::new());
+            // The page is answered and the node waits for the slot, which starts while it waits.
+            let answered = || {
+                let times = peers.page_times.lock().unwrap();
+                times.first().is_some_and(|(asked, end)| end > asked)
+            };
+            until("the first page", answered).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            fixture.clock.set(slot * 1000 + 500);
+            until("their tip", || node.handle().status().unwrap().id == tip.id).await;
+            let [held, _, left] = peers.held_and_left(ip(1), 4)[0];
+            println!("{held:?} held, {left:?} left alone");
+            let (wait, most) = (Duration::from_millis(wait), Duration::from_millis(most));
+            assert!(left >= wait, "left alone for {left:?} after {held:?}");
+            assert!(left < most, "left alone for {left:?} after {held:?}");
+            assert!(peers.bad_objects.lock().unwrap().is_empty());
+            assert!(peers.bad_branches.lock().unwrap().is_empty());
+            handle.stop();
+            task.await.unwrap().unwrap();
+        });
+        node.stop().unwrap();
+    }
+}
+
 /// A page whose leading blocks the node holds at their heights (a claim whose common block was
 /// found before the node's chain went on): those blocks are kept, nothing is removed, and the rest
 /// of the page is applied; a page the node holds whole below its tip removes nothing.

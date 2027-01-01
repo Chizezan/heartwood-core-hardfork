@@ -517,7 +517,11 @@ height, at most 12 pages of a request's limit a minute from one peer, one candid
 first. A peer whose branch did not bring the tip it named, or brought one the node did not judge valid, is asked for
 no other for a while: once the time the branch took up to its last page the node judged valid, waits for a page
 included, and ten times the rest (an hour at most). When the node could not judge a block of the branch yet, the whole
-time counts once. One peer so takes at most about half of the node's time for branches, unless one branch takes longer
+time counts once: that is no fault of the peer and is not reported, but the peer waits and comes later in the order
+below like one whose branch failed, since otherwise such branches could take all of the node's time. The branch is then
+fetched again once that wait is over and the block's slot has started, or, when it was not the slot, after a wait of
+1 second that doubles with each such answer in a row, up to 64 seconds.
+One peer so takes at most about half of the node's time for branches, unless one branch takes longer
 than an hour. This bound is for one address; among several, a peer whose last branch failed comes later in the order:
 its tip is chosen when no other peer names one the node would take. The peer's next good branch ends this, or, after a
 good branch of another peer, ten times the time of the failed one (an hour at most). A branch ends at the first answer that stops below

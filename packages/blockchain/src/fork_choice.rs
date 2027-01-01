@@ -295,8 +295,9 @@ pub enum SwitchOutcome {
     /// A block of the page could not be judged yet on the isolated copy: its slot has not started
     /// by the node's clock ([`Verdict::Later`]), the node could not judge it
     /// ([`Verdict::NotJudged`]) or it holds for an activation ([`Verdict::HeldForActivation`]).
-    /// Nothing live changed and nothing is held against the branch or its peer: the candidate
-    /// ends for now and may be offered again, from the slot's start when there is one.
+    /// Nothing live changed and no refusal is held against the branch or its peer: the candidate
+    /// ends for now and may be offered again, from the slot's start when there is one. The time it
+    /// took counts once in how long the follower leaves the peer alone.
     NotYet {
         /// Why the block was not judged.
         verdict: Verdict,
