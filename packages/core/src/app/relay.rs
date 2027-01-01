@@ -660,8 +660,9 @@ pub(crate) fn open_node_key(
 /// sealed: an encrypted key file, named in `node-key.json`.
 pub(crate) fn sealed_node_key_steps(config_dir: &Path, network: &str, token: &str) -> String {
     let token = heartwood_cli::instance::token_option(token);
+    let option = heartwood_cli::instance::flag_option("--network", network);
     format!(
-        "on {network} the node key is sealed: make an encrypted key file in {dir} (`heartwood key new {dir}/node.key`, or `heartwood key encrypt` for an existing seed) and name it with `heartwood config node-key --network {network} --keystore node.key{token}`",
+        "on {network} the node key is sealed: make an encrypted key file in {dir} (`heartwood key new {dir}/node.key`, or `heartwood key encrypt` for an existing seed) and name it with `heartwood config node-key {option} --keystore node.key{token}`",
         dir = config_dir.display()
     )
 }
@@ -722,9 +723,9 @@ pub(super) fn publish_first(instance: &heartwood_cli::instance::Instance, key: &
         return String::new();
     }
     format!(
-        "{} holds no configuration yet: run `heartwood config publish --network {}{}` first; after that, ",
+        "{} holds no configuration yet: run `heartwood config publish {}{}` first; after that, ",
         dir.display(),
-        instance.network,
+        heartwood_cli::instance::flag_option("--network", &instance.network),
         heartwood_cli::instance::token_option(&instance.token)
     )
 }

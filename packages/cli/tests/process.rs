@@ -418,6 +418,58 @@ fn extra_arguments_come_after_the_network_and_none_leave_the_line_as_it_was() {
     assert_eq!(with[plain.len()..], ["--never-signed"]);
 }
 
+/// A name that begins with a dash is one a flag may hold: the command lines the supervisor and the
+/// node are started with read back to the same names, and an ordinary name keeps its two words.
+#[test]
+fn the_command_lines_of_a_start_read_back_to_names_that_begin_with_a_dash() {
+    use clap::Parser;
+    use heartwood_cli::instance::InstanceFlags;
+    use heartwood_cli::supervisor::SuperviseArgs;
+    #[derive(Parser)]
+    struct Run {
+        #[command(flatten)]
+        flags: InstanceFlags,
+    }
+    #[derive(Parser)]
+    struct Supervise {
+        #[command(flatten)]
+        args: SuperviseArgs,
+    }
+    let ops = Supervisors {
+        binary: "/opt/heartwood".into(),
+    };
+    let mut lost = Vec::new();
+    for (token, network) in [
+        ("node1", "devnet"),
+        ("-node1", "devnet"),
+        ("node1", "-net"),
+        ("--network", "-h"),
+    ] {
+        let relay = Instance {
+            token: token.into(),
+            network: network.into(),
+            ..instance(Path::new("/srv"), Role::Relay)
+        };
+        let named = Some((token.to_owned(), network.to_owned()));
+        let node = ops.node_argv_with(&relay, &[]);
+        // `heartwood relay run` and its flags: the verb stands for the program here.
+        let read = Run::try_parse_from(&node[2..]).ok();
+        if read.and_then(|run| run.flags.token.zip(run.flags.network)) != named {
+            lost.push(format!("{node:?}"));
+        }
+        let line = SuperviseArgs::command_line(&relay, &node, true);
+        let read = Supervise::try_parse_from(&line).ok().map(|read| read.args);
+        assert!(read.as_ref().is_none_or(|read| read.argv == node));
+        if read.map(|read| (read.token, read.network)) != named {
+            lost.push(format!("{line:?}"));
+        }
+    }
+    assert!(lost.is_empty(), "not read back: {lost:#?}");
+    let plain = ops.node_argv_with(&instance(Path::new("/srv"), Role::Relay), &[]);
+    let words = "/opt/heartwood relay run --token node1 --network devnet";
+    assert_eq!(plain, words.split(' ').collect::<Vec<_>>());
+}
+
 #[test]
 fn the_devnet_runs_each_role_as_heartwood_role_run_with_its_directories() {
     let root = scratch("node-argv");

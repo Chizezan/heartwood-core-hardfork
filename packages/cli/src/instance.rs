@@ -96,10 +96,34 @@ pub struct InstanceFlags {
     pub network: Option<String>,
 }
 
+/// The words that give `flag` the value `name` on a command line: two, or `--flag=name` in one for
+/// a name that begins with a dash, which as a word of its own would be read as another flag. Every
+/// command line that is run or printed is made with it, and both spellings are read.
+pub fn flag_words(flag: &str, name: &str) -> Vec<String> {
+    match name.starts_with('-') {
+        true => vec![format!("{flag}={name}")],
+        false => vec![flag.to_owned(), name.to_owned()],
+    }
+}
+
+/// [`flag_words`] as the text of a printed command.
+pub fn flag_option(flag: &str, name: &str) -> String {
+    flag_words(flag, name).join(" ")
+}
+
 /// The suffix of a printed command that selects `token`. The default token is named too:
 /// `config.json` may name another one for the command without it.
 pub fn token_option(token: &str) -> String {
-    format!(" --token {token}")
+    format!(" {}", flag_option("--token", token))
+}
+
+/// The suffix of a printed command that selects an instance by its `token` and `network`.
+pub fn instance_options(token: &str, network: &str) -> String {
+    format!(
+        "{} {}",
+        token_option(token),
+        flag_option("--network", network)
+    )
 }
 
 /// The token and the network that a `config.json` names, each when it does.

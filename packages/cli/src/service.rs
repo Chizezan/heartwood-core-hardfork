@@ -45,6 +45,7 @@ use thiserror::Error;
 
 use crate::config::{ConfigError, io, write_atomic};
 use crate::errors::ProcessError;
+use crate::instance::instance_options;
 use crate::seams::{Instance, Role};
 use crate::supervisor::manager::{ManagerRecord, SCOPE_VARIABLE, UNIT_VARIABLE};
 use crate::supervisor::signals::is_locked;
@@ -157,6 +158,13 @@ pub enum ServiceError {
 /// The unit's name for `role` of `instance`: `<token>-<network>-<role>.service`.
 fn unit_name(instance: &Instance, role: Role) -> String {
     format!("{}-{}-{role}.service", instance.token, instance.network)
+}
+
+/// The words that name `unit` at the end of a `systemctl` command: a unit that begins with a dash,
+/// its token's, comes after the `--` that ends the options.
+pub(crate) fn unit_words(unit: &str) -> Vec<String> {
+    let end = unit.starts_with('-').then(|| "--".to_owned());
+    end.into_iter().chain([unit.to_owned()]).collect()
 }
 
 /// The unit file of `instance`'s role, when one is installed in the user manager's unit directory
@@ -678,7 +686,10 @@ pub fn install_text_with(
     } else {
         "systemctl"
     };
-    let steps = format!("{ctl} daemon-reload\n{ctl} enable --now {unit}");
+    let steps = format!(
+        "{ctl} daemon-reload\n{ctl} enable --now {}",
+        unit_words(&unit).join(" ")
+    );
     if !user && dir.is_none() {
         let text = match relay_after(instance, role, Path::new(SYSTEM_DIR)) {
             Some(relay) => ordered_after(&text, &relay),
@@ -722,7 +733,7 @@ pub fn uninstall_text(
         "systemctl"
     };
     let (disable, reload) = (
-        format!("{ctl} disable --now {unit}"),
+        format!("{ctl} disable --now {}", unit_words(&unit).join(" ")),
         format!("{ctl} daemon-reload"),
     );
     if !user && dir.is_none() {
@@ -746,9 +757,8 @@ pub fn uninstall_text(
         let flags = options.iter().filter(|(_, on)| *on).map(|(flag, _)| *flag);
         let flags: String = flags.map(|flag| format!(" {flag}")).collect();
         let again = format!(
-            "heartwood service uninstall --role {role} --token {} --network {}{flags}{}",
-            instance.token,
-            instance.network,
+            "heartwood service uninstall --role {role}{}{flags}{}",
+            instance_options(&instance.token, &instance.network),
             dir.map_or_else(String::new, |dir| format!(" {}", shell_word(dir))),
         );
         let steps = format!("{disable}\n{again}\n{reload}");

@@ -1100,6 +1100,43 @@ fn no_unit_hides_the_shared_temporary_directory_from_its_node() {
     }
 }
 
+/// A unit whose name begins with a dash, its token's, is given to `systemctl` after the `--` that
+/// ends the options, and the command that removes the unit gives the token after `=`.
+#[test]
+fn the_printed_steps_of_a_unit_that_begins_with_a_dash_can_be_run() {
+    let name = "the_printed_steps_of_a_unit_that_begins_with_a_dash_can_be_run";
+    let (root, child) = isolated(name, |_| Vec::new());
+    if !child {
+        return;
+    }
+    let out = root.join("units");
+    let relay = Instance {
+        token: "-acme".into(),
+        ..instance(&root, Role::Relay)
+    };
+    let unit = "-acme-devnet-relay.service";
+    let said = install_text(
+        &relay,
+        Role::Relay,
+        Manager::SystemdUser,
+        Path::new(BINARY),
+        None,
+        Some(&out),
+    )
+    .unwrap();
+    let enable = format!("systemctl --user enable --now -- {unit}\n");
+    assert!(said.contains(&enable), "{said}");
+    let wants = out.join("default.target.wants");
+    fs::create_dir_all(&wants).unwrap();
+    std::os::unix::fs::symlink(out.join(unit), wants.join(unit)).unwrap();
+    let kept = uninstall_text(&relay, Role::Relay, Manager::SystemdUser, Some(&out));
+    let said = kept.expect_err("an enabled unit is kept").to_string();
+    let disable = format!("systemctl --user disable --now -- {unit}\n");
+    assert!(said.contains(&disable), "{said}");
+    let again = "heartwood service uninstall --role relay --token=-acme --network devnet";
+    assert!(said.contains(again), "{said}");
+}
+
 #[test]
 fn uninstall_keeps_a_unit_that_is_enabled_or_runs_and_says_to_disable_it_first() {
     let name = "uninstall_keeps_a_unit_that_is_enabled_or_runs_and_says_to_disable_it_first";

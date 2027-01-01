@@ -135,7 +135,8 @@ pub fn describe_for_start(
         let address = address_text(address)?;
         let file = config_dir.join(name);
         let token = crate::instance::token_option(token);
-        let prefix = format!("heartwood config forger --network {network} --address {address}");
+        let network = crate::instance::flag_option("--network", network);
+        let prefix = format!("heartwood config forger {network} --address {address}");
         let command = if slot == "pendingConsensus" {
             let option = crate::node_key::keystore_option("--next-consensus-keystore", name);
             format!(

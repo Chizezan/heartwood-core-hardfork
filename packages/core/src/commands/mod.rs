@@ -448,12 +448,8 @@ pub(crate) fn start(
         program: "heartwood".into(),
         message,
     };
-    let (token, network) = (&instance.token, &instance.network);
-    let mut argv = vec![
-        program().map_err(spawn)?.into(),
-        instance.role.name().into(),
-    ];
-    argv.extend(["run", "--token", token, "--network", network].map(OsString::from));
+    let mut argv = vec![program().map_err(spawn)?.into()];
+    argv.extend(process::run_words(instance).map(OsString::from));
     argv.extend(args);
     if daemon {
         check_caller(instance)?;

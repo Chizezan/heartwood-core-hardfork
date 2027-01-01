@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 
 use crate::config::{ConfigError, io, refuse_written_file, write_key_file};
 use crate::config_forger::{Wiped, consensus_entry, random32};
-use crate::instance::token_option;
+use crate::instance::{flag_option, token_option};
 use crate::key::KeyError;
 
 /// The name of the node key file in a relay's configuration directory.
@@ -137,8 +137,9 @@ pub fn read_sealed(
     if info.key_id != *named {
         let file = config_dir.join(name);
         let option = keystore_option("--keystore", name);
+        let network = flag_option("--network", network);
         return Err(wrong(format!(
-            "the key file {} holds key id {}, but {FILE_NAME} expects {}. If this replacement is intentional, run `heartwood config node-key --network {network} {option} --force{}`",
+            "the key file {} holds key id {}, but {FILE_NAME} expects {}. If this replacement is intentional, run `heartwood config node-key {network} {option} --force{}`",
             file.display(),
             hex::encode(&info.key_id.0),
             hex::encode(&named.0),
@@ -150,6 +151,5 @@ pub fn read_sealed(
 
 /// The option for a verified plain keystore name. A leading dash needs the equals spelling.
 pub(crate) fn keystore_option(flag: &str, name: &str) -> String {
-    let separator = if name.starts_with('-') { "=" } else { " " };
-    format!("{flag}{separator}{name}")
+    flag_option(flag, name)
 }

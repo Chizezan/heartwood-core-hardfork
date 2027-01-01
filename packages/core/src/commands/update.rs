@@ -35,7 +35,7 @@ use std::process::{Command, ExitCode};
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use heartwood_cli::instance::NETWORK_HELP;
+use heartwood_cli::instance::{NETWORK_HELP, flag_option, flag_words, token_option};
 use heartwood_cli::lifecycle::{self, Known, Lifecycle, parse_duration};
 use heartwood_cli::process::StopMarks;
 use heartwood_cli::recovery::Confirm;
@@ -845,8 +845,9 @@ impl Run {
                 && SEALING_HEIGHT.is_none()
             {
                 let status = Command::new(new)
-                    .args(["internal", "offer-rollback", "--token", &profile.token])
-                    .args(["--network", &profile.network])
+                    .args(["internal", "offer-rollback"])
+                    .args(flag_words("--token", &profile.token))
+                    .args(flag_words("--network", &profile.network))
                     .status()
                     .map_err(message)?;
                 // Older releases do not recognize the optional command (usage error).
@@ -946,8 +947,9 @@ impl Run {
                     tokens.push(&i.token);
                 }
             }
-            let tokens: String = tokens.iter().map(|t| format!(" --token {t}")).collect();
-            let all = format!("heartwood start all{tokens} --network {network}");
+            let tokens: String = tokens.iter().map(|t| token_option(t)).collect();
+            let all = flag_option("--network", network);
+            let all = format!("heartwood start all{tokens} {all}");
             say(format!(
                 "start what is stopped with `{all}`, and a forger or a core with `{all} --forger` only if no other machine forges with its keys"
             ));

@@ -1502,6 +1502,29 @@ fn a_relay_its_supervisor_still_starts_after_the_rollback_is_not_named_as_left_s
     );
 }
 
+/// The commands of that message reach an instance whose token begins with a dash too.
+#[test]
+fn a_relay_still_starting_is_ended_by_the_named_command_when_its_token_begins_with_a_dash() {
+    let roles = [
+        known("-acme", Role::Relay, true),
+        known("-acme", Role::Forger, true),
+    ];
+    let fake = Fake {
+        start_fails: Some("relay"),
+        restore_fails: Some("relay"),
+        still_starting: Some("relay"),
+        synced: true,
+        ..Fake::default()
+    };
+    let why = run(&plan(&roles, &roles), &fake).0.unwrap_err();
+    for command in [
+        "(`heartwood relay stop --token=-acme --network devnet` ends it)",
+        "heartwood forger start --token=-acme --network devnet",
+    ] {
+        assert!(why.contains(command), "{why}");
+    }
+}
+
 /// The same relay under its unit, which the manager still starts again and again: it is named as
 /// still being started by systemd, not by its supervisor, and only its forger is left stopped.
 #[test]

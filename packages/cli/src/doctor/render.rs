@@ -133,9 +133,11 @@ pub fn render_text(report: &Report, colour: bool) -> String {
     }
     if commands {
         let (token, network) = (clean(&report.scope.token), clean(&report.scope.network));
+        let options = crate::instance::instance_options(&token, &network);
         let _ = writeln!(
             out,
-            "Add `--token {token} --network {network}` to the `heartwood` commands above."
+            "Add `{}` to the `heartwood` commands above.",
+            options.trim_start()
         );
     }
     let s = report.summary();

@@ -8,7 +8,9 @@ use clap::{Args, Subcommand};
 use heartwood_cli::Role;
 use heartwood_cli::config::ConfigError;
 use heartwood_cli::config_forger;
-use heartwood_cli::instance::{Instance, InstanceFlags, token_option};
+use heartwood_cli::instance::{
+    Instance, InstanceFlags, flag_option, instance_options, token_option,
+};
 use heartwood_cli::process::started_by_hand;
 use heartwood_cli::service::{
     Manager, RunOptions, ServiceError, install_text_with, shell_word, uninstall_text,
@@ -75,10 +77,10 @@ pub fn run(command: ServiceCommand) -> ExitCode {
             super::on_instance(f.role, &f.instance, |instance| {
                 for running in started_by_hand(instance).unwrap_or_default() {
                     errln!(
-                        "{} was started by hand. Run `heartwood {} stop --network {}{}` before enabling or starting the service.",
+                        "{} was started by hand. Run `heartwood {} stop {}{}` before enabling or starting the service.",
                         running.name(),
                         running.role,
-                        running.network,
+                        flag_option("--network", &running.network),
                         token_option(&running.token),
                     );
                 }
@@ -222,8 +224,9 @@ fn first_start_warning(
     }
     let addresses = missing.join(",");
     let mut command = format!(
-        "heartwood service install --role {} --token {} --network {}",
-        install.service.role, instance.token, instance.network,
+        "heartwood service install --role {}{}",
+        install.service.role,
+        instance_options(&instance.token, &instance.network),
     );
     if install.service.system {
         command.push_str(" --system");

@@ -101,9 +101,12 @@ impl Home {
     /// `heartwood args --token <token> --network devnet`, in this home.
     fn command(&self, args: &[&str]) -> Command {
         let mut command = self.base();
-        command
-            .args(args)
-            .args(["--token", self.token, "--network", "devnet"]);
+        command.args(args);
+        match self.token.starts_with('-') {
+            true => command.arg(format!("--token={}", self.token)),
+            false => command.args(["--token", self.token]),
+        };
+        command.args(["--network", "devnet"]);
         command
     }
 
@@ -1468,6 +1471,62 @@ fn a_forger_known_only_by_an_old_record_is_started_by_start_all_with_the_plain_c
         argv.contains("\"forger\",\"run\",\"--token\",\"m21\",\"--network\",\"devnet\""),
         "{argv}"
     );
+}
+
+/// A token may begin with a dash: such an instance starts, and every command that reads the recorded
+/// command line, or names the instance to the service manager, reaches it.
+#[test]
+fn an_instance_whose_token_begins_with_a_dash_starts_restarts_and_runs_under_its_unit() {
+    let mut home = Home::new("dash-token", "-m30");
+    home.forger_keys();
+    let (relay, forger) = (home.name("relay"), home.name("forger"));
+    // A forger known by an old record alone is started with the plain command.
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(home.run_dir())
+        .unwrap();
+    home.record("forger", "gone.service", Some("user"));
+    let out = home.run(&["start", "all", "--forger", "--sync-timeout", "2s"]);
+    ok(&out);
+    assert!(
+        text(&out.stdout).contains(&format!("started {forger} (")),
+        "{out:?}"
+    );
+    home.online("forger");
+    ok(&home.run(&["forger", "stop"]));
+    ok(&home.run(&["relay", "start"]));
+    home.online("relay");
+    let recorded = home.state("relay").unwrap()["argv"].clone();
+    let argv = recorded.to_string();
+    assert!(
+        argv.contains("\"relay\",\"run\",\"--token=-m30\",\"--network\",\"devnet\""),
+        "{argv}"
+    );
+    // One role restarted, then all of the token's, from the recorded command line.
+    for args in [&["relay", "restart"][..], &["restart", "all"]] {
+        let before = home.pid("relay");
+        ok(&home.run(args));
+        home.online("relay");
+        assert_ne!(home.pid("relay"), before, "{args:?}");
+        assert_eq!(home.state("relay").unwrap()["argv"], recorded);
+    }
+    let status = home.run(&["status", "all"]);
+    assert!(text(&status.stdout).contains(&relay), "{status:?}");
+    ok(&home.run(&["relay", "log", "--no-follow"]));
+    ok(&home.run(&["stop", "all"]));
+    // The unit's name begins with the dash as well.
+    home.fake_systemd();
+    home.install_unit("relay");
+    let unit = home.unit("relay");
+    for verb in ["start", "stop"] {
+        let out = home.run(&["relay", verb]);
+        said(&out, &format!("ran: systemctl --user {verb} -- {unit}"));
+        let call = format!("systemctl --user {verb} -- {unit}");
+        assert!(home.calls().contains(&call), "{:?}", home.calls());
+    }
+    let show = format!("systemctl --user show --property=MainPID --value -- {unit}");
+    assert!(home.calls().contains(&show), "{:?}", home.calls());
 }
 
 #[test]

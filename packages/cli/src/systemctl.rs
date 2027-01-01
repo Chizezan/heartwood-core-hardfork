@@ -30,9 +30,10 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use crate::errors::ProcessError;
+use crate::instance::instance_options;
 use crate::process::Stopped;
 use crate::seams::Instance;
-use crate::service::{Manager, enabled_link, unit_file};
+use crate::service::{Manager, enabled_link, unit_file, unit_words};
 use crate::supervisor::manager::{ManagerRecord, Scope, unit_name};
 use crate::supervisor::signals::is_locked;
 
@@ -231,11 +232,12 @@ pub fn given_up(instance: &Instance) -> Option<String> {
         true => "sudo ",
         false => "",
     };
-    let (role, token, network) = (instance.role, &instance.token, &instance.network);
+    let options = instance_options(&instance.token, &instance.network);
+    let role = instance.role;
     Some(format!(
         "{}: the service manager has given up on it and does not start it again: its unit {} is \
          failed ({}). See `{}` and repair the cause, then run `{sudo}{}` and `heartwood {role} \
-         start --token {token} --network {network}`",
+         start{options}`",
         instance.name(),
         unit.unit,
         values.get("Result").map_or("unknown", String::as_str),
@@ -275,11 +277,17 @@ fn reads_system_journal() -> bool {
 impl UnitNode {
     /// The words of a `systemctl` call of `verb` on this unit.
     pub(crate) fn systemctl_words(&self, verb: &str) -> Vec<String> {
+        self.systemctl_call(verb, &[])
+    }
+
+    /// [`UnitNode::systemctl_words`] with `options`, which stand before the unit.
+    fn systemctl_call(&self, verb: &str, options: &[&str]) -> Vec<String> {
         let mut words = vec!["systemctl".to_owned()];
         if self.scope == Scope::User {
             words.push("--user".into());
         }
-        words.extend([verb.to_owned(), self.unit.clone()]);
+        words.extend([verb].iter().chain(options).map(|word| (*word).to_owned()));
+        words.extend(unit_words(&self.unit));
         words
     }
 
@@ -289,9 +297,7 @@ impl UnitNode {
         if self.scope == Scope::User && session(&|name| std::env::var_os(name)).is_err() {
             return Vec::new();
         }
-        let mut words = self.systemctl_words("show");
-        let unit = words.pop().unwrap_or_default();
-        words.extend(["--property=DropInPaths".into(), "--value".into(), unit]);
+        let words = self.systemctl_call("show", &["--property=DropInPaths", "--value"]);
         let out = Command::new("systemctl")
             .args(words.iter().skip(1))
             .output();
@@ -346,9 +352,7 @@ impl UnitNode {
 
     /// The unit's main process, as the manager reports it; `None` when it names none.
     pub fn main_pid(&self) -> Option<u32> {
-        let mut words = self.systemctl_words("show");
-        let unit = words.pop().unwrap_or_default();
-        words.extend(["--property=MainPID".into(), "--value".into(), unit]);
+        let words = self.systemctl_call("show", &["--property=MainPID", "--value"]);
         let out = Command::new("systemctl")
             .args(words.iter().skip(1))
             .output()
@@ -360,9 +364,7 @@ impl UnitNode {
     /// The properties `names` of this unit, as `systemctl show --property=<names>` gives them (one
     /// `name=value` line each); `None` when the manager cannot be asked or does not answer.
     fn show(&self, names: &[&str]) -> Option<std::collections::BTreeMap<String, String>> {
-        let mut words = self.systemctl_words("show");
-        let unit = words.pop()?;
-        words.extend([format!("--property={}", names.join(",")), unit]);
+        let words = self.systemctl_call("show", &[&format!("--property={}", names.join(","))]);
         let out = Command::new("systemctl")
             .args(words.iter().skip(1))
             .output();

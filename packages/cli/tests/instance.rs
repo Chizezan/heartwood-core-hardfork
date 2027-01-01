@@ -224,6 +224,23 @@ fn a_printed_command_names_the_token_whatever_config_json_says() {
     }
 }
 
+/// The same for a token or a network that begins with a dash, which a flag takes only after `=`.
+#[test]
+fn a_printed_command_gives_a_name_that_begins_with_a_dash_after_an_equals_sign() {
+    let home = scratch("printed-dash");
+    let given = flags(Some("-acme"), Some("-net"));
+    let forger = resolve(Role::Forger, &given, &env(&[]), &home, &home).unwrap();
+    assert_eq!(token_option("-acme"), " --token=-acme");
+    assert_eq!(
+        RunningForger::stop_command(&forger),
+        "heartwood forger stop --network=-net --token=-acme"
+    );
+    assert_eq!(
+        heartwood_cli::update_run::forger_start_command(&forger, None, None),
+        "heartwood forger start --token=-acme --network=-net"
+    );
+}
+
 /// The refusal of a missing network names the `config.json` that was read, the first that exists,
 /// and the last place looked at only when none does.
 #[test]

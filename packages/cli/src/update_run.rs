@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::errors::ProcessError;
+use crate::instance::instance_options;
 use crate::lifecycle::{self, Begun, Known, Lifecycle, RunError, Step, serves_chain};
 use crate::process::{self, Stopped};
 use crate::process_table;
@@ -238,8 +239,8 @@ pub fn forger_start_command(
             .join(" ");
     }
     let mut command = format!(
-        "heartwood forger start --token {} --network {}",
-        instance.token, instance.network,
+        "heartwood forger start{}",
+        instance_options(&instance.token, &instance.network),
     );
     if let Some(file) = passphrase_file {
         command.push_str(&format!(" --passphrase-file {}", shell_word(file)));

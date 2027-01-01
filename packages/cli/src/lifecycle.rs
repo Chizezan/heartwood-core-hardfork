@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::errors::{InstanceError, ProcessError};
-use crate::instance::InstanceFlags;
+use crate::instance::{InstanceFlags, instance_options};
 use crate::process::{self, Stopped};
 use crate::seams::{Instance, Role, StatusRow};
 use crate::supervisor::signals::{Held, is_locked};
@@ -161,8 +161,8 @@ impl RunError {
         for name in left {
             match of(name).filter(|i| ops.still_starting(i)) {
                 Some(i) => {
-                    let (role, token, network) = (i.role, &i.token, &i.network);
-                    let stop = format!("heartwood {role} stop --token {token} --network {network}");
+                    let options = instance_options(&i.token, &i.network);
+                    let stop = format!("heartwood {} stop{options}", i.role);
                     still_starting.push((ops.how(i), format!("{name} (`{stop}` ends it)")));
                 }
                 // Stopped by a person, not left so by the run: no advice to start it again.
@@ -391,17 +391,8 @@ fn stopped_argv(instance: &Instance) -> Result<Vec<OsString>, ProcessError> {
         // Never started by the supervisor (a role moved from a unit, or known by an old record):
         // the command `heartwood <role> start` runs with no flags, here this program.
         let program = std::env::current_exe().map_err(|e| refused(format!("this program: {e}")))?;
-        let (token, network) = (&instance.token, &instance.network);
-        let run = [
-            role.name(),
-            "run",
-            "--token",
-            token.as_str(),
-            "--network",
-            network.as_str(),
-        ];
         return Ok(std::iter::once(program.into_os_string())
-            .chain(run.map(OsString::from))
+            .chain(process::run_words(instance).map(OsString::from))
             .collect());
     };
     if let Some(program) = argv.first().map(Path::new)

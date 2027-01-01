@@ -56,7 +56,7 @@ use self::restart::{AfterExit, Restarts};
 use self::signals::KILL_AFTER;
 use self::state::SupervisorState;
 use crate::errors::ProcessError;
-use crate::instance::start_vars;
+use crate::instance::{flag_words, start_vars};
 use crate::instance_index;
 use crate::seams::{Instance, Role, SupervisedStatus};
 
@@ -99,9 +99,17 @@ impl SuperviseArgs {
     /// `supervise --role <role> --token <token> --network <network> [--daemon] -- <argv>`.
     pub fn command_line(instance: &Instance, argv: &[OsString], daemon: bool) -> Vec<OsString> {
         let role = instance.role.name();
-        let flags = ["--role", role, "--token", &instance.token];
-        let mut args: Vec<OsString> = ["supervise"].iter().chain(&flags).map(Into::into).collect();
-        args.extend(["--network".into(), instance.network.clone().into()]);
+        let mut args: Vec<OsString> = ["supervise", "--role", role].map(Into::into).into();
+        args.extend(
+            flag_words("--token", &instance.token)
+                .into_iter()
+                .map(Into::into),
+        );
+        args.extend(
+            flag_words("--network", &instance.network)
+                .into_iter()
+                .map(Into::into),
+        );
         args.extend(daemon.then(|| "--daemon".into()));
         args.push("--".into());
         args.extend(argv.iter().cloned());

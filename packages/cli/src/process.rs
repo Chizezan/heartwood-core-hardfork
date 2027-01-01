@@ -48,7 +48,7 @@ use heartwood_kernel::{Clock, SystemClock};
 use nix::sys::signal::Signal;
 
 use crate::errors::ProcessError;
-use crate::instance::{path_vars, token_option};
+use crate::instance::{flag_option, flag_words, path_vars, token_option};
 use crate::output::written;
 use crate::process_table;
 use crate::seams::{Env, Instance, ProcessOps, Role, StatusRow, SupervisedStatus};
@@ -105,8 +105,8 @@ impl RunningForger {
     /// The scoped command to stop this instance's forger.
     pub fn stop_command(instance: &Instance) -> String {
         format!(
-            "heartwood forger stop --network {}{}",
-            instance.network,
+            "heartwood forger stop {}{}",
+            flag_option("--network", &instance.network),
             token_option(&instance.token),
         )
     }
@@ -828,6 +828,7 @@ pub(crate) fn managed_by(instance: &Instance) -> Result<Option<ManagerRecord>, P
 /// (`stop` or `restart`): the manager would start a stopped node again.
 fn refuse_managed(instance: &Instance, verb: &str) -> Result<(), ProcessError> {
     refuse_managed_with(instance, |unit| {
+        let unit = crate::service::unit_words(unit).join(" ");
         format!("`systemctl --user {verb} {unit}` (`systemctl {verb} {unit}` for a system unit)")
     })
 }
@@ -966,6 +967,16 @@ fn tail_file(file: &mut File, path: &Path, lines: usize) -> Result<(Vec<u8>, u64
     Ok((text.get(from..).unwrap_or_default().to_vec(), len))
 }
 
+/// The words that run `instance`'s node, after the program: `<role> run --token <token> --network
+/// <network>`, each name as [`flag_words`] gives it.
+pub fn run_words(instance: &Instance) -> impl Iterator<Item = String> {
+    [instance.role.name(), "run"]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(flag_words("--token", &instance.token))
+        .chain(flag_words("--network", &instance.network))
+}
+
 /// The process operations over the role commands, running `binary` as the supervisor and the node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Supervisors {
@@ -977,17 +988,8 @@ impl Supervisors {
     /// The node's command line: `<binary> <role> run --token <token> --network <network>`, then
     /// the `extra` arguments.
     pub fn node_argv_with(&self, instance: &Instance, extra: &[OsString]) -> Vec<OsString> {
-        let role = instance.role.name();
-        let args = [
-            role,
-            "run",
-            "--token",
-            &instance.token,
-            "--network",
-            &instance.network,
-        ];
         let mut argv = vec![self.binary.clone().into_os_string()];
-        argv.extend(args.map(OsString::from));
+        argv.extend(run_words(instance).map(OsString::from));
         argv.extend(extra.iter().cloned());
         argv
     }
