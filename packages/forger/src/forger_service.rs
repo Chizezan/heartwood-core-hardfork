@@ -1070,7 +1070,9 @@ impl<L: RelayLink + 'static> Inner<L> {
     /// entry's `activeValidators` ([`Milestones::seats`]; no later entry may set another, the
     /// genesis block registers that many, and a gated change swaps one seat for one). The slot is
     /// taken modulo the order's length, so another length or a validator named twice is a round
-    /// that is not the network's: nothing is signed on it, and its relay is passed over.
+    /// that is not the network's: nothing is signed on it, and its relay is passed over. So is an
+    /// entry without an address that reads on this network, which would seat nobody in its slot: a
+    /// relay writes the address of every seat with its network's prefix.
     fn check_order(&self, round: &CurrentRound) -> Result<(), Failure> {
         let hrp = self.scope.chain.hrp;
         let (listed, seats) = (round.validators.len(), self.milestones.seats());
@@ -1078,11 +1080,17 @@ impl<L: RelayLink + 'static> Inner<L> {
         let twice = (round.validators.iter())
             .filter_map(|wallet| wallet.address(hrp).ok())
             .find(|address| !seen.insert(*address));
+        let unread = (round.validators.iter()).position(|wallet| wallet.address(hrp).is_err());
         let relay = self.link.relay_name().unwrap_or_else(|| "in use".into());
         let refusal = if u32::try_from(listed).ok() != Some(seats) {
             format!("lists {listed} validators in its forging order and the chain seats {seats}")
         } else if let Some(address) = twice {
             format!("names {} twice in its forging order", address.to_text(hrp))
+        } else if let Some(index) = unread {
+            let place = index.saturating_add(1);
+            format!(
+                "gives no address of this network at place {place} of {listed} in its forging order"
+            )
         } else {
             return Ok(());
         };

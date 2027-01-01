@@ -268,6 +268,9 @@ struct ChainRelay {
     /// The forging order the relay lists instead of the state's, its current and next forger read
     /// from it by the one index function, as a relay whose answer is all of that one list.
     order_override: Mutex<Option<Vec<Address>>>,
+    /// A place of the listed order and the address text its entry has instead of its own; `None`
+    /// leaves the address out.
+    address_override: Mutex<Option<(usize, Option<String>)>>,
 }
 
 impl ChainRelay {
@@ -311,6 +314,7 @@ impl ChainRelay {
             passed_over: AtomicU64::new(0),
             current_override: Mutex::new(None),
             order_override: Mutex::new(None),
+            address_override: Mutex::new(None),
         })
     }
 
@@ -397,9 +401,16 @@ impl ChainRelay {
         let (scheduled, next) = (at(slot), at(slot + 1));
         let rewards = RewardRules::from_params(self.net.params(height)).expect("rules");
         let reward = reward_for(state.round(), &scheduled, &rewards).expect("a reward");
-        let wallets: Vec<ValidatorWallet> = (order.iter())
+        let mut wallets: Vec<ValidatorWallet> = (order.iter())
             .map(|account| self.wallet(&state, account))
             .collect();
+        if let Some((place, text)) = self.address_override.lock().unwrap().clone() {
+            let fields = &mut wallets[place].fields;
+            match text {
+                Some(text) => fields.insert("address".to_owned(), text.into()),
+                None => fields.shift_remove("address"),
+            };
+        }
         let mut fields = Map::new();
         let height = (*self.round_height_override.lock().unwrap()).unwrap_or(state.height());
         fields.insert("height".to_owned(), height.into());
@@ -1583,6 +1594,58 @@ async fn a_forging_order_of_another_length_than_the_seats_or_with_a_validator_tw
         accepted(&rig.relay, 1);
     }
     assert!(signed.is_empty(), "signed on: {signed:?}");
+}
+
+/// An entry of the order without an address, or with one that does not read on this network, names no
+/// seat: the order is refused as the other malformed ones are, whether the entry is the slot's or
+/// another, and the line names its place.
+#[tokio::test]
+async fn a_forging_order_with_an_address_that_is_missing_or_does_not_read_is_refused() {
+    let other_network = |rig: &Rig, place: usize| {
+        rig.relay
+            .with_state(|state| state.round().order()[place].to_text(Hrp::Ice))
+    };
+    let mut signed = Vec::new();
+    for (name, text) in [
+        ("missing", None),
+        ("empty", Some("")),
+        ("garbled", Some("tice1notanaddress")),
+        ("other-network", Some("ice1")),
+    ] {
+        for place in 0..3 {
+            let rig = rig(&format!("order-address-{name}-{place}"), 3, 2);
+            let text = match text {
+                Some("ice1") => Some(other_network(&rig, place)),
+                text => text.map(str::to_owned),
+            };
+            *rig.relay.address_override.lock().unwrap() = Some((place, text));
+            rig.clock_into_slot();
+            let end = rig.service.attempt_slot(true).await;
+            let failure = end.as_ref().err().map(ToString::to_string);
+            let failure = failure.unwrap_or_default();
+            if !failure.contains(&format!("at place {} of 3", place + 1)) {
+                signed.push(format!("{name} at {place}: {end:?}"));
+                continue;
+            }
+            assert!(
+                failure.contains("stand-in.test:6002") && !failure.contains('\n'),
+                "{name} at {place}: {failure}"
+            );
+            assert!(rig.relay.passed_over.load(Ordering::SeqCst) >= 1, "{name}");
+            assert!(rig.relay.posted().is_empty(), "{name}");
+            // Nothing was signed or recorded for the slot: the honest answer is signed on in it.
+            *rig.relay.address_override.lock().unwrap() = None;
+            assert!(
+                matches!(rig.step(false).await, AttemptEnd::Forged { .. }),
+                "{name} at {place}"
+            );
+            accepted(&rig.relay, 1);
+        }
+    }
+    assert!(
+        signed.is_empty(),
+        "not refused for the address: {signed:#?}"
+    );
 }
 
 #[tokio::test]
