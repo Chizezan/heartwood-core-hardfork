@@ -784,6 +784,40 @@ fn a_node_that_is_behind_is_not_ready_for_onboarding() {
 }
 
 #[test]
+fn a_node_that_holds_below_an_activation_gets_the_same_answer_from_both_sync_checks() {
+    let mut answer: serde_json::Value = serde_json::from_str(API_STATUS).unwrap();
+    answer["sync_status"]["stage"] = "upgrade_required".into();
+    answer["sync_status"]["synced"] = false.into();
+    answer["metadata"]["unknown_activation"] = serde_json::json!({
+        "height": 19, "protocol_version": 3, "seats": 41, "of": 53, "upgrade_required": true
+    });
+    for block in [plain(API_BLOCK_2), plain("{}")] {
+        let status = answer.to_string();
+        let mut world = full_world(&status, API_OPTIONS, API_CONFIGURATION, block);
+        listening_at(&mut world, "0.0.0.0:6003");
+        let options = DoctorOptions {
+            profile: heartwood_cli::doctor::DoctorProfile::Onboarding,
+            ..DoctorOptions::default()
+        };
+        let report = run(&world, &scope("/nodes/node1"), &options);
+        let text = heartwood_cli::doctor::render::render_json(&report);
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let found = |id: &str| {
+            let findings = report["findings"].as_array().unwrap();
+            let of_check: Vec<_> = findings.iter().filter(|f| f["id"] == id).collect();
+            assert_eq!(of_check.len(), 1, "{id}");
+            (of_check[0]["status"].clone(), of_check[0]["advice"].clone())
+        };
+        let (status, advice) = found("onboarding.sync-proof");
+        assert_eq!(status, "fail", "{advice}");
+        assert!(advice.to_string().contains("41 of 53"), "{advice}");
+        assert_eq!((status, advice), found("sync.state"));
+        let finding = onboarding_finding(&world);
+        assert_eq!(finding.advice.key, "upgrade-required");
+    }
+}
+
+#[test]
 fn onboarding_uses_the_local_sync_target_without_disclosing_peers() {
     use heartwood_cli::doctor::report::Fact;
     for (target, status) in [(18, Status::Pass), (20, Status::Pass), (21, Status::Fail)] {

@@ -91,7 +91,9 @@ What the doctor reads of this node, and what it says it cannot:
   versions. It counts the first testnet build's `4.3.1-heartwood.0.1.0` as `0.1.0`. That build
   also needs the election upgrade because it lacks the protocol step. Block 2 for
   `onboarding.sync-proof` is read from `/block`; a chain with no block 2 is `fail` (not ready),
-  not `unknown`. An API that answers for another chain than the configuration gives `unknown`
+  not `unknown`. A relay that holds below an activation its software does not know is `fail`
+  there with the code word and the advice of `sync.state` (`upgrade-required`).
+  An API that answers for another chain than the configuration gives `unknown`
   with that reason. A node that cannot be reached or refuses (rate limit, starting, stopping or
   overloaded) gives `unknown` with that reason.
 
