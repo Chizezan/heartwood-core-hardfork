@@ -319,7 +319,10 @@ fn forger(f: &Forger, config_dir: &std::path::Path, network: &str) -> Result<(),
     let from_files = f
         .consensus_seed_file
         .iter()
-        .map(|file| v2::seed_from_file(file))
+        .map(|file| {
+            heartwood_cli::config::refuse_written_file(config_dir, file)?;
+            v2::seed_from_file(file)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut validators: Vec<v2::ValidatorFlags> = addresses
         .iter()
@@ -402,6 +405,33 @@ mod tests {
             Some(key.key_id())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A seed file that stands where the command writes a file of its own is refused before
+    /// anything is written, and stays as it is.
+    #[test]
+    fn a_seed_file_in_the_place_of_a_configuration_file_is_refused_and_left_as_it_is() {
+        let config = dir("seed-file-own");
+        let seed = seed_file(&config, "validators.json", 5, 0o600);
+        let before = std::fs::read(&seed).unwrap();
+        let link = config.join("one.seed");
+        std::fs::hard_link(&seed, &link).unwrap();
+        for file in [&seed, &link] {
+            for force in [false, true] {
+                let forced = Forger {
+                    force,
+                    ..flags(&[1], vec![file.clone()])
+                };
+                let result = forger(&forced, &config, "devnet");
+                assert_eq!(std::fs::read(&seed).unwrap(), before, "force {force}");
+                let said = result.unwrap_err().to_string();
+                assert!(
+                    said.contains("Rename") && !said.contains("--force"),
+                    "{said}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&config);
     }
 
     #[test]

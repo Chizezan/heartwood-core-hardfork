@@ -21,7 +21,7 @@ use heartwood_primitives::{hex, keyid::KeyId};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::config::{ConfigError, io, write_key_file};
+use crate::config::{ConfigError, io, refuse_written_file, write_key_file};
 use crate::config_forger::{Wiped, consensus_entry, random32};
 use crate::instance::token_option;
 use crate::key::KeyError;
@@ -63,7 +63,8 @@ pub fn generate(config_dir: &Path, force: bool) -> Result<NodeKeyWritten, Config
 /// Write the node key file in `config_dir` in its second form: it names the encrypted key file
 /// `name` of the same directory and the id its header states. The key file must be a key file of
 /// an ML-DSA-65 seed, read through the checked descriptor; it is not opened. An existing node key
-/// file is replaced only with `force`. Gives the id.
+/// file is replaced only with `force`, and a key file in the place of one the configuration
+/// commands write is refused ([`refuse_written_file`]). Gives the id.
 pub fn name_key_file(config_dir: &Path, name: &str, force: bool) -> Result<KeyId, ConfigError> {
     let keys = |message: String| ConfigError::Keys(message);
     if !heartwood_keystore::file::plain_name(name) {
@@ -71,6 +72,7 @@ pub fn name_key_file(config_dir: &Path, name: &str, force: bool) -> Result<KeyId
             "{name:?} is not a plain file name: the key file is named by its name in the configuration directory"
         )));
     }
+    refuse_written_file(config_dir, &config_dir.join(name))?;
     let store = heartwood_keystore::file::read(&config_dir.join(name))
         .map_err(|error| keys(error.to_string()))?;
     let info = store.info();

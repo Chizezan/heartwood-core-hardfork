@@ -143,6 +143,79 @@ fn a_seed_and_a_key_file_for_one_key_are_refused_and_so_is_a_bad_name_or_a_file_
     assert!(message(base).contains("others"));
 }
 
+/// A key file that stands where the commands write a file of their own, by name, by another
+/// spelling, by a link or by a second name of one file, is refused with and without force, whichever
+/// validator names it, and so is the pending key's; nothing is written.
+#[test]
+fn a_key_file_in_the_place_of_a_configuration_file_is_refused_and_left_as_it_is() {
+    for (at, how, name) in [
+        ("validators.json", "name", "validators.json"),
+        ("Validators.JSON", "case", "Validators.JSON"),
+        ("validators.json", "link", "c.key"),
+        ("validators.json", "hard", "c.key"),
+        ("node-key.json", "name", "node-key.json"),
+        ("app.json", "hard", "c.key"),
+        ("peers.json", "link", "c.key"),
+        ("config.json", "name", "config.json"),
+    ] {
+        let dir = dir(&format!("own-{how}-{at}"));
+        seal(&dir, at, 6);
+        seal(&dir, "other.key", 7);
+        match how {
+            "link" => std::os::unix::fs::symlink(at, dir.join(name)).unwrap(),
+            "hard" => fs::hard_link(dir.join(at), dir.join(name)).unwrap(),
+            _ => {}
+        }
+        let before = fs::read(dir.join(at)).unwrap();
+        let count = || fs::read_dir(&dir).unwrap().count();
+        let files = count();
+        let check = |what: &str, result: Result<(), String>| {
+            assert!(
+                fs::read(dir.join(at)).unwrap() == before,
+                "{how} {at}, {what}: the key file was overwritten"
+            );
+            let said = result.unwrap_err();
+            assert!(
+                said.contains(&at.to_lowercase())
+                    && said.contains("Rename")
+                    && !said.contains("--force"),
+                "{how} {at}, {what}: {said}"
+            );
+            assert_eq!(count(), files, "{how} {at}, {what}");
+        };
+        let message = |error: heartwood_cli::config::ConfigError| error.to_string();
+        for force in [true, false] {
+            let alone = v::write_for(&dir, &[sealed(1, name)], force, None);
+            check("the only one", alone.map_err(message));
+            let both = [sealed(1, "other.key"), sealed(2, name)];
+            let second = v::write_for(&dir, &both, force, None);
+            check("the second", second.map_err(message));
+        }
+        let next = add_next_consensus_keystore(&dir, &address(1), name);
+        check("the pending one", next.map(|_| ()).map_err(message));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// A forger that runs today with a key file of such a name still starts: only the commands that
+/// write refuse the name.
+#[test]
+fn a_key_file_named_before_by_such_a_name_still_starts_its_forger() {
+    let dir = dir("own-start");
+    seal(&dir, "c.key", 6);
+    v::write_for(&dir, &[sealed(1, "c.key")], false, Some("testnet")).unwrap();
+    fs::rename(dir.join("c.key"), dir.join("node-key.json")).unwrap();
+    let text = fs::read_to_string(v::path(&dir)).unwrap();
+    fs::write(v::path(&dir), text.replace("c.key", "node-key.json")).unwrap();
+    assert_eq!(
+        v::describe_for_start(&dir, "testnet", "node")
+            .unwrap()
+            .len(),
+        1
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_pending_seed_comes_from_a_key_file_and_a_plaintext_one_is_refused_off_a_devnet() {
     let dir = dir("pending");

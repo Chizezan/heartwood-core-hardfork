@@ -36,7 +36,7 @@ use nix::fcntl::OFlag;
 use serde_json::{Map, Value, json};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::{ConfigError, read_private_file, write_key_file};
+use crate::config::{ConfigError, read_private_file, refuse_written_file, write_key_file};
 
 /// The name of the validator key file in the configuration directory.
 pub const FILE_NAME: &str = "validators.json";
@@ -111,6 +111,14 @@ fn sealed(config_dir: &Path, name: &str) -> Result<KeyId, ConfigError> {
         )));
     }
     Ok(info.key_id)
+}
+
+/// [`sealed`] for a command that writes the name `name` into the validator key file: a key file in
+/// the place of one the configuration commands write is refused ([`refuse_written_file`]). A forger
+/// that runs with such a name still starts.
+fn sealed_to_write(config_dir: &Path, name: &str) -> Result<KeyId, ConfigError> {
+    refuse_written_file(config_dir, &config_dir.join(name))?;
+    sealed(config_dir, name)
 }
 
 /// Describe the configured validators and check their sealed key references without decrypting.
@@ -223,7 +231,7 @@ pub fn write_for(
         entry.insert("address".to_owned(), Value::String(address.clone()));
         let id = match &flags.consensus_keystore {
             Some(name) => {
-                let id = sealed(config_dir, name)?;
+                let id = sealed_to_write(config_dir, name)?;
                 entry.insert("consensus".to_owned(), sealed_consensus_entry(name, &id));
                 id
             }
@@ -295,7 +303,7 @@ pub fn add_next_consensus_keystore(
     name: &str,
 ) -> Result<KeyId, ConfigError> {
     let address = address_text(address)?;
-    let id = sealed(config_dir, name)?;
+    let id = sealed_to_write(config_dir, name)?;
     let file = path(config_dir);
     let _lock = lock(&file)?;
     let mut document = open(&file)?;

@@ -262,6 +262,40 @@ fn read_text(file: File) -> std::io::Result<Zeroizing<String>> {
     }
 }
 
+/// Refuse `file`, a key file a command is told to use, when it is one of the files that the
+/// configuration commands write in `config_dir`: a command would put its own text over the key.
+/// The files are compared (device and inode, a link followed), so that a link or a second name of
+/// one is refused too, and in that directory the names, without regard to case, for one that is
+/// not there yet.
+pub fn refuse_written_file(config_dir: &Path, file: &Path) -> Result<(), ConfigError> {
+    let id = |path: &Path| {
+        fs::metadata(path)
+            .ok()
+            .map(|facts| (facts.dev(), facts.ino()))
+    };
+    let same = |a: &Path, b: &Path| a == b || id(a).is_some_and(|found| id(b) == Some(found));
+    let parent = file.parent().unwrap_or(Path::new(""));
+    let beside = match parent.as_os_str().is_empty() {
+        true => same(Path::new("."), config_dir),
+        false => same(parent, config_dir),
+    };
+    let name = file.file_name().unwrap_or_default();
+    let keys = [crate::config_forger::FILE_NAME, crate::node_key::FILE_NAME];
+    for written in heartwood_kernel::config::env::PUBLISHED.iter().chain(&keys) {
+        let named = beside && name.eq_ignore_ascii_case(written);
+        let place = config_dir.join(written);
+        if named || same(file, &place) {
+            let rename = if named { file } else { &place };
+            return Err(ConfigError::Keys(format!(
+                "the key file {} is the file {written} of the configuration directory, which the configuration commands write themselves: the key would be lost, so nothing was written. Rename {} (to my.key, for example) and give the command the new name",
+                file.display(),
+                rename.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Write the key file `bytes` to `path` (mode 0600) as [`write_atomic`] does, with two differences
 /// that a key file needs: with `replace` false an existing file is never replaced, whatever else
 /// runs at the same moment (the synced temporary file is hard-linked to `path`, which fails when

@@ -39,6 +39,14 @@ fn id_of(secret: u8) -> KeyId {
         .key_id()
 }
 
+/// The names in `dir`, sorted.
+fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+    let entries = fs::read_dir(dir).unwrap();
+    let mut names: Vec<_> = entries.map(|entry| entry.unwrap().file_name()).collect();
+    names.sort();
+    names
+}
+
 fn refusal<T>(result: Result<T, impl ToString>) -> String {
     match result {
         Ok(_) => panic!("accepted"),
@@ -70,6 +78,60 @@ fn the_node_key_file_names_the_key_file_and_the_id_its_header_states() {
         let said = refusal(name_key_file(&dir, name, true));
         assert!(said.contains("not a plain file name"), "{name}: {said}");
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The key file is named where a file stands that the commands write themselves: by that file's name,
+/// by another spelling of it, by a link to it, and by a second name of one file. Each is refused,
+/// with and without force, before anything is written.
+#[test]
+fn a_key_file_in_the_place_of_a_configuration_file_is_refused_and_left_as_it_is() {
+    let written = [
+        FILE_NAME,
+        "validators.json",
+        "app.json",
+        "peers.json",
+        "config.json",
+    ];
+    for (case, at) in written.iter().enumerate() {
+        for (how, name) in [
+            ("name", *at),
+            ("case", &*at.to_uppercase()),
+            ("link", "my.key"),
+            ("hard", "my.key"),
+        ] {
+            let dir = dir(&format!("own-{how}-{case}"));
+            let held = if how == "case" { name } else { at };
+            seal(&dir, held, KeyKind::MlDsa65, 5);
+            match how {
+                "link" => std::os::unix::fs::symlink(at, dir.join(name)).unwrap(),
+                "hard" => fs::hard_link(dir.join(at), dir.join(name)).unwrap(),
+                _ => {}
+            }
+            let (before, files) = (fs::read(dir.join(held)).unwrap(), names(&dir));
+            for force in [true, false] {
+                let result = name_key_file(&dir, name, force);
+                assert!(
+                    fs::read(dir.join(held)).unwrap() == before,
+                    "{how} {at}, force {force}: the key file was overwritten"
+                );
+                let said = refusal(result);
+                assert!(
+                    said.contains(at) && said.contains("Rename") && !said.contains("--force"),
+                    "{how} {at}, force {force}: {said}"
+                );
+                assert_eq!(names(&dir), files, "{how} {at}, force {force}");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+    // A name of its own stays good beside every one of these files.
+    let dir = dir("own-none");
+    seal(&dir, "node.key", KeyKind::MlDsa65, 5);
+    for at in written {
+        fs::write(dir.join(at), "{}").unwrap();
+    }
+    assert_eq!(name_key_file(&dir, "node.key", true).unwrap(), id_of(5));
     let _ = fs::remove_dir_all(&dir);
 }
 
