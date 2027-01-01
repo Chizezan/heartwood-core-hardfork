@@ -76,7 +76,8 @@ If one machine runs both roles, add the figures and still run two processes.
 
 A relay with 240 connections (120 peers) held about 1 GB when we filled blocks with large payments for ten
 minutes. Slow peers can make it grow by up to about 4 GB more for a while. An indexer beside it took up to
-1.7 GB. Little of this memory goes back to the system before a restart, so a size that stays high is no sign of
+1.7 GB: for a testnet relay with an indexer on the same machine 16 GB is recommended, and 8 GB is the smallest
+size. Little of this memory goes back to the system before a restart, so a size that stays high is no sign of
 a fault by itself.
 
 - **Linux, x86-64**, a normal user account (not root), and the `HOME` variable set: the relay and
