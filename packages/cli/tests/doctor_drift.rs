@@ -1052,6 +1052,11 @@ const CALLS: &[(&str, &str, Class)] = &[
     ),
     (
         "forger/src/forger_service.rs",
+        "Slot {slot} of validator {name} ends without a block: {why}",
+        Class::Untyped,
+    ),
+    (
+        "forger/src/forger_service.rs",
         "Validator will not sign: {failure}",
         Class::Own("WillNotSign"),
     ),
