@@ -1567,10 +1567,10 @@ fn listing(root: &Path) -> String {
 }
 
 /// SHA-256 of the five-validator devnet listing, including the version in `devnet.json`.
-/// For 0.2.3 only that manifest field changed in both listings. Restoring its previous value
-/// reproduces the two 0.2.2 digests.
+/// For 0.2.4 only that manifest field changed in both listings. Restoring its previous value
+/// reproduces the two 0.2.3 digests.
 const DEFAULT_DEVNET_LISTING_SHA256: &str =
-    "844c46316c0b24a8343aed55b29089989e68d22f0201f309a51897086c1e80e1";
+    "4f14af55306e110a9f97a379be6739e6b14642f3dabf247834e233ff5f2e53ec";
 
 #[test]
 fn the_default_devnet_is_byte_for_byte_the_one_it_always_was() {
@@ -1595,7 +1595,7 @@ fn the_default_devnet_is_byte_for_byte_the_one_it_always_was() {
 
 /// The same listing with only `--rounds-by-slot` enabled.
 const BY_SLOT_DEVNET_LISTING_SHA256: &str =
-    "9dde360275922aaf11441d35aff42c279a4ea3ce9ac0b630ca4a8cfd356339f5";
+    "c7754ce802f37a65f446e7892617481c207030f53390a1066cbafd71b41a3c39";
 
 #[test]
 fn the_devnet_by_slot_without_the_fields_option_is_byte_for_byte_the_one_it_was() {
