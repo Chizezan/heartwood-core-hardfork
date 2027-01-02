@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use heartwood_cli::node_key::{FILE_NAME, name_key_file, open_sealed};
+use heartwood_cli::node_key::{FILE_NAME, generate, name_key_file, open_sealed};
 use heartwood_keystore::{KdfParams, KeyKind, Keystore, Passphrase};
 use heartwood_primitives::keyid::KeyId;
 use heartwood_primitives::mldsa::MlDsaSeed;
@@ -133,6 +133,56 @@ fn a_key_file_in_the_place_of_a_configuration_file_is_refused_and_left_as_it_is(
     }
     assert_eq!(name_key_file(&dir, "node.key", true).unwrap(), id_of(5));
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The node key file is itself an encrypted key file, and the command names another key or makes a
+/// new one: it may be the only copy of its key, so it stays, with and without force, also when
+/// others can read it and when the name is a link. Anything else there is replaced as before.
+#[test]
+fn an_encrypted_key_file_under_the_node_key_files_name_is_never_replaced() {
+    for how in ["private", "open", "link", "hard"] {
+        let dir = dir(&format!("kept-{how}"));
+        let held = if how == "link" { "kept.key" } else { FILE_NAME };
+        seal(&dir, held, KeyKind::MlDsa65, 5);
+        seal(&dir, "other.key", KeyKind::MlDsa65, 6);
+        match how {
+            "open" => fs::set_permissions(dir.join(held), fs::Permissions::from_mode(0o644)),
+            "link" => std::os::unix::fs::symlink(held, dir.join(FILE_NAME)),
+            "hard" => fs::hard_link(dir.join(held), dir.join("kept.key")),
+            _ => Ok(()),
+        }
+        .unwrap();
+        let (before, files) = (fs::read(dir.join(FILE_NAME)).unwrap(), names(&dir));
+        for force in [true, false] {
+            let named = name_key_file(&dir, "other.key", force).map(|_| ());
+            let made = generate(&dir, force).map(|_| ());
+            assert!(
+                fs::read(dir.join(FILE_NAME)).unwrap() == before,
+                "{how}, force {force}: the encrypted key file was replaced"
+            );
+            for result in [named, made] {
+                let said = refusal(result);
+                assert!(
+                    said.contains(FILE_NAME)
+                        && said.contains("only copy")
+                        && said.contains("Move it away")
+                        && !said.contains("--force"),
+                    "{how}, force {force}: {said}"
+                );
+            }
+            assert_eq!(names(&dir), files, "{how}, force {force}");
+        }
+        // The way the message names.
+        fs::rename(dir.join(FILE_NAME), dir.join("moved.key")).unwrap();
+        assert_eq!(name_key_file(&dir, "other.key", false).unwrap(), id_of(6));
+        // The small file that names a key, a plain key and a text that is neither.
+        assert!(name_key_file(&dir, "other.key", true).is_ok());
+        assert!(generate(&dir, true).is_ok());
+        assert!(name_key_file(&dir, "other.key", true).is_ok());
+        fs::write(dir.join(FILE_NAME), "not a key").unwrap();
+        assert!(name_key_file(&dir, "other.key", true).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]

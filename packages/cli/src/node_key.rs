@@ -21,7 +21,7 @@ use heartwood_primitives::{hex, keyid::KeyId};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::config::{ConfigError, io, refuse_written_file, write_key_file};
+use crate::config::{ConfigError, io, refuse_to_replace_key, refuse_written_file, write_key_file};
 use crate::config_forger::{Wiped, consensus_entry, random32};
 use crate::instance::{flag_option, token_option};
 use crate::key::KeyError;
@@ -41,9 +41,11 @@ pub struct NodeKeyWritten {
     pub public: AnyPublicKey,
 }
 
-/// Write a new node key file in `config_dir`. An existing file is replaced only with `force`.
+/// Write a new node key file in `config_dir`. An existing file is replaced only with `force`, and an
+/// encrypted key file in its place never.
 pub fn generate(config_dir: &Path, force: bool) -> Result<NodeKeyWritten, ConfigError> {
     let file = config_dir.join(FILE_NAME);
+    refuse_to_replace_key(&file)?;
     fs::create_dir_all(config_dir).map_err(|error| io(config_dir, error))?;
     let bytes = random32()?;
     let public = MlDsaSeed::from_bytes(bytes.clone()).public_key();
@@ -64,7 +66,8 @@ pub fn generate(config_dir: &Path, force: bool) -> Result<NodeKeyWritten, Config
 /// `name` of the same directory and the id its header states. The key file must be a key file of
 /// an ML-DSA-65 seed, read through the checked descriptor; it is not opened. An existing node key
 /// file is replaced only with `force`, and a key file in the place of one the configuration
-/// commands write is refused ([`refuse_written_file`]). Gives the id.
+/// commands write is refused ([`refuse_written_file`]); an encrypted key file in its place is never
+/// replaced. Gives the id.
 pub fn name_key_file(config_dir: &Path, name: &str, force: bool) -> Result<KeyId, ConfigError> {
     let keys = |message: String| ConfigError::Keys(message);
     if !heartwood_keystore::file::plain_name(name) {
@@ -73,6 +76,7 @@ pub fn name_key_file(config_dir: &Path, name: &str, force: bool) -> Result<KeyId
         )));
     }
     refuse_written_file(config_dir, &config_dir.join(name))?;
+    refuse_to_replace_key(&config_dir.join(FILE_NAME))?;
     let store = heartwood_keystore::file::read(&config_dir.join(name))
         .map_err(|error| keys(error.to_string()))?;
     let info = store.info();

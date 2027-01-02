@@ -1473,6 +1473,54 @@ fn a_forger_known_only_by_an_old_record_is_started_by_start_all_with_the_plain_c
     );
 }
 
+/// An encrypted key file under the name of a file the configuration commands write stays as it is,
+/// whatever they are given: neither command replaces it, and neither names the flag that would.
+#[test]
+fn the_configuration_commands_keep_an_encrypted_key_file_that_has_the_name_of_their_own() {
+    let home = Home::new("kept-key", "m31");
+    let config = home.dir.join("config/m31/devnet");
+    let pass = home.dir.join("pass");
+    fs::write(&pass, "a passphrase for the tests").unwrap();
+    fs::set_permissions(&pass, fs::Permissions::from_mode(0o600)).unwrap();
+    let new_key = |name: &str| {
+        let made = home
+            .base()
+            .args(["key", "new"])
+            .arg(config.join(name))
+            .args(["--memory-mib", "19", "--iterations", "2"])
+            .arg("--passphrase-file")
+            .arg(&pass)
+            .output();
+        ok(&made.unwrap());
+        fs::read(config.join(name)).unwrap()
+    };
+    new_key("other.key");
+    // The node key that the home was made with.
+    fs::remove_file(config.join("node-key.json")).unwrap();
+    let forger = ["config", "forger", "--address", ADDRESS];
+    for (name, command, flag) in [
+        ("node-key.json", &["config", "node-key"][..], "--keystore"),
+        ("validators.json", &forger[..], "--consensus-keystore"),
+    ] {
+        let before = new_key(name);
+        for named in [&[flag, "other.key"][..], &[]] {
+            for force in [&["--force"][..], &[]] {
+                let out = home.run(&[command, named, force].concat());
+                assert!(
+                    fs::read(config.join(name)).unwrap() == before,
+                    "{name}: replaced by {named:?} {force:?}"
+                );
+                refused(&out, 1, "may be the only copy");
+                refused(&out, 1, name);
+                assert!(!text(&out.stderr).contains("--force"), "{out:?}");
+            }
+        }
+        fs::rename(config.join(name), config.join("moved.key")).unwrap();
+        ok(&home.run(&[command, &[flag, "other.key"]].concat()));
+        ok(&home.run(&[command, &[flag, "other.key", "--force"]].concat()));
+    }
+}
+
 /// A token may begin with a dash: such an instance starts, and every command that reads the recorded
 /// command line, or names the instance to the service manager, reaches it.
 #[test]

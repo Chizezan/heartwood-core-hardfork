@@ -36,7 +36,9 @@ use nix::fcntl::OFlag;
 use serde_json::{Map, Value, json};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::{ConfigError, read_private_file, refuse_written_file, write_key_file};
+use crate::config::{
+    ConfigError, read_private_file, refuse_to_replace_key, refuse_written_file, write_key_file,
+};
 
 /// The name of the validator key file in the configuration directory.
 pub const FILE_NAME: &str = "validators.json";
@@ -254,6 +256,7 @@ pub fn write_for(
         }
         seen.extend(account);
     }
+    refuse_to_replace_key(&file)?;
     // A forced write replaces a file that `--next-consensus-seed` and `--promote-consensus-seed`
     // read and write back: it takes their lock, or one of them could write the old file over it.
     let _lock = match force {

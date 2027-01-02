@@ -197,6 +197,73 @@ fn a_key_file_in_the_place_of_a_configuration_file_is_refused_and_left_as_it_is(
     }
 }
 
+/// The validator key file is itself an encrypted key file, and the command names another key or makes
+/// a seed: it may be the only copy of its key, so it stays, with and without force, also when
+/// others can read it and when the name is a link. Anything else there is replaced as before.
+#[test]
+fn an_encrypted_key_file_under_the_validator_key_files_name_is_never_replaced() {
+    for how in ["private", "open", "link", "hard"] {
+        let dir = dir(&format!("kept-{how}"));
+        let held = if how == "link" {
+            "kept.key"
+        } else {
+            v::FILE_NAME
+        };
+        seal(&dir, held, 6);
+        seal(&dir, "other.key", 7);
+        match how {
+            "open" => fs::set_permissions(dir.join(held), fs::Permissions::from_mode(0o644)),
+            "link" => std::os::unix::fs::symlink(held, v::path(&dir)),
+            "hard" => fs::hard_link(dir.join(held), dir.join("kept.key")),
+            _ => Ok(()),
+        }
+        .unwrap();
+        let before = fs::read(v::path(&dir)).unwrap();
+        let count = || fs::read_dir(&dir).unwrap().count();
+        let files = count();
+        let made = ValidatorFlags {
+            address: Some(address(1)),
+            ..ValidatorFlags::default()
+        };
+        for force in [true, false] {
+            for flags in [&sealed(1, "other.key"), &made] {
+                let result = v::write_for(&dir, std::slice::from_ref(flags), force, None);
+                assert!(
+                    fs::read(v::path(&dir)).unwrap() == before,
+                    "{how}, force {force}: the encrypted key file was replaced"
+                );
+                let said = result.unwrap_err().to_string();
+                assert!(
+                    said.contains(v::FILE_NAME)
+                        && said.contains("only copy")
+                        && said.contains("Move it away")
+                        && !said.contains("--force"),
+                    "{how}, force {force}: {said}"
+                );
+                assert_eq!(count(), files, "{how}, force {force}");
+            }
+        }
+        // The commands that change one entry read the file first and never replace such a one.
+        for result in [
+            add_next_consensus_keystore(&dir, &address(1), "other.key"),
+            add_next_consensus_seed_for(&dir, &address(1), None, None),
+            v::promote_pending_consensus_seed(&dir, &address(1)),
+        ] {
+            let said = result.unwrap_err().to_string();
+            assert!(!said.contains("--force"), "{how}: {said}");
+            assert!(fs::read(v::path(&dir)).unwrap() == before, "{how}");
+        }
+        // The way the message names, then the list that names a key, and a text that is none.
+        fs::rename(v::path(&dir), dir.join("moved.key")).unwrap();
+        let write = |force| v::write_for(&dir, &[sealed(1, "other.key")], force, None);
+        write(false).unwrap();
+        write(true).unwrap();
+        fs::write(v::path(&dir), "not a list").unwrap();
+        write(true).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
 /// A forger that runs today with a key file of such a name still starts: only the commands that
 /// write refuse the name.
 #[test]

@@ -1364,7 +1364,7 @@ heartwood config node-key --network <net> --keystore <file> --force
 heartwood config forger --network <net> --address <addr> --consensus-keystore <file> --force
 ```
 
-Use the filename within that role's configuration directory. Add `--token <token>` if you run the node with a custom token. The forger command rewrites the validator list. Include an `--address` and `--consensus-keystore` pair for every validator you intend to keep, and re-add any pending keys with `heartwood config forger --network <net> --address <addr> --next-consensus-keystore <file>` before starting the forger.
+Use the filename within that role's configuration directory. Add `--token <token>` if you run the node with a custom token. The forger command rewrites the validator list. Include an `--address` and `--consensus-keystore` pair for every validator you intend to keep, and re-add any pending keys with `heartwood config forger --network <net> --address <addr> --next-consensus-keystore <file>` before starting the forger. Both commands refuse, also with `--force`, when `node-key.json` or `validators.json` is itself an encrypted key file, which may be the only copy of its key: move that file away first, then run the command again.
 
 Stop a hand-started forger with `heartwood forger stop --network <net>` before starting the installed service. A relay stop or restart leaves a hand-started forger running with the keys it opened at startup.
 

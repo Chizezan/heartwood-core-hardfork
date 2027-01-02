@@ -296,6 +296,34 @@ pub fn refuse_written_file(config_dir: &Path, file: &Path) -> Result<(), ConfigE
     Ok(())
 }
 
+/// Refuse to put another text in the place of `file`, one of the files that name a node's keys, when
+/// an encrypted key file is there (a link followed): it may be the only copy of its key. It is told
+/// by its header and its length, whoever can reach it, and not opened. Anything else there, also a
+/// file that cannot be read, is left to the write.
+pub(crate) fn refuse_to_replace_key(file: &Path) -> Result<(), ConfigError> {
+    use heartwood_keystore::{Keystore, format::FILE_LEN};
+    let read = || -> std::io::Result<Vec<u8>> {
+        // A pipe is not waited on, and what is no file is not read.
+        let open = OpenOptions::new()
+            .read(true)
+            .custom_flags(OFlag::O_NONBLOCK.bits())
+            .open(file)?;
+        let mut bytes = Vec::new();
+        if open.metadata()?.is_file() {
+            let limit = u64::try_from(FILE_LEN).unwrap_or(u64::MAX);
+            open.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    };
+    match read().is_ok_and(|bytes| Keystore::decode(&bytes).is_ok()) {
+        true => Err(ConfigError::Keys(format!(
+            "{} is an encrypted key file and may be the only copy of its key: it is not replaced, and nothing was written. Move it away first, under another name that you keep, then run the command again",
+            file.display()
+        ))),
+        false => Ok(()),
+    }
+}
+
 /// Write the key file `bytes` to `path` (mode 0600) as [`write_atomic`] does, with two differences
 /// that a key file needs: with `replace` false an existing file is never replaced, whatever else
 /// runs at the same moment (the synced temporary file is hard-linked to `path`, which fails when
