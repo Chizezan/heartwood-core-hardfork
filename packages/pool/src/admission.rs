@@ -78,8 +78,9 @@ pub(crate) struct Judgement<'a> {
 }
 
 /// The transaction on `ledger`, the view it is judged in: stages 3 and 4 without signatures, the
-/// pool's policy, then the signatures.
-pub(crate) fn judge(judgement: &Judgement<'_>, ledger: &Ledger) -> Result<(), Refusal> {
+/// pool's policy, then the signatures. With a refusal comes whether the rules gave it, on the view
+/// alone; the pool's policy reads what the pool holds and has heard, which moves while the view stands.
+pub(crate) fn judge(judgement: &Judgement<'_>, ledger: &Ledger) -> Result<(), (Refusal, bool)> {
     let Judgement {
         ctx,
         slots,
@@ -89,8 +90,9 @@ pub(crate) fn judge(judgement: &Judgement<'_>, ledger: &Ledger) -> Result<(), Re
         key_change_pending,
         witness_checked,
     } = judgement;
-    admit(ctx, *slots, ledger, transaction).map_err(|error| of_error(&error, None))?;
-    check_pool_entry(ledger, transaction, *pool, *online).map_err(of_entry)?;
+    admit(ctx, *slots, ledger, transaction).map_err(|error| (of_error(&error, None), true))?;
+    check_pool_entry(ledger, transaction, *pool, *online)
+        .map_err(|refusal| (of_entry(refusal), false))?;
     verify_proofs(ctx, ledger, transaction, *witness_checked).map_err(|failure| {
         // A proof of possession is bound to the sender, the nonce and the role by its own bytes,
         // and a claim's authorization is judged against the holder's confirmed record with the
@@ -99,7 +101,8 @@ pub(crate) fn judge(judgement: &Judgement<'_>, ledger: &Ledger) -> Result<(), Re
         // pending key change, so all are the sender's failure. A witness follows the sender's
         // keys, which a pending change of them may have moved.
         let attributable = failure.stage == SignatureStage::Embedded || !key_change_pending;
-        of_error(&failure.error, Some((failure.stage, attributable)))
+        let refusal = of_error(&failure.error, Some((failure.stage, attributable)));
+        (refusal, true)
     })
 }
 
@@ -189,6 +192,16 @@ pub(crate) fn unchecked_views_spent() -> Refusal {
     )
 }
 
+/// The refusal of a swap from a peer whose offers failed too often at this tip: no signature is
+/// verified.
+pub(crate) fn failed_offers_spent() -> Refusal {
+    Refusal::new(
+        PoolCode::Retry,
+        "view_unavailable",
+        "view_unavailable: the offers of this peer's swaps failed too often at this tip; send it again later",
+    )
+}
+
 /// The refusal of evidence from a peer whose verifications failed too often at this block: the
 /// witnesses are not verified.
 pub(crate) fn evidence_budget_spent() -> Refusal {
@@ -231,8 +244,8 @@ pub(crate) fn evidence_stage_three(
 /// An `EVIDENCE` for the pool (`api.md` section 3): stage 3, then one per accused (`pending` tells
 /// whether one against the accused is held: `evidence_pending`), then stage 5. A pool on a chain
 /// that does not enforce finality judges none. The witnesses are verified last, and for a peer
-/// only while its failed verifications at this block are within `EVIDENCE_CHECK_BUDGET`: beyond
-/// it the answer is `view_unavailable` without a verification.
+/// or a client of the API only while its failed verifications at this block are within
+/// `EVIDENCE_CHECK_BUDGET`: beyond it the answer is `view_unavailable` without a verification.
 pub(crate) fn judge_evidence(
     ctx: &ApplyContext<'_>,
     finality: Option<&PoolFinality<'_>>,

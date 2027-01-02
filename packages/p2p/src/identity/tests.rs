@@ -110,6 +110,37 @@ fn a_file_that_is_not_exactly_a_node_key_file_is_refused() {
     );
 }
 
+/// A parser keeps the last of two values: the node would run under another key than the one a
+/// person who reads the file from the top sees.
+#[test]
+fn a_member_given_twice_is_refused_by_its_name_and_no_value_is_told() {
+    let (id, seed) = made(1);
+    let own = text(2);
+    let repeated = [
+        (format!(r#""seed":"{seed}""#), "it gives seed twice"),
+        (format!(r#""s\u0065ed":"{seed}""#), "it gives seed twice"),
+        (
+            format!(r#""keyId":"{}""#, hex::encode(&id.0)),
+            "it gives keyId twice",
+        ),
+        (format!(r#""format":"{FORMAT}""#), "it gives format twice"),
+    ];
+    for (member, said) in repeated {
+        let file = own.replacen('{', &format!("{{{member},"), 1);
+        assert_eq!(reason(&file), said);
+    }
+    let sealed = sealed_text("node.key", 1).replacen('{', r#"{"keystore":"other.key","#, 1);
+    match parse_stored(sealed.as_bytes(), Path::new("node-key.json"), None) {
+        Err(NodeKeyError::Malformed { reason, .. }) => {
+            assert_eq!(reason, "it gives keystore twice")
+        }
+        other => panic!("{other:?}"),
+    }
+    // A name the file may not hold is refused as such, once or twice.
+    let other = own.replacen('{', r#"{"other":1,"other":2,"#, 1);
+    assert_eq!(reason(&other), "it may hold only format, seed and keyId");
+}
+
 #[test]
 fn no_byte_of_a_file_makes_the_decoder_panic() {
     let text = text(0xab);

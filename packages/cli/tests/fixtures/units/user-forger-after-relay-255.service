@@ -1,7 +1,7 @@
 [Unit]
 Description=Heartwood forger of node1 on devnet
-StartLimitIntervalSec=10
-StartLimitBurst=5
+StartLimitIntervalSec=1260
+StartLimitBurst=20
 After=node1-devnet-relay.service
 Wants=node1-devnet-relay.service
 
@@ -9,6 +9,9 @@ Wants=node1-devnet-relay.service
 Type=exec
 ExecStart=/usr/local/bin/heartwood forger run --token=node1 --network=devnet
 Restart=always
+RestartSec=1s
+RestartSteps=6
+RestartMaxDelaySec=60s
 KillSignal=SIGINT
 TimeoutStopSec=30
 UMask=0077
@@ -22,6 +25,7 @@ Environment=HEARTWOOD_PATH_DATA=/srv/node/.local/share/node1/devnet
 Environment=HEARTWOOD_PATH_CACHE=/srv/node/.cache/node1/devnet
 Environment=HEARTWOOD_PATH_LOG=/srv/node/.local/state/node1/devnet
 Environment=HEARTWOOD_PATH_TEMP=/tmp/node/node1/devnet
+Environment=SQLITE_TMPDIR=/srv/node/.local/share/node1/devnet
 SystemCallArchitectures=native
 RestrictRealtime=yes
 RestrictNamespaces=yes

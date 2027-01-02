@@ -7,6 +7,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use heartwood_cli::config_forger;
 use heartwood_cli::network::generate;
 use heartwood_cli::{GenerateOptions, NetworkError, Profile};
 use heartwood_crypto::{Milestones, Network};
@@ -183,6 +184,12 @@ fn the_chain_only_directory_holds_the_exceptions_file_and_the_node_s_loader_read
         crypto.network.genesis_hash.map(|h| h.to_vec()),
         Some(hex_of(VECTOR_HASH))
     );
+    heartwood_kernel::config::crypto::check_manifest(dir.path(), &crypto).expect("the manifest");
+    // So do the checks before a forger's start.
+    let shown = config_forger::describe_for_start(dir.path(), "devnet", "heartwood");
+    assert_eq!(shown.expect("the key file loads").len(), 53);
+    let unknown = config_forger::unknown_names(dir.path());
+    assert_eq!(unknown.expect("the key file loads"), [""; 0]);
 }
 
 #[test]

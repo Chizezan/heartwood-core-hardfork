@@ -34,6 +34,9 @@ pub use heartwood_crypto::transactions::types::RotateTarget;
 use heartwood_crypto::assets::TimeLockBounds;
 use heartwood_crypto::managers::SeedbedFeatures;
 
+#[path = "../../api/tests/common/described.rs"]
+pub mod described;
+
 mod scratch {
     use std::path::PathBuf;
 
@@ -487,7 +490,7 @@ impl Fixture {
     /// `POST /api<path>` with `body`.
     pub fn call(&self, path: &str, body: &Value) -> Reply {
         let bytes = serde_json::to_vec(body).expect("a body");
-        respond(
+        let reply = respond(
             &self.context,
             Request {
                 path,
@@ -495,7 +498,9 @@ impl Fixture {
                 content_type: Some("application/json"),
                 body: &bytes,
             },
-        )
+        );
+        described::check(path, reply.status, &reply.body);
+        reply
     }
 
     /// `POST /api<path>` with the network named and `extra` fields.

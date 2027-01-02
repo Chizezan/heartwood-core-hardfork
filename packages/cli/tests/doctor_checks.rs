@@ -135,7 +135,7 @@ fn the_registry_walk_finds_a_case_for_every_status_of_every_built_check() {
 
 #[test]
 fn the_registry_holds_49_checks_with_unique_ids_and_declared_statuses() {
-    assert_eq!(ENTRIES.len(), 49);
+    assert_eq!(ENTRIES.len(), 50);
     let ids: BTreeSet<&str> = ENTRIES.iter().map(|entry| entry.id).collect();
     assert_eq!(ids.len(), ENTRIES.len());
     for entry in &ENTRIES {
@@ -784,6 +784,40 @@ fn a_node_that_is_behind_is_not_ready_for_onboarding() {
 }
 
 #[test]
+fn a_node_that_holds_below_an_activation_gets_the_same_answer_from_both_sync_checks() {
+    let mut answer: serde_json::Value = serde_json::from_str(API_STATUS).unwrap();
+    answer["sync_status"]["stage"] = "upgrade_required".into();
+    answer["sync_status"]["synced"] = false.into();
+    answer["metadata"]["unknown_activation"] = serde_json::json!({
+        "height": 19, "protocol_version": 3, "seats": 41, "of": 53, "upgrade_required": true
+    });
+    for block in [plain(API_BLOCK_2), plain("{}")] {
+        let status = answer.to_string();
+        let mut world = full_world(&status, API_OPTIONS, API_CONFIGURATION, block);
+        listening_at(&mut world, "0.0.0.0:6003");
+        let options = DoctorOptions {
+            profile: heartwood_cli::doctor::DoctorProfile::Onboarding,
+            ..DoctorOptions::default()
+        };
+        let report = run(&world, &scope("/nodes/node1"), &options);
+        let text = heartwood_cli::doctor::render::render_json(&report);
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let found = |id: &str| {
+            let findings = report["findings"].as_array().unwrap();
+            let of_check: Vec<_> = findings.iter().filter(|f| f["id"] == id).collect();
+            assert_eq!(of_check.len(), 1, "{id}");
+            (of_check[0]["status"].clone(), of_check[0]["advice"].clone())
+        };
+        let (status, advice) = found("onboarding.sync-proof");
+        assert_eq!(status, "fail", "{advice}");
+        assert!(advice.to_string().contains("41 of 53"), "{advice}");
+        assert_eq!((status, advice), found("sync.state"));
+        let finding = onboarding_finding(&world);
+        assert_eq!(finding.advice.key, "upgrade-required");
+    }
+}
+
+#[test]
 fn onboarding_uses_the_local_sync_target_without_disclosing_peers() {
     use heartwood_cli::doctor::report::Fact;
     for (target, status) in [(18, Status::Pass), (20, Status::Pass), (21, Status::Fail)] {
@@ -1177,6 +1211,86 @@ fn a_lock_held_by_an_indexer_or_a_core_is_no_role_of_its_own() {
     assert_eq!(present, [Role::Relay]);
 }
 
+/// An indexer that was switched off leaves its pid and state files. While a relay of the instance
+/// runs it cannot run, so it is no role of this host then, unless `--role indexer` asks for it.
+#[test]
+fn a_stopped_indexer_is_no_role_of_a_host_whose_relay_runs() {
+    use heartwood_cli::doctor::RoleSelection;
+    use heartwood_cli::doctor::seams::{FileFacts, FileKind, Meta, Subject};
+    use heartwood_cli::{Role, StatusRow, SupervisedStatus};
+    let scope = scope("/nodes/node1");
+    let world = |relay: SupervisedStatus, indexer: SupervisedStatus| {
+        let mut world = FakeWorld::default();
+        for (role, status) in [(Role::Relay, relay), (Role::Indexer, indexer)] {
+            let row = StatusRow {
+                pid: status.is_running().then_some(4242),
+                name: scope.instance(role).name(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                status,
+                uptime: None,
+                restarts: 0,
+                cpu_percent: None,
+                rss_bytes: None,
+            };
+            world.processes.rows.insert(role, (row, None));
+            let instance = scope.instance(role);
+            for path in [
+                instance.lock_path(),
+                instance.pid_path(),
+                instance.state_path(),
+            ] {
+                let own = Meta {
+                    kind: FileKind::File,
+                    mode: 0o600,
+                    uid: 1000,
+                    gid: 1000,
+                    size: 0,
+                    dev: 1,
+                    ino: 2,
+                    nlink: 1,
+                    modified_ms: 0,
+                };
+                let facts = FileFacts {
+                    path: path.clone(),
+                    own,
+                    target: None,
+                    link_target: None,
+                };
+                world.fs.facts.insert(path, Ok(facts));
+            }
+        }
+        world
+    };
+    let found = |world: &FakeWorld, roles: RoleSelection| {
+        let options = DoctorOptions {
+            roles,
+            ..DoctorOptions::default()
+        };
+        let report = run(world, &scope, &options);
+        let of = report.findings.iter();
+        let of = of.filter(|f| f.id.as_str() == "process.roles");
+        let of: Vec<_> = of.map(|f| (f.subject, f.status)).collect();
+        (report.scope.roles, of)
+    };
+    let (relay, indexer) = (Subject::Relay, Subject::Indexer);
+    let (up, down) = (SupervisedStatus::Online, SupervisedStatus::Stopped);
+    // Both stopped: the doctor cannot know which of the two is wanted, and names both.
+    let (roles, of) = found(&world(down, down), RoleSelection::All);
+    assert_eq!(roles, [Role::Relay, Role::Indexer]);
+    assert_eq!(of, [(relay, Status::Fail), (indexer, Status::Fail)]);
+    for down in [down, SupervisedStatus::Errored] {
+        let world = world(up, down);
+        let (_, of) = found(&world, RoleSelection::Indexer);
+        assert_eq!(of, [(indexer, Status::Fail)], "asked for, {down:?}");
+        let (roles, of) = found(&world, RoleSelection::All);
+        assert_eq!(of, [(relay, Status::Pass)], "{down:?}");
+        assert_eq!(roles, [Role::Relay], "{down:?}");
+    }
+    // One that is starting is not switched off.
+    let (_, of) = found(&world(up, SupervisedStatus::Launching), RoleSelection::All);
+    assert!(of.iter().any(|(subject, _)| *subject == indexer), "{of:?}");
+}
+
 #[test]
 fn validator_lookup_checks_the_local_chain_and_the_name_record() {
     use heartwood_cli::doctor::view::{Gathered, View};
@@ -1215,6 +1329,30 @@ fn validator_lookup_checks_the_local_chain_and_the_name_record() {
             .iter()
             .any(|(_, path)| path == "/api/name")
     );
+}
+
+/// Two checks look a validator's name up: the relay is asked once, so that the second does not
+/// take a request of the run's few from the others.
+#[test]
+fn a_validator_s_name_is_looked_up_once_a_run() {
+    use heartwood_cli::doctor::view::{Gathered, View};
+    let address = doctor_cases::slots::ADDRESS;
+    let mut world = api_world(plain(API_STATUS));
+    let document = serde_json::json!({
+        "name": {"name": "example", "validator": true, "holder": address},
+    });
+    let answers = &mut world.api.answers;
+    answers.insert("/api/name".into(), plain(&document.to_string()));
+    let scope = scope("/nodes/node1");
+    let view = Gathered::new(&world, &scope, &DoctorOptions::default());
+    for _ in 0..3 {
+        let found = view.validator_address("example");
+        assert_eq!(found.as_deref(), Some(address));
+        assert_eq!(view.validator_address("other"), None);
+    }
+    let requests = world.api.requests.borrow();
+    let asked = requests.iter().filter(|(_, path)| path == "/api/name");
+    assert_eq!(asked.count(), 2);
 }
 
 /// `/validator` is asked by address (or by name) and read for the status and the details of an
@@ -1281,6 +1419,149 @@ fn a_validator_s_status_is_read_from_the_local_relay_s_validator_route() {
     }
 }
 
+/// A synced relay and its forger, on a chain of `total` validators `val0`, `val1` and so on whose
+/// status `resigned` gives by number: the findings of a run with the first `ours` of them named,
+/// and how many requests the run sent.
+fn run_with_validators(
+    total: usize,
+    ours: usize,
+    resigned: impl Fn(usize) -> bool,
+    options: DoctorOptions,
+) -> (Vec<heartwood_cli::doctor::report::Finding>, usize) {
+    use heartwood_cli::{Role, StatusRow, SupervisedStatus};
+    let block = plain(API_BLOCK_2);
+    let mut world = full_world(API_STATUS_PEERS, API_OPTIONS, API_CONFIGURATION, block);
+    listening_at(&mut world, "0.0.0.0:6003");
+    let forger = StatusRow {
+        pid: Some(4343),
+        name: "heartwood-testnet-forger".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        status: SupervisedStatus::Online,
+        uptime: None,
+        restarts: 0,
+        cpu_percent: None,
+        rss_bytes: None,
+    };
+    world.processes.rows.insert(Role::Forger, (forger, None));
+    world.api.validators = (0..total)
+        .map(|n| {
+            let status = if resigned(n) {
+                "resigned_permanent"
+            } else {
+                "active"
+            };
+            let address = doctor_cases::slots::ADDRESS;
+            serde_json::json!({"name": format!("val{n}"), "address": address, "status": status})
+        })
+        .collect();
+    let scope = scope("/nodes/node1");
+    let log = scope.instance(Role::Forger).name() + "-current.log";
+    let line = include_str!("fixtures/doctor/logs/captured-forger.log");
+    let path = scope.paths.log.join(log);
+    world.fs.contents.insert(path, line.as_bytes().to_vec());
+    let options = DoctorOptions {
+        validators: (0..ours).map(|n| format!("val{n}")).collect(),
+        ..options
+    };
+    let report = run(&world, &scope, &options);
+    let requests = world.api.requests.borrow().len();
+    (report.findings, requests)
+}
+
+/// The findings of `slots.status` in `findings`: the status, the key and the validator of each.
+fn statuses_of(
+    findings: &[heartwood_cli::doctor::report::Finding],
+) -> Vec<(Status, &'static str, Option<String>)> {
+    use heartwood_cli::doctor::report::Fact;
+    let of = findings.iter().filter(|f| f.id.as_str() == "slots.status");
+    of.map(|f| {
+        let named = fact_of(f, "validator").map(|fact| match fact {
+            Fact::Id(id) => id.as_str().to_owned(),
+            other => panic!("{other:?}"),
+        });
+        (f.status, f.advice.key, named)
+    })
+    .collect()
+}
+
+/// A forger may hold many validators' keys: the relay is asked about all of them, however many,
+/// within a bound, and the requests of the other checks are left alone.
+#[test]
+fn the_status_of_many_validators_is_read_within_a_bound_of_requests() {
+    use heartwood_cli::doctor::report::Fact;
+    for ours in [1, 10, 11, 12, 100, 101, 256] {
+        let (findings, requests) =
+            run_with_validators(300, ours, |_| false, DoctorOptions::default());
+        assert_eq!(
+            statuses_of(&findings),
+            [(Status::Pass, "active", None)],
+            "{ours}"
+        );
+        let mut status = findings.iter().filter(|f| f.id.as_str() == "slots.status");
+        let count = status.next().and_then(|f| fact_of(f, "count"));
+        assert_eq!(count, Some(&Fact::Int(ours as i64)));
+        assert!(requests <= 32, "{ours}: {requests} requests");
+        // All of them resigned: each is named.
+        let (findings, _) = run_with_validators(300, ours, |_| true, DoctorOptions::default());
+        let found = statuses_of(&findings);
+        let names: BTreeSet<_> = found.iter().filter_map(|(.., name)| name.clone()).collect();
+        assert_eq!((found.len(), names.len()), (ours, ours), "{found:?}");
+        let failed = |(status, key, _): &(Status, &str, Option<String>)| {
+            (*status, *key) == (Status::Fail, "resigned-permanent")
+        };
+        assert!(found.iter().all(failed), "{ours}: {found:?}");
+    }
+}
+
+/// A validator of ours that could not be read is named as unknown beside those that are resigned,
+/// and beside those that are active: an operator who revokes what is named misses none unawares.
+#[test]
+fn a_validator_that_could_not_be_read_is_named_beside_the_resigned_and_the_active_ones() {
+    // One of ours is not on the chain at all.
+    for ours in [3, 12] {
+        for resigned in [true, false] {
+            let options = DoctorOptions::default();
+            let (findings, _) =
+                run_with_validators(ours - 1, ours, |n| resigned && n == 0, options);
+            let missing = Some(format!("val{}", ours - 1));
+            let mut expected = vec![(Status::Unknown, "unread", missing)];
+            if resigned {
+                let first = Some("val0".to_owned());
+                expected.insert(0, (Status::Fail, "resigned-permanent", first));
+            }
+            assert_eq!(statuses_of(&findings), expected, "{ours}");
+        }
+    }
+    // The list is longer than a run reads: what lies past its end is named, nothing is passed.
+    let options = DoctorOptions::default();
+    let (findings, requests) = run_with_validators(3_000, 2_500, |n| n < 5, options);
+    let found = statuses_of(&findings);
+    let count = |status| found.iter().filter(|(s, ..)| *s == status).count();
+    assert_eq!((count(Status::Fail), count(Status::Unknown)), (5, 500));
+    assert!(requests <= 32, "{requests}");
+}
+
+/// The proof for onboarding still finds its requests when many validators are named, though
+/// `slots.active` and `slots.status` both ask about each of them.
+#[test]
+fn many_named_validators_leave_the_onboarding_proof_its_requests() {
+    use heartwood_cli::doctor::DoctorProfile;
+    for ours in [1, 8, 10, 11, 256] {
+        let options = DoctorOptions {
+            profile: DoctorProfile::Onboarding,
+            ..DoctorOptions::default()
+        };
+        let (findings, requests) = run_with_validators(300, ours, |_| false, options);
+        let of = |id: &str| findings.iter().find(|f| f.id.as_str() == id).unwrap();
+        let active = of("slots.active");
+        assert_eq!(active.advice.key, "no-evidence", "{ours}: {active:#?}");
+        let proof = of("onboarding.sync-proof");
+        assert_eq!(proof.status, Status::Pass, "{ours}: {proof:#?}");
+        assert_eq!(statuses_of(&findings), [(Status::Pass, "active", None)]);
+        assert!(requests <= 32, "{ours}: {requests} requests");
+    }
+}
+
 /// A role that keeps restarting writes its start error just before each start and is started
 /// again at once, so its error capture is always older than its last start: it is read from up to
 /// the restart window before that start. A role that does not restart is read from its start.
@@ -1341,23 +1622,309 @@ fn the_installed_and_relay_advice_says_only_what_the_doctor_can_know() {
     }
 }
 
-/// A forger attests through the first ready relay of its list only, so the advice for a relay
-/// that no other node holds as a peer, the relay's own warning among it, says to list a reachable
-/// relay first, which also moves the forger's block calls to it, and not to add one.
+/// The key files that `validators.json` and `node-key.json` name, and `node-key.json` itself: the
+/// node refuses one that its group or others can reach, and one that is a link, at its next start.
+/// The doctor says so from their metadata alone.
 #[test]
-fn the_advice_for_an_unreached_relay_says_to_list_a_reachable_relay_first() {
-    let advice = "list a reachable relay first in the forgers' relays, which also moves their block calls to it";
+fn a_key_file_that_the_next_start_refuses_fails_the_doctor_and_none_is_opened() {
+    use heartwood_cli::doctor::registry::CheckId;
+    use heartwood_cli::doctor::render::render_text;
+    use heartwood_cli::doctor::seams::{FileFacts, FileKind, Meta, Subject};
+    use heartwood_cli::{Role, StatusRow, SupervisedStatus};
+    let scope = scope("/nodes/node1");
+    let meta = |kind, mode| Meta {
+        kind,
+        mode,
+        uid: 1000,
+        gid: 1000,
+        size: 146,
+        dev: 1,
+        ino: 7,
+        nlink: 1,
+        modified_ms: 0,
+    };
+    // `roles` run with these files in the configuration directory: name, mode, whether a link to a
+    // private file. The findings of keys.file that fail, by subject, and the text.
+    let judge = |roles: &[Role], files: &[(&str, u32, bool)]| {
+        let mut world = FakeWorld::default();
+        for role in roles {
+            let row = StatusRow {
+                pid: Some(4242),
+                name: scope.instance(*role).name(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                status: SupervisedStatus::Online,
+                uptime: None,
+                restarts: 0,
+                cpu_percent: None,
+                rss_bytes: None,
+            };
+            world.processes.rows.insert(*role, (row, None));
+        }
+        for (name, mode, link) in files {
+            let path = scope.paths.config.join(name);
+            let file = meta(FileKind::File, *mode);
+            let own = if *link {
+                meta(FileKind::Symlink, 0o777)
+            } else {
+                file
+            };
+            let facts = FileFacts {
+                path: path.clone(),
+                own,
+                target: link.then_some(file),
+                link_target: link.then(|| "/elsewhere/key".into()),
+            };
+            world.fs.facts.insert(path, Ok(facts));
+        }
+        let options = DoctorOptions {
+            checks: vec![CheckId::parse("keys.file").unwrap()],
+            ..DoctorOptions::default()
+        };
+        let report = run(&world, &scope, &options);
+        assert_eq!(*world.fs.opened.borrow(), Vec::<std::path::PathBuf>::new());
+        let failed = report.findings.iter().filter(|f| f.status == Status::Fail);
+        let failed: Vec<Subject> = failed.map(|f| f.subject).collect();
+        (failed, render_text(&report, false))
+    };
+    let (relay, both) = ([Role::Relay], [Role::Relay, Role::Forger]);
+    let (list, node) = (("validators.json", 0o600, false), "node-key.json");
+    let mut wrong = Vec::new();
+    let mut expect =
+        |what: &str, found: (Vec<Subject>, String), failed: &[Subject], words: &str| {
+            if found.0 != failed || !found.1.contains(words) {
+                wrong.push(format!(
+                    "{what}: {:?} without {words:?}: {}",
+                    found.0, found.1
+                ));
+            }
+        };
+    let (host, relays) = ([Subject::Host], [Subject::Relay]);
+    // What the node takes: mode 0600 or 0400, an execute bit of its own user, an old lock file.
+    for mode in [0o600, 0o400, 0o700] {
+        let files = [(node, mode, false), ("node.key", mode, false)];
+        expect(
+            "private",
+            judge(&relay, &files),
+            &[],
+            "node-key.json is private",
+        );
+    }
+    let files = [
+        list,
+        (node, 0o600, false),
+        ("consensus-1.key", 0o600, false),
+    ];
+    expect(
+        "both private",
+        judge(&both, &files),
+        &[],
+        "node-key.json is private",
+    );
+    let lock = [(node, 0o600, false), (".node.key.lock", 0o644, false)];
+    expect("no key file", judge(&relay, &lock), &[], "");
+    // What it refuses.
+    let found = judge(&relay, &[(node, 0o644, false)]);
+    let words = "chmod 600 /nodes/node1/config/node-key.json";
+    expect("the relay's node key open", found, &relays, words);
+    let found = judge(&relay, &[(node, 0o600, true)]);
+    expect("the relay's node key a link", found, &relays, "is a link");
+    expect("no node key", judge(&relay, &[]), &relays, "is missing");
+    for mode in [0o640, 0o620, 0o604, 0o601] {
+        let files = [list, (node, 0o600, false), ("consensus-1.key", mode, false)];
+        let found = judge(&both, &files);
+        let words = "/nodes/node1/config/consensus-1.key";
+        expect("a sealed key open", found, &host, words);
+    }
+    let files = [(node, 0o600, false), ("node.key", 0o600, true)];
+    expect(
+        "a sealed key a link",
+        judge(&relay, &files),
+        &host,
+        "is a link",
+    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The help of the command `words` (`relay log --error`, `update --check`), as it is committed.
+fn help_of(words: &str) -> String {
+    let words: Vec<&str> = words
+        .split(' ')
+        .take_while(|w| !w.starts_with('-'))
+        .collect();
+    let help = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/golden/help");
+    let file = help.join(format!("{}.txt", words.join("-")));
+    std::fs::read_to_string(&file).unwrap_or_else(|error| panic!("{}: {error}", file.display()))
+}
+
+/// The commands of the advice are fixed texts: the report ends with the options that make them act
+/// on the instance it is about, once, and only when it prints a command.
+#[test]
+fn a_report_with_commands_ends_with_the_token_and_network_they_need() {
+    use heartwood_cli::doctor::registry::CheckId;
+    use heartwood_cli::doctor::render::render_text;
+    use heartwood_cli::{Role, StatusRow, SupervisedStatus};
+    let mut scope = scope("/nodes/node1");
+    (scope.token, scope.network) = ("follower".into(), "devnet".into());
+    let text = |status: SupervisedStatus, check: &str| {
+        let mut world = FakeWorld::default();
+        let row = StatusRow {
+            pid: Some(4242),
+            name: scope.instance(Role::Relay).name(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            status,
+            uptime: None,
+            restarts: 0,
+            cpu_percent: None,
+            rss_bytes: None,
+        };
+        world.processes.rows.insert(Role::Relay, (row, None));
+        let options = DoctorOptions {
+            checks: vec![CheckId::parse(check).unwrap()],
+            ..DoctorOptions::default()
+        };
+        let report = run(&world, &scope, &options);
+        // The JSON report's form and texts stay as they are.
+        assert!(!render_json(&report).contains("--token"), "{check}");
+        render_text(&report, false)
+    };
+    let line =
+        "Add `--token follower --network devnet` to the `heartwood` commands above.\nSummary: ";
+    let shown = text(SupervisedStatus::Errored, "process.roles");
+    assert!(shown.contains("heartwood relay start"), "{shown}");
+    assert_eq!(shown.matches(line).count(), 1, "{shown}");
+    let shown = text(SupervisedStatus::Online, "process.roles");
+    assert!(!shown.contains("--token"), "no command: {shown}");
+}
+
+/// Every command that an advice prints takes the two options that line names.
+#[test]
+fn every_command_the_advice_prints_takes_a_token_and_a_network() {
     let docs = heartwood_cli::doctor::docs::docs().unwrap();
-    let mut texts: Vec<(&str, &str)> = ["net.reachable", "quorum.attestation"]
+    let mut seen = 0;
+    for doc in &docs.checks {
+        for text in doc.advice.values() {
+            for part in text.split("`heartwood ").skip(1) {
+                let command = part.split('`').next().unwrap();
+                for role in ["relay", "forger", "indexer"] {
+                    let help = help_of(&command.replace("{role}", role));
+                    let takes = help.contains("--token <") && help.contains("--network <");
+                    assert!(takes, "{}: {command}", doc.id);
+                }
+                seen += 1;
+            }
+        }
+    }
+    assert!(seen > 20, "{seen}");
+}
+
+/// What the printed commands need first, or do not do: a role started by hand is stopped before it
+/// is started again, a forger that moved to another machine is not started here, and a restart runs
+/// the file the role was started from, which a new link to another release does not change.
+#[test]
+fn the_advice_says_what_a_printed_command_needs_and_when_not_to_run_it() {
+    let docs = heartwood_cli::doctor::docs::docs().unwrap();
+    let text = |id: &str, key: &str| {
+        let doc = docs.checks.iter().find(|doc| doc.id == id).unwrap();
+        doc.advice.get(key).cloned().unwrap_or_default()
+    };
+    let wanted = [
+        (
+            "process.roles",
+            "unsupervised",
+            "stop it with `heartwood {role} stop`, then start it",
+        ),
+        (
+            "process.roles",
+            "unsupervised-forger",
+            "stop it with `heartwood forger stop`, then start it",
+        ),
+        (
+            "process.roles",
+            "not-running-forger",
+            "forge on another machine now, do not start it here",
+        ),
+        (
+            "version.installed",
+            "started-before",
+            "If it still runs the old one after that",
+        ),
+        (
+            "version.installed",
+            "started-before",
+            "`heartwood {role} stop`, then `heartwood {role} start`",
+        ),
+        (
+            "version.installed",
+            "restart-pending",
+            "If it still runs {running} after that",
+        ),
+        (
+            "version.installed",
+            "restart-pending",
+            "`heartwood {role} stop`, then `heartwood {role} start`",
+        ),
+    ];
+    let missing = wanted
+        .iter()
+        .filter(|(id, key, words)| !text(id, key).contains(words));
+    let missing: Vec<_> = missing.collect();
+    assert!(missing.is_empty(), "{missing:#?}");
+}
+
+/// A role whose supervisor left no record can run in a terminal or under a unit of the operator's
+/// own: the doctor sees neither, so its text says so and gives what holds for each.
+#[test]
+fn the_advice_for_a_role_without_a_known_supervisor_does_not_say_how_it_runs() {
+    let docs = heartwood_cli::doctor::docs::docs().unwrap();
+    let doc = docs.checks.iter().find(|doc| doc.id == "process.roles");
+    let doc = doc.unwrap();
+    for key in ["unsupervised", "unsupervised-forger"] {
+        let text = &doc.advice[key];
+        assert!(!text.contains("this terminal"), "{key}: {text}");
+        for part in [
+            "the doctor cannot tell whether anything restarts it",
+            "Under a service of your own that is fine",
+            "Started in a terminal, it stops when that terminal closes",
+        ] {
+            assert!(text.contains(part), "{key} without {part:?}: {text}");
+        }
+    }
+    let rule = &doc.rules["warn"];
+    assert!(
+        rule.contains("no supervisor that the doctor knows"),
+        "{rule}"
+    );
+}
+
+/// A forger attests through every relay of its list that asks, so the advice for a relay that no
+/// other node holds as a peer says to list a reachable relay as well, which leaves the forger's
+/// block calls where they are. The relay's own warning says so too.
+#[test]
+fn the_advice_for_an_unreached_relay_says_to_list_a_reachable_relay_as_well() {
+    use heartwood_cli::Role;
+    use heartwood_cli::doctor::sources::logs::LineKind;
+    use heartwood_kernel::log::Level;
+    let advice = "list a reachable relay in the forgers' relays as well: a forger attests through every relay of its list that asks, while its block calls stay on the first ready one";
+    let docs = heartwood_cli::doctor::docs::docs().unwrap();
+    let texts: Vec<(&str, &str)> = ["net.reachable", "quorum.attestation"]
         .into_iter()
         .map(|id| {
             let doc = docs.checks.iter().find(|doc| doc.id == id).unwrap();
             (id, doc.advice["unreached"].as_str())
         })
         .collect();
-    texts.push(("the relay's warning", doctor_cases::UNASKED));
     for (id, text) in texts {
-        assert!(!text.contains("as well"), "{id}: {text}");
+        assert!(!text.contains("relay first"), "{id}: {text}");
         assert!(text.contains(advice), "{id}: {text}");
     }
+    let warning = doctor_cases::UNASKED;
+    assert!(warning.contains("list a reachable relay in the forgers' relays as well"));
+    // The words of the release before are still in the logs that it wrote.
+    for warning in [warning, doctor_cases::UNASKED_BEFORE] {
+        let kinds = doctor_cases::classified(Role::Relay, Level::Warning, &[warning]);
+        assert_eq!(kinds, [LineKind::StatusUnasked], "{warning}");
+    }
+    let odd = warning.replace("as well", "never");
+    let kinds = doctor_cases::classified(Role::Relay, Level::Warning, &[&odd]);
+    assert!(kinds.is_empty(), "{odd}");
 }

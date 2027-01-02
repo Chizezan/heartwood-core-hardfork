@@ -443,6 +443,11 @@ pub trait NodeView {
     fn reads_api(&self) -> bool {
         true
     }
+    /// Whether this node has a reader of the relay's store for the doctor. A node without one says
+    /// `false`, and the checks that judge the store's window come with a later release.
+    fn reads_store(&self) -> bool {
+        true
+    }
     /// One read transaction on the relay's store, only while the relay's lock is held: its tip,
     /// and the missed rows of `usernames` and every block from `start` on. Opened read-only; a
     /// stopped relay gives [`NodeViewError::RelayNotRunning`] and nothing is opened.

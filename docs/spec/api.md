@@ -91,7 +91,11 @@ answers `total_count` and, when entries remain, `next_offset`:
 
 A list is read at one height. A request whose answer must stay stable across pages pins it with
 the route's `max_block` field where it has one; a request without it reads the current tip, and
-entries that arrive between two pages can shift the later pages.
+entries that arrive, leave or change places between two pages (a lock that is claimed, a voter whose
+balance changes) shift the later pages. An entry can then be on two pages or on none, and
+`total_count` need not show it. A client that needs the whole list compares `block_identifier` across
+the pages and starts again when it changed. `/lock/list` filtered by `state` cannot be held still
+with `max_block` (`indexer.md` 2.21).
 PROVISIONAL (api-shape): the offset bound and the page size.
 
 **Stamp.** An answer that reads the chain state carries `block_identifier` and `timestamp` of the
@@ -379,7 +383,7 @@ Every refusal is a Mesh `Error`:
 | `code` | An integer from the table below |
 | `message` | The stable text of the table; it never changes for a code |
 | `description` | Optional generic text; not part of any check |
-| `retriable` | `true` when the same request may succeed later |
+| `retriable` | `true` when the same request may succeed later. The value belongs to the code and is the same for every answer with that code (see `block_not_found` below) |
 | `details` | Optional object of values specific to the request |
 
 The HTTP status is the one in the table. A rule or format refusal of the specification, such as
@@ -397,7 +401,7 @@ code of the specification without a second table here.
 | 1006 | `currency_mismatch` | 400 | no | A symbol or decimals that differ from the asset's |
 | 1007 | `sub_account_unknown` | 400 | no | A sub-account was named |
 | 1008 | `historical_lookup_unsupported` | 400 | no | A balance was asked for a block other than the tip on a process that does not keep history |
-| 2000 | `block_not_found` | 404 | yes | No such block on the chain; retriable because a block above the tip may arrive |
+| 2000 | `block_not_found` | 404 | yes | No such block on the chain; retriable because a block above the tip may arrive. The code does not tell that case from an `index` below 1, which no block ever has, or a `hash` that no block has: a client sends the request again only for an `index` above the tip it knows, or for a `hash` it has reason to expect |
 | 2001 | `transaction_not_found` | 404 | yes | No such transaction in the block or the pool |
 | 2002 | `validator_not_found` | 404 | no | No such validator |
 | 2003 | `name_not_found` | 404 | no | No such name |
@@ -517,7 +521,7 @@ Served by relay and indexer. Request: `network_identifier`, optional `metadata`.
 | `metadata` | `{ "chain_id": number, "protocol_version": number, "software_version": text, "round": number, "seats": number }`, optional `release` (text), `finalized_height` (number, on a network that enforces finality) and `unknown_activation` (object, on a relay) |
 
 `metadata.software_version` is the answering process's software version. Its optional
-`metadata.release` is the exact build stamp, for example `v0.2.3-testnet.1`. The field is absent
+`metadata.release` is the exact build stamp, for example `v0.2.4-testnet.1`. The field is absent
 when the stamp is missing or cannot be announced under the length and character rules in
 [wire.md](wire.md#online-attestation-version-2). The stamp has no role in peer admission.
 
@@ -545,7 +549,7 @@ block, its forgers sign nothing, and `sync_status` says `synced: false` with sta
   "current_block_timestamp": 1767225608000,
   "genesis_block_identifier": { "index": 1, "hash": "745c690eeb2919b8eb82643a220ac49d880e8765d9bc134aa88ca69e0c7d30eb" },
   "sync_status": { "current_index": 2, "target_index": 2, "stage": "idle", "synced": true },
-  "metadata": { "chain_id": 27668, "protocol_version": 1, "software_version": "0.2.3", "round": 2, "seats": 1 }
+  "metadata": { "chain_id": 27668, "protocol_version": 1, "software_version": "0.2.4", "round": 2, "seats": 1 }
 }
 ```
 
@@ -581,7 +585,7 @@ under the same rule as in `operation_types`.
 
 ```json
 {
-  "version": { "api_version": "2", "node_version": "0.2.3" },
+  "version": { "api_version": "2", "node_version": "0.2.4" },
   "allow": {
     "operation_statuses": [ { "status": "SUCCESS", "successful": true } ],
     "operation_types": [ "GENESIS_ISSUE", "SECOND_KEY_REGISTER", "VALIDATOR_REGISTER", "TRANSFER", "VALIDATOR_RESIGN", "BURN", "VOTE", "KEY_ROTATE", "VALIDATOR_UPDATE", "MULTISIG_REGISTER", "NAME_REGISTER", "NAME_CLAIM", "SHARE_DECLARE", "FEE", "REWARD", "DONATION" ],
@@ -628,7 +632,7 @@ a later release can pin a fingerprint of the settings.
 | `milestones` | One `{ "height", "fingerprint" }` per entry of `milestones.json` that has taken effect (on a network that counts its rounds by height: the height is at or below the tip; by slot: the height is at or below the height of the block that opened the tip's round, `config.md`), in height order; `fingerprint` is the entry's fingerprint (`config.md`) |
 | `next_milestone` | Optional `{ "height" }` of the first entry that has not taken effect |
 | `milestone` | The consensus values in force at the tip, with the spelling and the value formats of `milestones.json` (`config.md`), network-scope keys not included. A network that counts its rounds by slot shows `"finality.roundsBySlot": true`; a network that counts them by height shows no such key unless its file sets it to `false`. The keys of the asset release (`seedbed.*`, `timeLocks.maxEntries`, `timeLocks.minEntryWholeUnits`, `htlc.minLockBlocks` and the thirteen `dynamicFees.addonBytes` names of `assets.md` section 7) appear in it exactly when the entries in force set them, with the spelling of the file |
-| `seedbed` | Present only when at least one feature of the asset release is in force for the next block: `{ "assets", "time_locks", "htlc", "swaps" }`, four booleans, each as the pool judges it for the block at height `tip + 1` in the slot of the tip plus 1 (`assets.md` section 10), so a client reads the switch of the next block without computing a round. A network that sets no such key, or has none in force, shows no `seedbed` member |
+| `seedbed` | Present only when at least one feature of the asset release is in force for the next block: `{ "assets", "time_locks", "htlc", "swaps" }`, four booleans, each as the pool judges it for the block at height `tip + 1` in the slot of the node's clock (on a network that counts its rounds by height the slot does not matter), so a client reads the switch of the next block without computing a round. A network that sets no such key, or has none in force, shows no `seedbed` member |
 
 ```json
 {
@@ -1066,7 +1070,7 @@ W` as bytes, or `{ "transaction": object }`, the typed form of section 6. Respon
 | Field | Value |
 |---|---|
 | `accepted` | List of `TransactionIdentifier`: the transactions admitted to the pool, in request order |
-| `broadcast` | The accepted transactions that were forwarded to peers |
+| `broadcast` | The accepted transactions that the relay queued to be announced to its peers. The announcement follows later and is best effort, so this is no proof that a peer has received one |
 | `excess` | List of `{ "transaction_identifier", "reason" }` for transactions that found no room in the pool: `reason` is `pool_full` (the pool is full) or `sender_pool_limit` (the sender's share of the pool is full); retry later. The room does not depend on the sender's pending transactions, so for a transaction at its sender's next nonce it is judged before the sender's view is built (after the witness check of `operations.md` section 3), and such a transaction was not shown to be valid; any other transaction in the list was valid |
 | `invalid` | List of `{ "index": number, "transaction_identifier": optional, "error": Error }`; `index` is the submission's position, `transaction_identifier` is present when the transaction could be decoded, `error` is code 3000 with the refusal in `details.refusal` |
 
@@ -1081,7 +1085,12 @@ rules of `operations.md`; the pool's admission rules that a client can see, the 
 section 3, are part of this specification, and the rest of its admission policy is not.
 PROVISIONAL (api-shape): the pool refusals of the table in section 3 and the two `excess` reasons.
 
-Errors: `node_syncing`, `transaction_refused` (inside `invalid`).
+An answer of `unavailable` (code 6001), or no answer at all, does not say that nothing was taken: the
+node can still admit the submission after the request has stopped waiting for it. Send the same bytes
+again: `already_in_pool` or `already_confirmed` then says that the transaction arrived. Do not sign a
+new transaction in its place before that, or both can be carried out.
+
+Errors: `node_syncing`, `transaction_refused` (inside `invalid`), `unavailable`.
 
 A submission of the transfer of section 4.9 as bytes, followed by one that is a duplicate:
 
@@ -1128,7 +1137,7 @@ By slot, the parent of the round opener supplies the snapshot, with genesis for 
 By height, the last block of each round takes the next round's snapshot.
 
 On both `/validator/list` and `/validator`, the version belongs to the validator's forger.
-For example, `"software_version": "0.2.3"` can appear alongside `"release": "v0.2.3-testnet.1"`.
+For example, `"software_version": "0.2.4"` can appear alongside `"release": "v0.2.4-testnet.1"`.
 The validator signs both values in the [attestation](wire.md#online-attestation-version-2).
 This is a self-report. The signature does not establish which executable the validator ran.
 For display use `attestation.release` when present and `attestation.software_version` otherwise.
@@ -1177,7 +1186,7 @@ Errors: none beyond the common ones.
         "node": { "key_id": "8e75a64d756e57041a1b1814dc4b812da7a229b7f5708e3074d2aed9b6b78249", "since_height": 1 }
       },
       "ranking": { "round": 2, "rank": 1, "within_cutoff": true, "seated": true, "vote_weight": "250000000000000000000", "voters": 2 },
-      "attestation": { "round": 2, "software_version": "0.2.3" },
+      "attestation": { "round": 2, "software_version": "0.2.4" },
       "vote_offline": false
     }
   ],
@@ -1218,8 +1227,9 @@ the validator:
 Order: `weight` descending, then address. A validator with no voters has an empty list. The list
 is read at the tip, and its weights can differ from `ranking.vote_weight`, which is read at the
 snapshot. The relay keeps, with the ranking of the latest round snapshot, the accounts that exceeded the supply
-threshold at that snapshot (at most 19, `votes.md`), which is what `counts` reports. PROVISIONAL
-(api-shape).
+threshold at that snapshot (at most 19, `votes.md`), which is what `counts` reports. A transfer changes
+weights and so the order: compare block identifiers across pages and restart the lookup if the tip
+changes. PROVISIONAL (api-shape).
 
 Errors: `validator_not_found`.
 
@@ -1664,7 +1674,9 @@ ones from the store's escrow index.
 means both), optional `kind` (`time-lock` or `htlc`), optional `state` (only `open` is served; any other text is
 `invalid_request` with refusal `bad_flag`, closed locks being the indexer's, `indexer.md`), `offset` and `limit`. It
 answers the stamp, `locks` (a page of `{ "lock_id", "kind", "role", "currency", "amount", "sender", "recipient", "claimable_now" }`
-in the order the locks were opened (height of the block, then `lock_id`); a lock the account holds in both roles appears once for each) and the paging fields.
+in the order the locks were opened (height of the block, then `lock_id`); a lock the account holds in both roles appears once for each) and the paging fields. A lock that is claimed or
+refunded leaves the list and moves the later ones up: compare block identifiers across pages and restart the lookup if
+the tip changes.
 `claimable_now` is as in 4.12.
 
 ```json

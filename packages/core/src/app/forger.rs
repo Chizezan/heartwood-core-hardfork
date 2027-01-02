@@ -169,7 +169,8 @@ pub(super) fn take_host_locks(forger: &ForgerConfig) -> Result<Vec<std::fs::File
     let (base, hrp) = (&forger.base, forger.crypto.network.hrp);
     let mut names = Vec::new();
     for shown in config_forger::describe(&base.paths.config).map_err(config)? {
-        let address = Address::parse(&shown.address, hrp).map_err(config)?;
+        let address = Address::parse(&shown.address, hrp)
+            .map_err(|_| config(config_forger::not_an_address(&shown.address)))?;
         names.push(heartwood_primitives::hex::encode(address.as_bytes()));
     }
     let network = &forger.crypto.network;
@@ -476,6 +477,9 @@ impl Components {
         let plan = test_plan(&base.paths.config, &base.network)?;
         let chain = chain_of(files)?;
         let loaded = config_forger::load(&base.paths.config).map_err(config)?;
+        super::relay::log_warnings(
+            &config_forger::unknown_names(&base.paths.config).map_err(config)?,
+        );
         let (mut validators, mut link_keys, mut keys) = (Vec::new(), Vec::new(), Vec::new());
         for validator in &loaded {
             let mut forge_keys = Vec::new();
@@ -611,7 +615,11 @@ pub(crate) fn never_signed(
     }
     let mut listed = Vec::new();
     for text in named {
-        let address = Address::parse(text, hrp).map_err(config)?;
+        let address = Address::parse(text, hrp).map_err(|_| {
+            config(format!(
+                "--never-signed names {text:?}, which is not an address of this network"
+            ))
+        })?;
         if !held.contains(&address) {
             return Err(config(format!(
                 "--never-signed names {text}, which this forger does not hold"
@@ -680,6 +688,7 @@ pub(crate) fn check_keys(
     passphrase_file: Option<&Path>,
     flag: Option<&str>,
 ) -> Result<(), ForgerError> {
+    let first = super::relay::publish_first(instance, &config_forger::path(&instance.paths.config));
     check_keys_in(
         &instance.paths.config,
         &instance.network,
@@ -687,6 +696,7 @@ pub(crate) fn check_keys(
         passphrase_file,
         Some((instance.role, flag)),
     )
+    .map_err(|error| config(format!("{first}{error}")))
 }
 
 /// The key file of `config_dir` for a forger of the core role on `network`, checked as a forger's
@@ -768,6 +778,7 @@ fn check_keys_in(
 mod tests {
     use super::*;
     use crate::app::testing::Scratch;
+    use heartwood_kernel::log::__private::tracing;
     use std::net::IpAddr;
 
     /// A started forger has no terminal and is restarted by its supervisor: a wrong passphrase
@@ -1296,6 +1307,128 @@ mod tests {
             let mode = std::fs::metadata(private).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700);
         }
+    }
+
+    /// The warnings written on this thread while it is the default subscriber.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::field::Visit for Warnings {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0.lock().unwrap().push(format!("{value:?}"));
+            }
+        }
+    }
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut self.clone());
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The forger of the core role over `tree`, whose `validators.json` holds the validator 1.
+    fn over(tree: &crate::app::testing::Tree) -> ForgerConfig {
+        let flags = ValidatorFlags {
+            address: Some(Address::from_bytes([1; 32]).to_text(Hrp::Tice)),
+            ..ValidatorFlags::default()
+        };
+        write(&tree.config(), &[flags], false).unwrap();
+        let mut relay = tree.load();
+        let entry = serde_json::json!({});
+        (relay.entries).insert(crate::config::Package::Forger, entry);
+        relay.forger().unwrap()
+    }
+
+    /// The key file of `forger` with the first `from` in its text made `to`.
+    fn edit(forger: &ForgerConfig, from: &str, to: &str) {
+        let path = config_forger::path(&forger.base.paths.config);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from), "{from}");
+        std::fs::write(&path, text.replacen(from, to, 1)).unwrap();
+    }
+
+    /// With several validators in the file, the message has to say which address is meant. The
+    /// checks before a start find a text that is no address; the start itself, which knows the
+    /// network, also one of another network.
+    #[test]
+    fn a_wrong_address_of_the_key_file_or_of_never_signed_is_named() {
+        let tree = crate::app::testing::Tree::new("forger-wrong-address");
+        let forger = over(&tree);
+        let dir = &forger.base.paths.config;
+        let good = Address::from_bytes([1; 32]).to_text(Hrp::Tice);
+        let mistyped = format!("{}{}", &good[..good.len() - 1], "b");
+        assert_ne!(good, mistyped);
+        let ice = Address::from_bytes([1; 32]).to_text(Hrp::Ice);
+        let check = || check_keys_in(dir, "devnet", "t", None, None);
+        let mut held = good.clone();
+        for (wrong, no_address) in [(&mistyped, true), (&String::new(), true), (&ice, false)] {
+            edit(&forger, &format!("{held:?}"), &format!("{wrong:?}"));
+            held.clone_from(wrong);
+            let said =
+                format!("validators.json lists {wrong:?}, which is not an address of this network");
+            let refused = take_host_locks(&forger).unwrap_err().to_string();
+            assert_eq!(refused, said);
+            assert_eq!(
+                check().err().map(|e| e.to_string()),
+                no_address.then_some(said)
+            );
+        }
+        for wrong in [&mistyped, &ice] {
+            let refused =
+                never_signed(Some(std::slice::from_ref(wrong)), &[], Hrp::Tice).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                format!("--never-signed names {wrong:?}, which is not an address of this network")
+            );
+        }
+    }
+
+    /// A mistyped name stops no forger, but it does not pass in silence: the key it was meant for
+    /// is missing when it comes into force.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_name_of_the_key_file_that_is_not_known_is_a_warning_and_the_forger_starts() {
+        heartwood_primitives::mldsa::selftest::run().unwrap();
+        let tree = crate::app::testing::Tree::new("forger-unknown-name");
+        let forger = over(&tree);
+        std::fs::create_dir_all(&forger.base.paths.data).unwrap();
+        let load = || {
+            let warnings = Warnings::default();
+            let _guard = tracing::subscriber::set_default(warnings.clone());
+            let node_id = heartwood_p2p::tls::NodeId::from_hex(&"ab".repeat(32)).unwrap();
+            let options = Options {
+                relays: vec![RelayHost::new("127.0.0.1", 6002, node_id).unwrap()],
+                delay: Duration::ZERO,
+                local_address: None,
+            };
+            let loaded = Components::load(&forger, options, &Unlocker::new(None));
+            assert!(loaded.is_ok(), "{:?}", loaded.err().map(|e| e.to_string()));
+            let said = std::mem::take(&mut *warnings.0.lock().unwrap());
+            Vec::from_iter(said.into_iter().filter(|w| w.contains("validators.json")))
+        };
+        assert_eq!(load(), [""; 0]);
+        edit(
+            &forger,
+            "\"consensus\"",
+            "\"pendingConsensu\": {}, \"consensus\"",
+        );
+        let address = Address::from_bytes([1; 32]).to_text(Hrp::Tice);
+        assert_eq!(
+            load(),
+            [format!(
+                "validators.json: the name \"pendingConsensu\" of the validator \"{address}\" is not known and is not read"
+            )]
+        );
     }
 
     /// A legal plan: both rounds, every validator, the second block to the same host.

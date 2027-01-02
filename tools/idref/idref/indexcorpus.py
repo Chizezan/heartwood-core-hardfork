@@ -3,7 +3,8 @@
     python3 -m idref.indexcorpus generate   write packages/indexer/tests/corpus/*.jsonl
     python3 -m idref.indexcorpus check      regenerate in memory and compare with the files (no write)
 
-The chains are the three stored chains of `vectors/id` that the node API's corpus uses. Every case is a
+The chains are the three stored chains of `vectors/id` that the node API's corpus uses, and the one of `vectors/fin`,
+whose rounds are counted by slot. Every case is a
 request that is well-formed or an ordinary refusal of one (an unknown validator, a bound above the tip,
 an address of another network, a field the route does not list, a page over the limit). The answers
 come from `indexref.py`, which reads no Rust.
@@ -18,12 +19,13 @@ import os
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+from . import apicorpus as AC
 from . import apiref as R
 from . import indexref as I
 from . import model as M
 
 OUT_DIR = os.path.join(R.REPO, "packages", "indexer", "tests", "corpus")
-CHAINS = ("tour", "devnet-53", "donations")
+CHAINS = ("tour", "devnet-53", "donations") + AC.FIN_CHAINS
 FORMAT = "heartwood-indexer-corpus/1"
 OTHER_HRP_ADDRESS = None
 
@@ -60,7 +62,7 @@ def ident_address(addr: bytes) -> dict:
 
 
 def build(name: str) -> Tuple[dict, List[dict]]:
-    w = R.load_world(name)
+    w = R.load_world(name, AC.FIN_DIR) if name in AC.FIN_CHAINS else R.load_world(name)
     b = Builder(w)
     tip = w.tip
     validators = sorted(w.state.validators)
@@ -260,7 +262,8 @@ def build(name: str) -> Tuple[dict, List[dict]]:
     for path in ("/search/blocks", "/account/received", "/validator/rounds"):
         b.raw("network-mismatch%s" % path.replace("/", "-"), path, {"network_identifier": other_net})
     meta = {"format": FORMAT, "chain": name, "network": w.network_name, "tip": tip.height, "tip_id": R.hexs(tip.id),
-            "cases": len(b.cases), "spec_points": I.SPEC_POINTS}
+            "cases": len(b.cases),
+            "spec_points": {**I.SPEC_POINTS, **I.SLOT_SPEC_POINTS} if name in AC.FIN_CHAINS else I.SPEC_POINTS}
     return meta, b.cases
 
 

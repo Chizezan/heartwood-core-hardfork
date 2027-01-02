@@ -117,3 +117,43 @@ fn the_document_bounds_both_balance_filters() {
         );
     }
 }
+
+/// The keys of a milestone entry that the client libraries published with v0.2.3-testnet.1 read.
+/// They read the `milestone` object of `/network/configuration` as an entry of `milestones.json`,
+/// and refuse the whole answer for a key that is not here: no fee and no transaction can be built
+/// then. Add a key only when the libraries that people have installed read it.
+const PUBLISHED_KEYS: &str = "height block.headerVersions transaction.formats activeValidators \
+    blockTime reward.tiers reward.secondary donations feeBasisPoints dynamicFees.minFee \
+    dynamicFees.witnessAllowance dynamicFees.addonBytes burn.minimumAmount validator.revokeDelay \
+    vote voteWeight.supplyThresholdBasisPoints names.listVersion block.maxTransactions \
+    block.maxPayload block.maxTransactionBytes multisig.maxKeys seedbed.assets seedbed.timeLocks \
+    seedbed.htlc seedbed.swaps timeLocks.maxEntries timeLocks.minEntryWholeUnits \
+    htlc.minLockBlocks p2p.minimumVersions protocolVersion finality.roundsBySlot \
+    finality.fieldsFrom finality.rulesFrom finality.electionCheckRounds finality.stallAlertRounds \
+    finality.stallPauseRounds finality.jailElectionChecks finality.withheldRounds \
+    finality.recovery";
+
+/// At every entry of the test network, and far above the last one, the `milestone` object holds no
+/// key that a published client library does not read. The indexer's copy of the function is held
+/// equal to this one in `heartwood-indexer`'s `duplicates`.
+#[test]
+fn the_configuration_of_the_testnet_holds_only_keys_that_published_clients_read() {
+    let published: Vec<&str> = PUBLISHED_KEYS.split_whitespace().collect();
+    assert_eq!(published.len(), 39);
+    let testnet = heartwood_kernel::config::embedded("testnet").expect("the testnet is embedded");
+    let milestones = Milestones::load(testnet.milestones, Hrp::Tice).expect("the file loads");
+    let mut heights: Vec<u32> = (milestones.entries().iter())
+        .map(|entry| entry.height)
+        .collect();
+    assert!(heights.contains(&36_000), "{heights:?}");
+    heights.push(10_000_000);
+    for height in heights {
+        let shown = milestone_values(milestones.at(height), Hrp::Tice);
+        let shown = shown.as_object().expect("an object");
+        assert!(shown.len() > 20, "height {height}: {} keys", shown.len());
+        let unknown: Vec<&String> = (shown.keys())
+            .filter(|key| !published.contains(&key.as_str()))
+            .collect();
+        assert!(unknown.is_empty(), "height {height}: {unknown:?}");
+    }
+}

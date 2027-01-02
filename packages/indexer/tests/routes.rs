@@ -581,7 +581,7 @@ fn the_status_and_the_block_event_log_are_read_from_the_index() {
     assert_eq!(body["ceremony_id"], "55".repeat(32));
     assert_eq!(body["indexed_block_identifier"]["index"], 4);
     assert_eq!(body["state"], "catching_up");
-    assert_eq!(body["software_version"], "0.2.3");
+    assert_eq!(body["software_version"], "0.2.4");
     assert_eq!(body["events"]["oldest_id"], 1);
     c.fixture.index.set_relay(4, true).expect("a relay tip");
     let status = c.fixture.ask("/indexer/status", json!({}));
@@ -623,6 +623,15 @@ fn the_measurement_routes_answer_for_a_validator_with_no_terms_and_no_declaratio
     assert_eq!(body["intervals"], json!([]));
     assert_eq!(body["summary"]["closed_intervals"], 0);
     assert_eq!(body["summary"]["ratio_ppm"], 1_000_000);
+    let voters = c.fixture.ask("/validator/sharing/voters", request.clone());
+    let body = ok(&voters);
+    assert!(body.get("interval").is_none());
+    assert_eq!(body["voters"], json!([]));
+    assert_eq!(
+        (&body["voter_count"], &body["total_count"]),
+        (&json!(0), &json!(0))
+    );
+    assert!(body.get("below_min").is_none() && body.get("next_after").is_none());
     let declarations = c.fixture.ask("/validator/declarations", request.clone());
     let body = ok(&declarations);
     assert!(body.get("current").is_none());
@@ -666,6 +675,7 @@ fn the_measurement_routes_refuse_what_they_cannot_answer() {
     for path in [
         "/validator/terms",
         "/validator/sharing",
+        "/validator/sharing/voters",
         "/validator/declarations",
         "/validator/funding",
         "/validator/reliability",
@@ -679,6 +689,34 @@ fn the_measurement_routes_refuse_what_they_cannot_answer() {
     );
     assert_eq!(bad_window.status, 400);
     assert_eq!(bad_window.body["details"]["refusal"], "bad_number");
+    for (field, value, why) in [
+        ("start_seconds", json!(0), "bad_number"),
+        ("start_seconds", json!(-1), "bad_number"),
+        ("start_seconds", json!("0"), "bad_json"),
+        ("only_owed", json!(1), "bad_json"),
+        ("min_shortfall", json!(5), "bad_json"),
+        ("min_shortfall", json!("-1"), "bad_amount_text"),
+        (
+            "min_shortfall",
+            json!("340282366920938463463374607431768211456"),
+            "amount_overflow",
+        ),
+        ("after", json!("alpha"), "bad_format"),
+        ("limit", json!(101), "bad_number"),
+        ("limit", json!(0), "bad_number"),
+        ("offset", json!(0), "unknown_field"),
+        ("voter", json!("alpha"), "unknown_field"),
+    ] {
+        let mut request = json!({ "validator_identifier": { "name": "alpha" } });
+        request[field] = value;
+        let reply = c.fixture.ask("/validator/sharing/voters", request);
+        assert_eq!(refusal(&reply), (400, "invalid_request"), "{field}");
+        let details = &reply.body["details"];
+        assert_eq!(
+            (&details["refusal"], &details["field"]),
+            (&json!(why), &json!(field))
+        );
+    }
     let behind = c.fixture.ask(
         "/validator/funding",
         json!({ "validator_identifier": { "name": "alpha" }, "block_identifier": { "index": 99 } }),
@@ -738,6 +776,75 @@ fn terms_sharing_and_declarations_are_read_at_the_block_a_request_names() {
                     "block_identifier": { "index": 99 } }),
         );
         assert_eq!(refusal(&behind), (503, "indexer_behind"), "{path}");
+    }
+}
+
+/// The routes that are read at the block a `block_identifier` names, with what else each needs.
+fn routes_of_a_named_block() -> Vec<(&'static str, Value)> {
+    let of_validator = json!({ "validator_identifier": { "name": "alpha" } });
+    vec![
+        ("/validator/declarations", of_validator.clone()),
+        ("/validator/penalties", of_validator.clone()),
+        ("/name/list", json!({})),
+        ("/validator/sharing", of_validator.clone()),
+        ("/validator/sharing/voters", of_validator.clone()),
+        ("/validator/funding", of_validator.clone()),
+        ("/validator/reliability", of_validator.clone()),
+        ("/validator/snapshot", json!({})),
+        ("/validator/terms", of_validator),
+    ]
+}
+
+#[test]
+fn an_index_and_a_hash_that_disagree_are_refused_alike_by_every_route_that_names_a_block() {
+    let c = chain("named-block");
+    let known = hex(&block_id(2));
+    let unknown = "ab".repeat(32);
+    let cases = [
+        // No block has an index below 1: the hash of a block names another one.
+        (
+            json!({ "index": 0, "hash": known }),
+            (400, "block_identifier_conflict"),
+        ),
+        (
+            json!({ "index": -3, "hash": known }),
+            (400, "block_identifier_conflict"),
+        ),
+        (
+            json!({ "index": 0, "hash": unknown }),
+            (404, "block_not_found"),
+        ),
+        (json!({ "index": 0 }), (404, "block_not_found")),
+        (json!({ "hash": unknown }), (404, "block_not_found")),
+        (
+            json!({ "index": 3, "hash": known }),
+            (400, "block_identifier_conflict"),
+        ),
+        (
+            json!({ "index": 3, "hash": unknown }),
+            (400, "block_identifier_conflict"),
+        ),
+        (
+            json!({ "index": 99, "hash": known }),
+            (503, "indexer_behind"),
+        ),
+    ];
+    for (named, wanted) in &cases {
+        let block = c
+            .fixture
+            .ask("/block", json!({ "block_identifier": named }));
+        assert_eq!(refusal(&block), *wanted, "/block {named}");
+        for (path, mut body) in routes_of_a_named_block() {
+            body["block_identifier"] = named.clone();
+            let reply = c.fixture.ask(path, body);
+            assert_eq!(refusal(&reply), *wanted, "{path} {named}");
+            assert_eq!(reply.body, block.body, "{path} {named}");
+        }
+    }
+    for (path, mut body) in routes_of_a_named_block() {
+        body["block_identifier"] = json!({ "index": 2, "hash": known });
+        let reply = c.fixture.ask(path, body);
+        assert_eq!(ok(&reply)["block_identifier"]["hash"], known, "{path}");
     }
 }
 

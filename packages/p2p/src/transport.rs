@@ -21,17 +21,19 @@ use std::io::{self, Cursor};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpSocket, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
+use tokio::time::sleep;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::{Response, generate_request};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::handshake::machine::TryParse;
+use tokio_tungstenite::tungstenite::protocol::frame::FrameHeader;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{Control, Data, OpCode};
-use tokio_tungstenite::tungstenite::protocol::frame::{Frame, FrameHeader};
 
 /// The longest upgrade response read: the header limit of the reference's HTTP parser.
 const MAX_RESPONSE: usize = 16 * 1024;
@@ -309,46 +311,111 @@ fn close(payload: &[u8]) -> Received {
     }
 }
 
+/// How long the frames still queued may take once the writer is dropped, as on the server's side: a
+/// peer that stops reading holds no block after its session.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How much of a frame's shared payload is copied and masked at a time.
+const PIECE: usize = 64 * 1024;
+
+/// A frame to write.
+struct Queued {
+    /// The frame's header, and the masked bytes of its message before `payload`.
+    front: Vec<u8>,
+    /// The rest of the message, not masked: other connections may send the same bytes.
+    payload: Arc<Vec<u8>>,
+    /// The mask, from the first byte of `payload` on.
+    mask: [u8; 4],
+}
+
+impl Queued {
+    /// Write the frame, one piece at a time: only the piece is a copy of the payload.
+    async fn write(self, half: &mut WriteHalf<Box<dyn Stream>>) -> io::Result<()> {
+        let mut piece = self.front;
+        for part in self.payload.chunks(PIECE) {
+            push_masked(&mut piece, part, self.mask);
+            half.write_all(&piece).await?;
+            piece.clear();
+        }
+        // The front of a frame without a payload; else nothing is left.
+        half.write_all(&piece).await
+    }
+}
+
+/// Append `bytes` to `frame`, with `mask` applied from their first byte on.
+fn push_masked(frame: &mut Vec<u8>, bytes: &[u8], mask: [u8; 4]) {
+    let start = frame.len();
+    frame.extend_from_slice(bytes);
+    let copied = frame.get_mut(start..).unwrap_or_default();
+    let (words, rest) = copied.as_chunks_mut::<4>();
+    for word in words {
+        *word = (u32::from_ne_bytes(*word) ^ u32::from_ne_bytes(mask)).to_ne_bytes();
+    }
+    for (byte, mask) in rest.iter_mut().zip(mask) {
+        *byte ^= mask;
+    }
+}
+
 /// The sending side of a connection: frames are masked and queued to a task that writes them in
 /// order, so a sender never waits for the network. Dropping the writer ends the connection's
-/// writes after the queued frames.
+/// writes after the queued frames, or 30 s later.
 #[derive(Debug)]
 pub struct Writer {
-    queue: mpsc::UnboundedSender<Vec<u8>>,
+    queue: mpsc::UnboundedSender<Queued>,
+    /// Dropped with the writer: the time for the queued frames then begins.
+    _open: oneshot::Sender<()>,
     task: AbortHandle,
 }
 
 impl Writer {
     fn spawn(mut half: WriteHalf<Box<dyn Stream>>) -> Writer {
-        let (queue, mut frames) = mpsc::unbounded_channel::<Vec<u8>>();
-        let task = tokio::spawn(async move {
+        let (queue, mut frames) = mpsc::unbounded_channel::<Queued>();
+        let (open, dropped) = oneshot::channel();
+        let writes = async move {
             while let Some(frame) = frames.recv().await {
                 // Flushed: the TLS stream keeps what a full socket did not take until its next
                 // write or a flush, so the end of the last frame would wait for the next one.
-                if half.write_all(&frame).await.is_err() || half.flush().await.is_err() {
+                if frame.write(&mut half).await.is_err() || half.flush().await.is_err() {
                     return;
                 }
             }
             let _ = half.shutdown().await;
+        };
+        let task = tokio::spawn(async move {
+            let late = async {
+                let _ = dropped.await;
+                sleep(DRAIN_TIMEOUT).await;
+            };
+            tokio::select! { () = writes => {}, () = late => {} }
         });
         let task = task.abort_handle();
-        Writer { queue, task }
+        Writer {
+            queue,
+            _open: open,
+            task,
+        }
     }
 
     /// Send `bytes` as one binary frame.
     pub fn binary(&self, bytes: Vec<u8>) {
-        self.send(OpCode::Data(Data::Binary), bytes);
+        self.message(bytes, Arc::default());
+    }
+
+    /// Send `head` and then `payload` as one binary frame. The payload is not copied whole, so
+    /// that a message to many peers is held once.
+    pub fn message(&self, head: Vec<u8>, payload: Arc<Vec<u8>>) {
+        self.send(OpCode::Data(Data::Binary), head, payload);
     }
 
     /// Answer a WebSocket ping with a pong carrying its payload.
     pub fn pong(&self, payload: Vec<u8>) {
-        self.send(OpCode::Control(Control::Pong), payload);
+        self.send(OpCode::Control(Control::Pong), payload, Arc::default());
     }
 
     /// Send a close frame, with `code` when given, and end the connection's writes.
     pub fn close(self, code: Option<u16>) {
         let payload = code.map(|code| code.to_be_bytes().to_vec());
-        self.send(OpCode::Control(Control::Close), payload.unwrap_or_default());
+        let payload = payload.unwrap_or_default();
+        self.send(OpCode::Control(Control::Close), payload, Arc::default());
     }
 
     /// Drop the connection at once, with whatever is still queued.
@@ -356,16 +423,23 @@ impl Writer {
         self.task.abort();
     }
 
-    fn send(&self, opcode: OpCode, payload: Vec<u8>) {
-        let mask = Some(rand::random());
+    fn send(&self, opcode: OpCode, head: Vec<u8>, payload: Arc<Vec<u8>>) {
+        let mut mask: [u8; 4] = rand::random();
         let header = FrameHeader {
             opcode,
-            mask,
+            mask: Some(mask),
             ..FrameHeader::default()
         };
-        let mut frame = Vec::with_capacity(payload.len().saturating_add(14));
-        let _ = Frame::from_payload(header, payload.into()).format(&mut frame);
-        let _ = self.queue.send(frame);
+        let mut front = Vec::with_capacity(head.len().saturating_add(14));
+        let length = head.len().saturating_add(payload.len());
+        let _ = header.format(length as u64, &mut front);
+        push_masked(&mut front, &head, mask);
+        mask.rotate_left(head.len() % 4);
+        let _ = self.queue.send(Queued {
+            front,
+            payload,
+            mask,
+        });
     }
 }
 

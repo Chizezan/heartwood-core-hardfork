@@ -65,5 +65,36 @@ class HexadecimalText(unittest.TestCase):
         self.assertEqual(answer(both), "offer_file_malformed")
 
 
+class AddressText(unittest.TestCase):
+    """`primitives.md`, address text, rules 1 and 2: the case is that of the ASCII letters alone, then every character lies
+    between 33 and 126, and only a text that passes both is read in lower case."""
+
+    def maker(self, text):
+        return answer(lambda g: g.update(maker=text))
+
+    def test_a_character_that_becomes_ascii_in_lower_case_is_bad_format(self):
+        letter = "\u212a"                                # the one character outside ASCII whose lower case is an ASCII letter
+        self.assertEqual([c for c in map(chr, range(128, 0x110000)) if c.lower().isascii()], [letter])
+        good = FILE["maker"].upper()
+        self.assertIn("K", good)
+        self.assertIsNone(self.maker(good))
+        self.assertEqual(self.maker(good.replace("K", letter)), "bad_format")
+
+    def test_a_character_below_33_or_above_126_in_the_prefix_is_bad_format(self):
+        for c in "\x00\t \x1f\x7f":
+            self.assertEqual(self.maker("ti" + c + FILE["maker"][2:]), "bad_format", repr(c))
+        for c in "!~":                                    # 33 and 126 are read, and the checksum answers
+            self.assertEqual(self.maker("ti" + c + FILE["maker"][2:]), "bad_checksum", repr(c))
+
+    def test_a_letter_outside_ascii_does_not_count_as_a_case(self):
+        for c in ("\u00c9", "\u00e9", "\u0130"):
+            self.assertEqual(self.maker("ti" + c + FILE["maker"][2:]), "bad_format", c)
+            self.assertEqual(self.maker("TI" + c + FILE["maker"][2:].upper()), "bad_format", c)
+
+    def test_two_cases_are_judged_before_the_characters(self):
+        self.assertEqual(self.maker("Ti" + FILE["maker"][2:]), "mixed_case")
+        self.assertEqual(self.maker("Ti \u212a" + FILE["maker"][2:]), "mixed_case")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,8 +8,11 @@
 //!   `genesisBlock.json` and `exceptions.json`).
 //! - `config.json` is read, as the reference reads it, from `HEARTWOOD_PATH_CONFIG` when that variable
 //!   is set, else from the config directory of `<token>` and the `--network` given (the
-//!   directory itself when none is given). A file that exists but is not a JSON object with text
-//!   values is refused, where the reference would ignore it.
+//!   directory itself when none is given). When only `--network` is given and that file names no
+//!   token, the token is the one of the file read without the flag, the user's own in
+//!   `heartwood/config.json`. A file that exists but is not a JSON object with text
+//!   values is refused, where the reference would ignore it. With both flags given it is not read:
+//!   a broken one is not in the way of the stop of a running node.
 //! - The five directories come from the kernel's `paths` for `<token>/<network>`, each
 //!   replaced by its `HEARTWOOD_PATH_DATA`, `HEARTWOOD_PATH_CONFIG`, `HEARTWOOD_PATH_CACHE`, `HEARTWOOD_PATH_LOG` or
 //!   `HEARTWOOD_PATH_TEMP` variable when set.
@@ -20,7 +23,6 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use heartwood_kernel::paths::{Paths, resolve_paths};
-use serde_json::Value;
 
 use crate::errors::InstanceError;
 pub use crate::seams::{Instance, Role};
@@ -35,6 +37,21 @@ pub(crate) fn path_vars(paths: &Paths) -> impl Iterator<Item = (&'static str, &P
         ("HEARTWOOD_PATH_TEMP", &paths.temp),
     ]
     .into_iter()
+}
+
+/// The variables a library of the node reads for itself, which the supervisor and a unit set beside
+/// the directories: each with its value and the names that keep the supervisor from setting it when
+/// one of them is there, empty or not, as the operator's own word.
+///
+/// SQLite puts its temporary files (up to about 170 MB for the largest block) into the first folder
+/// it can write of `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp` and `/tmp`. A system's folder
+/// may be small or full, and the block is then not stored: the data directory is the node's own,
+/// private, and there before a store is opened.
+pub(crate) fn start_vars(
+    paths: &Paths,
+) -> impl Iterator<Item = (&'static str, &Path, &'static [&'static str])> {
+    let unless: &[&str] = &["SQLITE_TMPDIR", "TMPDIR"];
+    [("SQLITE_TMPDIR", paths.data.as_path(), unless)].into_iter()
 }
 
 /// The token when neither `--token` nor `config.json` names one.
@@ -79,14 +96,38 @@ pub struct InstanceFlags {
     pub network: Option<String>,
 }
 
-/// A command-line suffix selecting a nondefault token.
-pub fn token_option(token: &str) -> String {
-    if token == DEFAULT_TOKEN {
-        String::new()
-    } else {
-        format!(" --token {token}")
+/// The words that give `flag` the value `name` on a command line: two, or `--flag=name` in one for
+/// a name that begins with a dash, which as a word of its own would be read as another flag. Every
+/// command line that is run or printed is made with it, and both spellings are read.
+pub fn flag_words(flag: &str, name: &str) -> Vec<String> {
+    match name.starts_with('-') {
+        true => vec![format!("{flag}={name}")],
+        false => vec![flag.to_owned(), name.to_owned()],
     }
 }
+
+/// [`flag_words`] as the text of a printed command.
+pub fn flag_option(flag: &str, name: &str) -> String {
+    flag_words(flag, name).join(" ")
+}
+
+/// The suffix of a printed command that selects `token`. The default token is named too:
+/// `config.json` may name another one for the command without it.
+pub fn token_option(token: &str) -> String {
+    format!(" {}", flag_option("--token", token))
+}
+
+/// The suffix of a printed command that selects an instance by its `token` and `network`.
+pub fn instance_options(token: &str, network: &str) -> String {
+    format!(
+        "{} {}",
+        token_option(token),
+        flag_option("--network", network)
+    )
+}
+
+/// The token and the network that a `config.json` names, each when it does.
+pub type Named = (Option<String>, Option<String>);
 
 /// The places `config.json` is read from, in order, for `token` and `network` as the flags give
 /// them, with `env` giving the environment, `home` the home directory and `cwd` the working one.
@@ -124,17 +165,15 @@ pub fn resolve(
     cwd: &Path,
 ) -> Result<Instance, InstanceError> {
     refuse_old_path_variables(env)?;
-    let first = flags.token.as_deref().unwrap_or(DEFAULT_TOKEN);
-    let candidates = config_paths(first, flags.network.as_deref(), env, home, cwd);
-    let (token, network) = read_config(&candidates)?;
+    let given = (flags.token.as_deref(), flags.network.as_deref());
+    check_flags(given)?;
+    let ((token, network), config) = config_names(given, env, home, cwd)?;
     let token = flags.token.clone().or(token);
     let token = token.unwrap_or_else(|| DEFAULT_TOKEN.to_owned());
     let network = flags.network.clone().or(network);
     let network = network
         .or_else(|| discover_network(&token, env, home, cwd))
-        .ok_or_else(|| InstanceError::MissingNetwork {
-            config: config_read(&candidates),
-        })?;
+        .ok_or(InstanceError::MissingNetwork { config })?;
     check_name("token", &token)?;
     check_name("network", &network)?;
     let paths = resolve_paths(&token, &network, env, home, cwd);
@@ -153,6 +192,15 @@ fn refuse_old_path_variables(env: &dyn Fn(&str) -> Option<String>) -> Result<(),
     heartwood_kernel::config::check_names(set.map(String::as_str)).map_err(InstanceError::OldName)
 }
 
+/// [`check_name`] on the `token` and the `network` that flags give, before any path is made of them.
+pub fn check_flags((token, network): (Option<&str>, Option<&str>)) -> Result<(), InstanceError> {
+    let given = [("token", token), ("network", network)];
+    let mut given = given
+        .into_iter()
+        .filter_map(|(what, name)| Some((what, name?)));
+    given.try_for_each(|(what, name)| check_name(what, name))
+}
+
 /// Refuse a token or network name (`what`) that is empty or holds anything but letters, digits,
 /// `-` and `_`: a name becomes part of the instance's directories and file names. `relay run` and
 /// `forger run` check theirs with it too.
@@ -163,6 +211,27 @@ pub fn check_name(what: &'static str, value: &str) -> Result<(), InstanceError> 
         return Err(InstanceError::InvalidName { what, value });
     }
     Ok(())
+}
+
+/// The token and the network that `config.json` names where the flags `(token, network)` leave one
+/// out, and the file read ([`config_read`]). With the network alone given, a file that names no
+/// token leaves it to the one read without that flag.
+pub fn config_names(
+    (token, network): (Option<&str>, Option<&str>),
+    env: &dyn Fn(&str) -> Option<String>,
+    home: &Path,
+    cwd: &Path,
+) -> Result<(Named, PathBuf), InstanceError> {
+    let first = token.unwrap_or(DEFAULT_TOKEN);
+    let candidates = config_paths(first, network, env, home, cwd);
+    if token.is_some() && network.is_some() {
+        return Ok(((None, None), config_read(&candidates)));
+    }
+    let (mut named, named_network) = read_config(&candidates)?;
+    if token.is_none() && network.is_some() && named.is_none() {
+        named = read_config(&config_paths(first, None, env, home, cwd))?.0;
+    }
+    Ok(((named, named_network), config_read(&candidates)))
 }
 
 /// The `config.json` of `candidates` that [`read_config`] reads: the first that exists, else the
@@ -186,7 +255,7 @@ pub fn read_config(
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             read => read.map_err(|e| invalid(e.to_string()))?,
         };
-        let value: Value = serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;
+        let value = heartwood_crypto::utils::json::parse(&text).map_err(invalid)?;
         if !value.is_object() {
             return Err(invalid("not a JSON object".into()));
         }

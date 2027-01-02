@@ -7,25 +7,38 @@
 //! readiness (499 "App is not ready" before the blockchain starts). Before the handler: every
 //! public route tries to accept the caller as a peer at its headers' port or the node's. Then the
 //! handler, and before the response: the ban of a refusal below 499 (a 404 as "Not a websocket
-//! connection") and `connection: close` on a refusal to a caller that is not the forger.
+//! connection"; an error of the node itself, a 500, bans nobody) and `connection: close` on a
+//! refusal to a caller that is not the forger.
+//!
+//! A request that may have come while the node kept its socket waiting is held back at the rate
+//! limit until there is room, for as long as that wait took, and refused only after.
 //!
 //! A request whose body the route's codec cannot decode is also a transport violation of its
 //! caller (no honest client sends one); the forger's addresses are never recorded.
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use heartwood_kernel::Clock;
 use heartwood_p2p_wire::RouteId;
 use heartwood_p2p_wire::limits::BlockParams;
-use tokio::time::Instant;
+use heartwood_p2p_wire::nes::{Kind, Message};
+use tokio::sync::OwnedMutexGuard;
+use tokio::time::{Instant, sleep};
 
 use super::ServerOptions;
 use super::await_block::await_block;
 use super::ban_hammer::BanHammer;
+use super::listener::HEAD;
 use super::rate_limit::InboundLimiter;
-use super::seams::{RouteHandlers, ServerRefusal, ServerRequest, SessionId, SocketClosed};
-use super::validation::{VersionGate, check_derived_size, check_request, check_size};
+use super::seams::{
+    PoolAnswer, PoolNote, RouteHandlers, ServerRefusal, ServerRequest, SessionId, SocketClosed,
+};
+use super::session::route_of;
+use super::validation::{
+    VersionGate, check_derived_size, check_request, check_size, longest_payload,
+};
 use crate::node_services::{AwaitRecord, NodeServices, PeerSide};
 use crate::scoring::{Offence, Source, Violation};
 
@@ -37,6 +50,8 @@ pub struct Answer {
     /// `connection: close`: a refusal to a caller that is not the forger. Over nes it only
     /// changes the text the refusal carries on (see [`super::session::reply`]).
     pub close: bool,
+    /// What the pool did with the request, when it asked the pool for work.
+    pub pool: Option<PoolAnswer>,
 }
 
 /// What the plugin chain is made of.
@@ -54,6 +69,14 @@ pub struct PluginParts {
     /// The wall clock of the bans.
     pub clock: Arc<dyn Clock>,
 }
+
+/// The pace of a request that may have come while the node kept its socket waiting: until then it is
+/// held back while it is over the rate limit, not refused, and with it the reading of the socket. So
+/// what came in a longer time and is read at once is held to the limit and not punished.
+pub(super) type Pace = (Instant, OwnedMutexGuard<()>);
+
+/// How often a request held back asks the limit again.
+const PACE: Duration = Duration::from_secs(1);
 
 /// The plugin chain around the handlers.
 pub struct Plugins {
@@ -95,9 +118,51 @@ impl Plugins {
         session: SessionId,
         closed: SocketClosed,
     ) -> Answer {
+        (self.answer(route, (payload, 0), ip, session, closed, None)).await
+    }
+
+    /// The longest message that may begin with `head`: its frame and the payload its route takes.
+    /// `None` while `head` does not show the route; no limit for a message that names none, which
+    /// is judged when it is whole.
+    pub(super) fn longest_message(&self, head: &[u8]) -> Option<u64> {
+        let Ok(message) = Message::parse(head) else {
+            return (head.len() >= HEAD).then_some(u64::MAX);
+        };
+        let route = match message.kind {
+            Kind::Request => route_of(&message.path).ok().flatten(),
+            _ => None,
+        };
+        let Some(route) = route else {
+            return Some(u64::MAX);
+        };
+        let largest = BlockParams::largest(self.parts.node.chain().milestones());
+        let limit = longest_payload(route, &largest, self.parts.options.post_limit());
+        let frame = head.len().saturating_sub(message.payload.len());
+        Some(frame.saturating_add(limit) as u64)
+    }
+
+    /// The node kept a request of `session` from `ip` waiting: its close bans nobody for having made
+    /// none.
+    pub(super) fn request_waited(&self, ip: IpAddr, session: SessionId) {
+        self.parts.ban_hammer.established(ip, session);
+    }
+
+    /// [`Plugins::handle`] of a payload of which so many bytes were not read: none, but for one over
+    /// its route's limit; `pace` when the node kept its socket waiting.
+    pub(super) async fn answer(
+        &self,
+        route: Option<RouteId>,
+        payload: (Vec<u8>, usize),
+        ip: IpAddr,
+        session: SessionId,
+        closed: SocketClosed,
+        pace: Option<Pace>,
+    ) -> Answer {
         let from_forger = self.is_forger(ip);
+        let pool = PoolNote::default();
+        let note = pool.clone();
         let result = match route {
-            Some(route) => (self.chain(route, payload, ip, session, from_forger, closed)).await,
+            Some(route) => (self.chain(route, payload, ip, session, closed, (note, pace))).await,
             None => Err(ServerRefusal::new(404, "Not Found")),
         };
         if let Err(refusal) = &result
@@ -124,34 +189,49 @@ impl Plugins {
                 bans.offend(&source, offence, reason, now);
             }
         }
+        if (result.as_ref()).is_err_and(|refusal| refusal.status >= 500) {
+            // An error of this node is no fault of the caller: the socket's close bans nobody.
+            self.parts.ban_hammer.refused(session);
+        }
         let close = !from_forger && result.is_err();
-        Answer { result, close }
+        let pool = pool.get();
+        Answer {
+            result,
+            close,
+            pool,
+        }
     }
 
     async fn chain(
         &self,
         route: RouteId,
-        payload: Vec<u8>,
+        (payload, missing): (Vec<u8>, usize),
         ip: IpAddr,
         session: SessionId,
-        from_forger: bool,
         closed: SocketClosed,
+        (pool, pace): (PoolNote, Option<Pace>),
     ) -> Result<Vec<u8>, ServerRefusal> {
+        let from_forger = self.is_forger(ip);
         let parts = &self.parts;
         let public = !route.is_internal();
         if !public && !from_forger {
             return Err(ServerRefusal::new(403, "IP unauthorised on internal route"));
         }
-        if !from_forger && !self.limiter.consume(ip, route, Instant::now()) {
-            return Err(ServerRefusal::new(429, "Rate limit exceeded"));
+        while !from_forger && !self.limiter.consume(ip, route, Instant::now()) {
+            if (pace.as_ref()).is_none_or(|(until, _)| Instant::now() >= *until) {
+                return Err(ServerRefusal::new(429, "Rate limit exceeded"));
+            }
+            sleep(PACE).await;
         }
+        drop(pace);
         // The payload's limits first: the route's, then the one the block parameters give
         // postBlock and postTransactions (the largest over every milestone, so the tip does not
         // change it). A payload over either is refused at once, and not held through the wait for
         // the block.
-        check_size(route, payload.len())?;
+        let length = payload.len().saturating_add(missing);
+        check_size(route, length)?;
         let largest = BlockParams::largest(parts.node.chain().milestones());
-        check_derived_size(route, payload.len(), &largest, parts.options.post_limit())?;
+        check_derived_size(route, length, &largest, parts.options.post_limit())?;
         if public {
             let tip = || parts.node.chain().last_block().height();
             let (tip_before, at_ms) = (tip(), parts.clock.now_ms());
@@ -199,6 +279,7 @@ impl Plugins {
             session,
             from_forger,
             node_id: parts.ban_hammer.node_of(session),
+            pool,
         };
         parts.handlers.handle(route, request).await
     }

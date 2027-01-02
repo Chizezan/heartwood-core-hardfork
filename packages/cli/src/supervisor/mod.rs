@@ -5,7 +5,8 @@
 //!   ([`state`]) at every change: `launching` before each start of the node, `online` once it
 //!   runs, `stopping`, then `stopped`, or `errored`.
 //! - It runs the node with an explicit argv and its own environment (the caller's, with the
-//!   instance's five `HEARTWOOD_PATH_*`, from which it also takes the instance's directories), its
+//!   instance's five `HEARTWOOD_PATH_*`, from which it also takes the instance's directories, and
+//!   the variables of `start_vars` that the caller has not set), its
 //!   output captured to the `-out.log` and `-error.log` files ([`logs`]); its own lines go to
 //!   `-out.log` with the prefix `supervisor:`.
 //! - A node that exits without a stop request is restarted at once. A run under 1 s is unstable
@@ -40,7 +41,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use heartwood_kernel::paths::resolve_paths;
+use heartwood_kernel::paths::{Paths, resolve_paths};
 use heartwood_kernel::{Clock, SystemClock};
 use nix::fcntl::{OFlag, openat, renameat};
 use nix::spawn::{PosixSpawnAttr, PosixSpawnFileActions, PosixSpawnFlags, posix_spawnp};
@@ -55,6 +56,7 @@ use self::restart::{AfterExit, Restarts};
 use self::signals::KILL_AFTER;
 use self::state::SupervisorState;
 use crate::errors::ProcessError;
+use crate::instance::{flag_words, start_vars};
 use crate::instance_index;
 use crate::seams::{Instance, Role, SupervisedStatus};
 
@@ -97,9 +99,17 @@ impl SuperviseArgs {
     /// `supervise --role <role> --token <token> --network <network> [--daemon] -- <argv>`.
     pub fn command_line(instance: &Instance, argv: &[OsString], daemon: bool) -> Vec<OsString> {
         let role = instance.role.name();
-        let flags = ["--role", role, "--token", &instance.token];
-        let mut args: Vec<OsString> = ["supervise"].iter().chain(&flags).map(Into::into).collect();
-        args.extend(["--network".into(), instance.network.clone().into()]);
+        let mut args: Vec<OsString> = ["supervise", "--role", role].map(Into::into).into();
+        args.extend(
+            flag_words("--token", &instance.token)
+                .into_iter()
+                .map(Into::into),
+        );
+        args.extend(
+            flag_words("--network", &instance.network)
+                .into_iter()
+                .map(Into::into),
+        );
         args.extend(daemon.then(|| "--daemon".into()));
         args.push("--".into());
         args.extend(argv.iter().cloned());
@@ -155,7 +165,7 @@ fn serve(instance: Instance, argv: Vec<OsString>, daemon: bool) -> ! {
             supervisor.run()
         }
         Err(e) => {
-            eprintln!("supervisor: {e}");
+            crate::errln!("supervisor: {e}");
             1
         }
     };
@@ -530,7 +540,9 @@ impl Supervisor {
             message,
         };
         self.line(&format!("starting {}", self.state.argv.join(" ")));
-        let (node, out, err) = match spawn(&self.state.argv, self.own_group) {
+        // Before the node runs: what it writes at once is then written since its start.
+        let started_at_ms = SystemClock.now_ms();
+        let (node, out, err) = match spawn(&self.state.argv, &self.instance.paths, self.own_group) {
             Ok(spawned) => spawned,
             // The first start's failure is told to its caller; a later one is tried again.
             Err(e) if self.state.started_at_ms.is_some() => return Ok(self.failed_start(&e)),
@@ -546,7 +558,7 @@ impl Supervisor {
             let _ = exits.send(Instant::now());
         });
         let pumps = [pump(out, &self.out), pump(err, &self.err)];
-        self.state.started_at_ms = Some(SystemClock.now_ms());
+        self.state.started_at_ms = Some(started_at_ms);
         let pid = node.as_raw().unsigned_abs();
         self.set(SupervisedStatus::Online, Some(pid));
         let (mut interrupted, mut killed) = (None::<Instant>, false);
@@ -694,9 +706,11 @@ fn version_of(program: &str) -> Option<String> {
 /// SIGHUP, SIGINT, SIGQUIT, SIGPIPE and SIGTERM at their defaults, whatever the supervisor (which
 /// blocks some of them) and its caller (a shell may ignore SIGINT, a job runner SIGCHLD) had: a
 /// process that inherits an ignored SIGCHLD cannot wait for its children, as the kernel removes
-/// them by itself.
+/// them by itself. Its environment is the supervisor's, with the variables of [`start_vars`] for
+/// `paths` that the supervisor's leaves open.
 fn spawn(
     argv: &[String],
+    paths: &Paths,
     own_group: bool,
 ) -> Result<(Pid, PipeReader, PipeReader), Box<dyn Error>> {
     let (out, out_writer) = std::io::pipe()?;
@@ -734,7 +748,11 @@ fn spawn(
     let pair = |(key, value): (OsString, OsString)| {
         CString::new([key.as_bytes(), b"=", value.as_bytes()].concat())
     };
-    let env: Vec<CString> = std::env::vars_os().map(pair).collect::<Result<_, _>>()?;
+    let open = |names: &[&str]| names.iter().all(|name| std::env::var_os(name).is_none());
+    let own = start_vars(paths).filter(|(.., unless)| open(unless));
+    let own = own.map(|(name, value, _)| (name.into(), value.into()));
+    let env = std::env::vars_os().chain(own).map(pair);
+    let env: Vec<CString> = env.collect::<Result<_, _>>()?;
     let program = args.first().ok_or("no command line")?;
     let node = posix_spawnp(program, &actions, &attributes, &args, &env)?;
     Ok((node, out, err))

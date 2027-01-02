@@ -41,11 +41,13 @@ pub const MAX_BRANCH_DEPTH: u32 = 5_000;
 /// The receipt flags kept, for the newest blocks; the lowest heights are dropped first.
 pub const RECEIPT_FLAGS_KEPT: usize = 4_096;
 
-/// How long a candidate that failed is not chosen again (unless its peer names another tip).
+/// How long a candidate that failed is not chosen again (unless its peer names another tip, or
+/// another peer names it and the failure was the first one's).
 pub const ABANDON_FOR: Duration = Duration::from_secs(600);
 
 /// A peer whose branch did not hold the tip it named is left alone for this many times the time
-/// the branch took.
+/// the branch took after its last page judged valid (the time before counts once, and so does all
+/// of it when the node could not judge a block yet).
 pub const ASIDE_TIMES: u32 = 10;
 
 /// The longest a peer is left alone so.
@@ -54,8 +56,9 @@ pub const ASIDE_MOST: Duration = Duration::from_secs(3_600);
 /// The peers left alone that are remembered, at most; the one whose time ends first is forgotten.
 pub const ASIDE_KEPT: usize = 1_024;
 
-/// The failed candidates remembered, at most; the oldest is forgotten first.
-pub const ABANDONED_KEPT: usize = 64;
+/// The failed candidates remembered, at most; the oldest is forgotten first. Each peer that fails
+/// to serve a tip counts as one, and a node holds a thousand peers.
+pub const ABANDONED_KEPT: usize = 1_024;
 
 /// The first wait before a candidate whose branch the node could not judge yet
 /// ([`SwitchOutcome::NotYet`] with no slot) is fetched again; it doubles with each such answer in
@@ -292,8 +295,9 @@ pub enum SwitchOutcome {
     /// A block of the page could not be judged yet on the isolated copy: its slot has not started
     /// by the node's clock ([`Verdict::Later`]), the node could not judge it
     /// ([`Verdict::NotJudged`]) or it holds for an activation ([`Verdict::HeldForActivation`]).
-    /// Nothing live changed and nothing is held against the branch or its peer: the candidate
-    /// ends for now and may be offered again, from the slot's start when there is one.
+    /// Nothing live changed and no refusal is held against the branch or its peer: the candidate
+    /// ends for now and may be offered again, from the slot's start when there is one. The time it
+    /// took counts once in how long the follower leaves the peer alone.
     NotYet {
         /// Why the block was not judged.
         verdict: Verdict,

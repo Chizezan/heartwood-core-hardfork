@@ -20,8 +20,9 @@
 //! - `status` gives the process table row: ID, Name, Version, Status, Uptime, Restarts, CPU, RAM.
 //!   The version and restarts come from the supervisor's state while it holds its lock, or from an `errored`
 //!   record when no node has taken over. A node running independently (`online (unsupervised)`
-//!   or `online (systemd)`) reports the installed binary's version when its launch path and start
-//!   time identify that binary, and `unknown` otherwise. `stop`, `restart` and `kill` refuse a
+//!   or `online (systemd)`) reports the installed binary's version when its launch path and the file
+//!   it has open, or else the time of its pid file, identify that binary, `older` when they show an
+//!   earlier one, and `unknown` otherwise. `stop`, `restart` and `kill` refuse a
 //!   service-managed node and name the manager's command.
 //! - `log` prints the last lines of the output capture (15 by default), of the error capture or
 //!   of the node's own log file, and follows it when asked; a file that does not exist is said to
@@ -33,11 +34,13 @@
 //! which may not hold its lock yet ([`kill`]). `kill` refuses a node a service manager runs, as
 //! `stop` does: the manager would start it again.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,7 +48,8 @@ use heartwood_kernel::{Clock, SystemClock};
 use nix::sys::signal::Signal;
 
 use crate::errors::ProcessError;
-use crate::instance::{path_vars, token_option};
+use crate::instance::{flag_option, flag_words, instance_options, path_vars, token_option};
+use crate::output::written;
 use crate::process_table;
 use crate::seams::{Env, Instance, ProcessOps, Role, StatusRow, SupervisedStatus};
 use crate::supervisor::manager::ManagerRecord;
@@ -54,7 +58,8 @@ use crate::supervisor::signals::{
     KILL_AFTER, held_pid, is_locked, leads_group, leads_session, send, send_group, signal_if_locked,
 };
 use crate::supervisor::state::SupervisorState;
-use crate::supervisor::{SuperviseArgs, VERSION, at, run_dir};
+use crate::supervisor::{RunDir, SuperviseArgs, VERSION, at, run_dir, write_json};
+use crate::systemctl::RESTARTS_GIVEN_UP;
 
 /// The lines `log` prints by default.
 pub const LOG_LINES: usize = 15;
@@ -65,6 +70,9 @@ const START_WAIT: Duration = Duration::from_secs(10);
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 /// How often the commands look at a lock, a process or a file.
 const POLL: Duration = Duration::from_millis(50);
+/// The count of restarts in the record of each supervisor, by its pid, when this command first
+/// looked at it ([`given_up`]).
+static RESTARTS_SEEN: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
 /// How often `log` looks for new lines when following.
 const FOLLOW: Duration = Duration::from_millis(250);
 
@@ -97,8 +105,8 @@ impl RunningForger {
     /// The scoped command to stop this instance's forger.
     pub fn stop_command(instance: &Instance) -> String {
         format!(
-            "heartwood forger stop --network {}{}",
-            instance.network,
+            "heartwood forger stop {}{}",
+            flag_option("--network", &instance.network),
             token_option(&instance.token),
         )
     }
@@ -127,6 +135,33 @@ impl RunningForger {
     }
 }
 
+/// The roles of `instance` started by hand (in the foreground or under the built-in supervisor)
+/// that hold a lock a node of its role needs: the role itself, those it also locks
+/// ([`Role::also_locks`]) and those that hold one of these ([`Role::held_by`]). A role whose lock such
+/// a holder has does not run itself, and one its own service manager runs is left out.
+pub fn started_by_hand(instance: &Instance) -> Result<Vec<Instance>, ProcessError> {
+    let of = |role: Role| Instance {
+        role,
+        ..instance.clone()
+    };
+    let needed = |role: Role| instance.role == role || instance.role.also_locks().contains(&role);
+    let mut found = Vec::new();
+    for role in Role::ALL {
+        let holders = role.held_by();
+        if !needed(role) && !role.also_locks().iter().any(|held| needed(*held)) {
+            continue;
+        }
+        let node = of(role);
+        let inside = |holder: &Role| is_locked(&of(*holder).lock_path()).unwrap_or(false);
+        let runs = is_locked(&node.lock_path())? && !holders.iter().any(inside);
+        let managed = || ManagerRecord::read(&node.manager_path()).ok().flatten();
+        if is_locked(&node.supervisor_lock_path())? || runs && managed().is_none() {
+            found.push(node);
+        }
+    }
+    Ok(found)
+}
+
 /// Start `instance` under a supervisor, running `argv` (the node's command line, the program
 /// first) with `env`; as a daemon, or in the foreground until it stops.
 pub fn start(
@@ -152,14 +187,21 @@ pub fn start(
     let program = argv.first().ok_or_else(|| failed("no argv".into()))?;
     let args = SuperviseArgs::command_line(instance, argv, daemon);
     let env: Env = env.iter().cloned().chain(path_env(instance)).collect();
+    // A state file left by an earlier supervisor may name a pid the system has since reused.
+    let earlier = SupervisorState::read(&instance.state_path()).ok().flatten();
     if !daemon {
         let exit = foreground(program, &args, &env).map_err(|e| failed(e.to_string()))?;
         return match exit {
             Some(exit) if exit.success() => Ok(()),
             Some(exit) => Err(failed(format!("the supervisor exited: {exit}"))),
             // This command ignores SIGCHLD, so its supervisor's end cannot be asked for: the
-            // supervisor's record says whether it stopped or gave up.
-            None => match SupervisorState::read(&instance.state_path()).ok().flatten() {
+            // supervisor's record says whether it stopped or gave up. One it has not written since
+            // the start is an earlier supervisor's.
+            None => match SupervisorState::read(&instance.state_path())
+                .ok()
+                .flatten()
+                .filter(|state| Some(state) != earlier.as_ref())
+            {
                 Some(state) if state.status == SupervisedStatus::Stopped => Ok(()),
                 state => {
                     let status = state.map_or("nothing", |s| s.status.name());
@@ -170,8 +212,6 @@ pub fn start(
             },
         };
     }
-    // A state file left by an earlier supervisor may name a pid the system has since reused.
-    let earlier = SupervisorState::read(&instance.state_path()).ok().flatten();
     let (pid, mut pipe) = spawn_daemon(program, &args, &env).map_err(|e| failed(e.to_string()))?;
     let id = pid.as_raw().unsigned_abs();
     let lock = instance.supervisor_lock_path();
@@ -283,7 +323,8 @@ fn foreground(
 /// Spawn the daemon supervisor `program args` with the caller's environment and `env`, its input
 /// and output `/dev/null` and its standard error a pipe (so that `start` can say why one that fails
 /// to start did; it then points it at `/dev/null`), with SIGHUP, SIGINT and SIGTERM blocked from
-/// its first instruction, which std's spawn would unblock: a Ctrl-C sent to the caller's process
+/// its first instruction (std's spawn would leave it the mask of its caller, which blocks them only
+/// while a restart holds them): a Ctrl-C sent to the caller's process
 /// group before the supervisor leaves it then waits, and the supervisor drops it
 /// ([`SuperviseArgs::run`]). SIGCHLD, SIGHUP, SIGINT, SIGPIPE and SIGTERM start at their defaults,
 /// whatever its caller had: a supervisor that inherits an ignored SIGCHLD (from a job runner that
@@ -391,6 +432,60 @@ pub fn stop_if_running(instance: &Instance) -> Result<Stopped, ProcessError> {
     match stop(instance) {
         Err(ProcessError::NotRunning { .. }) => Ok(Stopped::Already),
         done => done.map(|()| Stopped::Now),
+    }
+}
+
+/// Mark, beside the locks of `instance` (`<role>.stop.json`), that a person asks for its stop
+/// (`<role> stop`, `stop all`): a run that has begun (`restart all`, `start all`, `update`) then
+/// leaves the role stopped ([`StopMarks`]). The mark is made before the stop looks whether the role
+/// runs: a run that starts the role beside it finds the mark, or the stop finds the role running.
+/// The stops a run makes itself, those of an undone update included, make none. With no run
+/// directory nothing of the instance ever ran, and nothing is made.
+pub fn mark_stop(instance: &Instance) -> Result<(), ProcessError> {
+    let path = stop_mark_path(instance);
+    let Some(dir) = RunDir::beside_if_there(&path)? else {
+        return Ok(());
+    };
+    // Told from any other mark by the process that makes it and the time.
+    let mark = serde_json::json!({ "pid": std::process::id(), "at": SystemClock.now_ms() });
+    write_json(&dir, &path, &mark, 0o666)
+}
+
+fn stop_mark_path(instance: &Instance) -> PathBuf {
+    let run = instance.run_dir();
+    run.join(format!("{}.stop.json", instance.role))
+}
+
+/// The text of the stop mark of `instance`; `None` when there is none. One that cannot be read
+/// gives its error, which is no mark read before.
+fn stop_mark(instance: &Instance) -> Option<String> {
+    let path = stop_mark_path(instance);
+    match RunDir::beside_if_there(&path) {
+        Ok(dir) => match dir?.read(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            read => Some(read.unwrap_or_else(|e| e.to_string())),
+        },
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// The stop marks ([`mark_stop`]) of a run's roles as the run found them when it began. A mark
+/// only counts when it is another one than then, so one left by an earlier stop holds back no
+/// later run; the start of one role reads none.
+#[derive(Debug, Clone, Default)]
+pub struct StopMarks(BTreeMap<String, Option<String>>);
+
+impl StopMarks {
+    /// The marks of `instances` now.
+    pub fn read(instances: &[Instance]) -> StopMarks {
+        let marks = instances.iter().map(|i| (i.name(), stop_mark(i)));
+        StopMarks(marks.collect())
+    }
+
+    /// Whether a person has asked for the stop of `instance` since these marks were read.
+    pub fn asked_since(&self, instance: &Instance) -> bool {
+        let then = self.0.get(&instance.name());
+        then.is_some_and(|then| *then != stop_mark(instance))
     }
 }
 
@@ -575,12 +670,22 @@ pub fn confirm_start(instance: &Instance) -> Result<StatusRow, ProcessError> {
 
 /// The failed start of `instance` when its supervisor has given up on it since: the supervisor has
 /// ended (its lock is free), its record says `errored`, and no node holds the role's lock. The
-/// error is the one [`confirm_start`] gives for a supervisor that gave up at the start. `None`
-/// otherwise, also for a role that a service manager or a hand runs, or that was stopped.
+/// error is the one [`confirm_start`] gives for a supervisor that gave up at the start. Also when
+/// its supervisor runs and has started its node again three times, as for a
+/// unit, since this command first looked at it: a node that ends after its first second, on which
+/// a supervisor never gives up. `None` otherwise, also for a role that a service manager or a hand
+/// runs, or that was stopped.
 pub fn given_up(instance: &Instance) -> Option<ProcessError> {
     let state = SupervisorState::read(&instance.state_path())
         .ok()
         .flatten()?;
+    if is_locked(&instance.supervisor_lock_path()).is_ok_and(|held| held) {
+        let (supervisor, restarts) = (state.supervisor_pid, state.restarts);
+        let mut seen = RESTARTS_SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let again = restarts.saturating_sub(*seen.entry(supervisor).or_insert(restarts));
+        let failing = again >= RESTARTS_GIVEN_UP;
+        return failing.then(|| exited_at_start(instance, Some(state), false));
+    }
     let free = |lock: &Path| is_locked(lock).is_ok_and(|held| !held);
     let gone = free(&instance.supervisor_lock_path()) && free(&instance.lock_path());
     (gone && state.status == SupervisedStatus::Errored)
@@ -645,7 +750,9 @@ fn exited_at_start(
     let why = last.lines().map(str::trim).rfind(|line| !line.is_empty());
     let why = why.map_or_else(String::new, |line| format!("{line}: "));
     let role = instance.role;
-    let reason = format!("it exited at its start{exit}: {why}see `heartwood {role} log --error`");
+    let options = instance_options(&instance.token, &instance.network);
+    let reason =
+        format!("it exited at its start{exit}: {why}see `heartwood {role} log --error{options}`");
     ProcessError::Refused {
         name: instance.name(),
         reason,
@@ -693,7 +800,7 @@ pub fn status(instance: &Instance) -> Result<StatusRow, ProcessError> {
         .or_else(|| age.filter(|_| !supervised));
     let version = recorded
         .map(|s| s.version.as_str())
-        .or_else(|| process_table::running_version(running?, age?, now))
+        .or_else(|| process_table::running_version(running?, &instance.pid_path(), age?, now))
         .or_else(|| (status == SupervisedStatus::Stopped && state.is_none()).then_some(VERSION))
         .unwrap_or("unknown");
     Ok(StatusRow {
@@ -723,6 +830,7 @@ pub(crate) fn managed_by(instance: &Instance) -> Result<Option<ManagerRecord>, P
 /// (`stop` or `restart`): the manager would start a stopped node again.
 fn refuse_managed(instance: &Instance, verb: &str) -> Result<(), ProcessError> {
     refuse_managed_with(instance, |unit| {
+        let unit = crate::service::unit_words(unit).join(" ");
         format!("`systemctl --user {verb} {unit}` (`systemctl {verb} {unit}` for a system unit)")
     })
 }
@@ -784,13 +892,15 @@ pub fn log_file(
         instance.name()
     );
     let text = String::from_utf8_lossy(&text);
-    at(path, writeln!(out, "{header}\n{}", text.trim()))?;
-    if !follow {
-        return Ok(());
-    }
-    loop {
+    let mut shown = written(writeln!(out, "{header}\n{}", text.trim()));
+    while follow && shown.is_ok() {
         thread::sleep(FOLLOW);
-        follow_once(&mut file, path, &mut offset, &mut out)?;
+        shown = follow_once(&mut file, path, &mut offset, &mut out);
+    }
+    match shown {
+        // The reader is gone (`| head`): a quiet end, as `tail`'s.
+        Err(ProcessError::Output(error)) if error.closed => Ok(()),
+        shown => shown,
     }
 }
 
@@ -813,17 +923,30 @@ pub fn follow_once(
     // Keep the old file open until the comparison, so its inode cannot be reused.
     if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
         at(path, file.seek(SeekFrom::Start(*offset)))?;
-        at(path, std::io::copy(file, out))?;
+        copy(file, path, out)?;
         *offset = 0;
     } else if after.len() < *offset {
         *offset = 0;
     }
     at(path, next.seek(SeekFrom::Start(*offset)))?;
     let rest = after.len().saturating_sub(*offset);
-    at(path, std::io::copy(&mut (&mut next).take(rest), out))?;
+    copy(&mut (&mut next).take(rest), path, out)?;
     *offset = at(path, next.stream_position())?;
     *file = next;
     Ok(())
+}
+
+/// Copy what is left of `from`, the log at `path`, to `out`: an error of the log names its file, one
+/// of the output the output.
+fn copy(from: &mut impl Read, path: &Path, out: &mut dyn Write) -> Result<(), ProcessError> {
+    loop {
+        let mut part = Vec::new();
+        at(path, from.by_ref().take(64 * 1024).read_to_end(&mut part))?;
+        if part.is_empty() {
+            return Ok(());
+        }
+        written(out.write_all(&part))?;
+    }
 }
 
 /// The last `lines` lines of the file at `path` (found in its last `64 KiB × (lines + 1)`), and
@@ -846,6 +969,16 @@ fn tail_file(file: &mut File, path: &Path, lines: usize) -> Result<(Vec<u8>, u64
     Ok((text.get(from..).unwrap_or_default().to_vec(), len))
 }
 
+/// The words that run `instance`'s node, after the program: `<role> run --token <token> --network
+/// <network>`, each name as [`flag_words`] gives it.
+pub fn run_words(instance: &Instance) -> impl Iterator<Item = String> {
+    [instance.role.name(), "run"]
+        .map(str::to_owned)
+        .into_iter()
+        .chain(flag_words("--token", &instance.token))
+        .chain(flag_words("--network", &instance.network))
+}
+
 /// The process operations over the role commands, running `binary` as the supervisor and the node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Supervisors {
@@ -857,17 +990,8 @@ impl Supervisors {
     /// The node's command line: `<binary> <role> run --token <token> --network <network>`, then
     /// the `extra` arguments.
     pub fn node_argv_with(&self, instance: &Instance, extra: &[OsString]) -> Vec<OsString> {
-        let role = instance.role.name();
-        let args = [
-            role,
-            "run",
-            "--token",
-            &instance.token,
-            "--network",
-            &instance.network,
-        ];
         let mut argv = vec![self.binary.clone().into_os_string()];
-        argv.extend(args.map(OsString::from));
+        argv.extend(run_words(instance).map(OsString::from));
         argv.extend(extra.iter().cloned());
         argv
     }

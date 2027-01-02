@@ -184,6 +184,24 @@ fn a_second_claim_for_the_same_holder_is_refused() {
     assert_eq!(f.pool.size(), 1);
 }
 
+/// The pool's own policy is no verdict on the bytes: a claim refused beside a pending one is taken
+/// at the same tip once that one has left.
+#[test]
+fn a_claim_refused_beside_a_pending_one_is_taken_when_that_one_has_left() {
+    let mut f = fixture("claim-again");
+    let first = honest(&f);
+    post(&mut f.pool, &mut f.world, &first).expect("a claim");
+    let other = Actor::new();
+    f.world.fund(other.address, 300 * ONE_ROOT);
+    let second = claim(&f.world, &other, &f.holder, 2, EXPIRY, &f.holder.secret);
+    let refused = post(&mut f.pool, &mut f.world, &second);
+    assert_eq!(reason(&refused), Some("claim_pending"));
+    f.pool
+        .remove_forged(&[first.id()], &mut f.world.pool_ctx())
+        .expect("the first leaves");
+    post(&mut f.pool, &mut f.world, &second).expect("no other claim is pending");
+}
+
 #[test]
 fn a_stale_claim_is_refused_as_stale_before_its_authorization_is_looked_at() {
     let mut f = fixture("claim-stale");

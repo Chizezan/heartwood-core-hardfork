@@ -2,8 +2,8 @@
 //! the symptoms of a wrong clock in the logs.
 
 use crate::doctor::registry::CheckInput;
-use crate::doctor::report::{Basis, Fact, Finding, Status};
-use crate::doctor::seams::WindowStart;
+use crate::doctor::report::{Basis, Fact, Finding, Status, keys};
+use crate::doctor::seams::{Subject, WindowStart};
 
 use crate::doctor::sources::logs::{LineKind, LogEvent, source_of};
 use crate::doctor::sources::patterns::written;
@@ -16,6 +16,8 @@ use super::net::{int, run};
 
 /// The fewest blocks whose receipts give a median.
 const MIN_RECEIPTS: usize = 10;
+/// The blocks a relay judges its clock by: with fewer in its log it could give no warning.
+const JUDGED: u32 = 5;
 
 /// The host's clock is synchronized, and how far chrony says it is off.
 pub fn sync(input: &CheckInput<'_>) -> Vec<Finding> {
@@ -60,8 +62,16 @@ fn median(mut values: Vec<i64>) -> Option<i64> {
 }
 
 /// The median of the time each block reached the relay minus its slot's start. The median, not the
-/// least: a peer can add a few false receipts, but not move the median of a window's blocks.
+/// least: a peer can add a few false receipts, but not move the median of a window's blocks. Comes
+/// with a later release on a node that reads no store for the doctor.
 pub fn vs_chain(input: &CheckInput<'_>) -> Vec<Finding> {
+    if !input.view.reads_store() {
+        return vec![Finding::skipped(
+            input.id(),
+            Subject::Relay,
+            keys::SKIPPED_RELEASE,
+        )];
+    }
     run(input, (Some(Role::Relay), Basis::Log), || {
         let log = input.view.log(Role::Relay)?;
         log.shows(Level::Info)?;
@@ -124,6 +134,7 @@ fn symptoms_of(input: &CheckInput<'_>, role: Role) -> Vec<Finding> {
         let log = input.view.log(role)?;
         log.shows(if relay { Level::Info } else { Level::Warning })?;
         let (mut late, mut far, mut off) = (0_u32, 0_u32, 0_u32);
+        let (mut apart, mut received) = (0_u32, 0_u32);
         for event in &log.events {
             match event.kind {
                 LineKind::DiscardedFutureSlot { .. }
@@ -132,6 +143,8 @@ fn symptoms_of(input: &CheckInput<'_>, role: Role) -> Vec<Finding> {
                 LineKind::WillNotSign { far_slot: true, .. }
                 | LineKind::NotAttesting { far_slot: true } => far += 1,
                 LineKind::RoundOffClock => off += 1,
+                LineKind::ClockApart => apart += 1,
+                LineKind::BlockReceived { .. } => received += 1,
                 _ => {}
             }
         }
@@ -141,14 +154,17 @@ fn symptoms_of(input: &CheckInput<'_>, role: Role) -> Vec<Finding> {
             (0, 1.., _) => (Status::Fail, "round-off", off),
             (0, 0, 3..) => (Status::Fail, word, late),
             (0, 0, 1..) => (Status::Warn, word, late),
+            (0, 0, 0) if apart > 0 => (Status::Warn, "apart", apart),
+            (0, 0, 0) if relay && received < JUDGED => (Status::Unknown, "too-few", received),
             (0, 0, 0) => {
-                let discards = [
+                let relays = [
+                    "ClockApart",
                     "DiscardedFutureSlot",
                     "DiscardedReceivedLate",
                     "DiscardedProcessedLate",
                 ];
                 let kinds: &[&str] = if relay {
-                    &discards
+                    &relays
                 } else {
                     &["RoundOffClock", "NotAttesting"]
                 };
@@ -160,7 +176,8 @@ fn symptoms_of(input: &CheckInput<'_>, role: Role) -> Vec<Finding> {
     })
 }
 
-/// Blocks discarded for their slot, late forging attempts and refusals of a slot far from the clock.
+/// Blocks discarded for their slot, late forging attempts, refusals of a slot far from the clock and
+/// a relay whose peers' blocks come far from the start of their slots.
 pub fn symptoms(input: &CheckInput<'_>) -> Vec<Finding> {
     [Role::Relay, Role::Forger]
         .into_iter()

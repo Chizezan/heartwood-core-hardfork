@@ -18,6 +18,7 @@ use crate::devnet::procfs::tree_resources;
 use crate::devnet::{Consistency, DevnetStatus, Manifest, ManifestNode, NodeSelection};
 use crate::devnet::{NodeStatus, QUORUM, RelayView, Result, Tools};
 use crate::errors::DevnetError;
+use crate::output::written;
 use crate::seams::{ApiBlock, ApiPeer, Env, Instance, Role, StatusRow, SupervisedStatus};
 
 /// The most bytes read from a log's end to find its last lines.
@@ -282,7 +283,7 @@ pub fn follow(
         for source in &mut sources {
             source.read(prefixed, out)?;
         }
-        out.flush().map_err(io(Path::new("the output")))?;
+        written(out.flush())?;
         std::thread::sleep(FOLLOW_POLL);
     }
     Ok(())
@@ -320,7 +321,7 @@ impl Followed {
         while let Some(end) = self.partial.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = self.partial.drain(..=end).collect();
             let line = String::from_utf8_lossy(&line);
-            write!(out, "{label}{line}").map_err(io(Path::new("the output")))?;
+            written(write!(out, "{label}{line}"))?;
         }
         Ok(())
     }
@@ -395,7 +396,7 @@ fn last_lines(
     }
     merged.sort_by(|a, b| a.0.cmp(&b.0));
     for (_, line) in merged {
-        writeln!(out, "{line}").map_err(io(Path::new("the output")))?;
+        written(writeln!(out, "{line}"))?;
     }
     Ok(read)
 }

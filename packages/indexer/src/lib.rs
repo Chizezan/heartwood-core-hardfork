@@ -69,7 +69,7 @@ pub mod sse;
 pub mod terms;
 pub mod writer;
 
-pub use crate::follower::{FromRelay, Health, IndexerObserver, IndexerSink, Ingest};
+pub use crate::follower::{Failure, FromRelay, Health, IndexerObserver, IndexerSink, Ingest};
 pub use crate::writer::{
     Balance, BlockRecord, ChainPin, EVENT_RETENTION, Halt, Index, IndexError, IndexState, RelayTip,
     Shared, Status, Tip, TxRecord,

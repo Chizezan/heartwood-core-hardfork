@@ -553,4 +553,5 @@ pub fn register(
         .expect("signed")
 }
 
+pub mod described;
 pub mod served;

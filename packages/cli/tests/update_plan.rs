@@ -75,6 +75,10 @@ struct Fake {
     gives_up: Option<&'static str>,
     /// The role whose supervisor still starts it again and again after a failed start.
     still_starting: Option<&'static str>,
+    /// The role another hand starts, once the run has made the call named.
+    theirs: Option<(&'static str, &'static str)>,
+    /// The role whose stop a person asks for, once the run has made the call named.
+    asked: Option<(&'static str, &'static str)>,
 }
 
 impl Fake {
@@ -116,6 +120,18 @@ impl Lifecycle for Fake {
             true => Ok(Stopped::Already),
             false => Ok(Stopped::Now),
         }
+    }
+
+    fn running(&self, instance: &Instance) -> bool {
+        self.theirs.is_some_and(|(role, call)| {
+            self.is(Some(role), instance) && self.calls.borrow().iter().any(|c| c == call)
+        })
+    }
+
+    fn stop_asked(&self, instance: &Instance) -> bool {
+        self.asked.is_some_and(|(role, call)| {
+            self.is(Some(role), instance) && self.calls.borrow().iter().any(|c| c == call)
+        })
     }
 
     fn start(&self, instance: &Instance) -> Result<StatusRow, ProcessError> {
@@ -763,6 +779,85 @@ fn a_forger_stopped_by_another_hand_after_the_plan_is_never_started() {
     }
 }
 
+/// A forger whose stop a person asks for while the update waits for the relay, or while the undone
+/// update waits for it on the earlier binary, is not started, and no line says how to start it.
+#[test]
+fn a_forger_whose_stop_is_asked_for_during_the_update_or_its_undo_is_left_stopped() {
+    let steps = plan(&relay_and_forger(), &chosen(&relay_and_forger(), &all()));
+    let line =
+        "not started: a stop of heartwood-devnet-forger was asked for during this run".to_owned();
+    for (call, gives_up, synced) in [
+        ("synced? heartwood-devnet-relay", None, true),
+        ("synced? heartwood-devnet-relay", None, false),
+        ("swap back", Some("relay"), true),
+    ] {
+        let fake = Fake {
+            synced,
+            gives_up,
+            asked: Some(("forger", call)),
+            ..Fake::default()
+        };
+        let (done, lines) = run(&steps, &fake);
+        let error = done.as_ref().err().cloned().unwrap_or_default();
+        assert_eq!(done.is_ok(), synced && gives_up.is_none(), "{error}");
+        let acts = fake.acts();
+        assert!(
+            !acts.contains(&"start heartwood-devnet-forger".to_owned()),
+            "{acts:?}"
+        );
+        assert!(
+            lines.contains(&line) || error.contains(&line),
+            "{lines:?} {error}"
+        );
+        assert!(!error.contains("left stopped"), "{error}");
+        assert!(!error.contains("forger start"), "{error}");
+    }
+}
+
+/// A role another hand starts during the update is no failed start: the update stays and the role
+/// is left alone, also one whose file cannot be told, which is said. When the update is undone for
+/// another reason, that role is not stopped, nor named as left stopped.
+#[test]
+fn a_role_another_hand_starts_during_the_update_neither_undoes_it_nor_is_stopped() {
+    let mut roles = relay_and_forger();
+    roles.push(known("other", Role::Forger, true));
+    let steps = plan(&roles, &chosen(&roles, &all()));
+    let waits = "synced? heartwood-devnet-relay";
+    for (wrong_file, start_fails) in [
+        (None, None),
+        (Some("heartwood-devnet-forger"), None),
+        (None, Some("other-devnet-forger")),
+    ] {
+        let fake = Fake {
+            synced: true,
+            wrong_file,
+            start_fails,
+            theirs: Some(("heartwood-devnet-forger", waits)),
+            ..Fake::default()
+        };
+        let (done, lines) = run(&steps, &fake);
+        let error = done.as_ref().err().cloned().unwrap_or_default();
+        assert_eq!(done.is_ok(), start_fails.is_none(), "{error}");
+        let acts = fake.acts();
+        let swap = acts.iter().position(|a| a == "swap").unwrap();
+        let after = &acts[swap..];
+        for act in ["start", "stop"] {
+            let act = format!("{act} heartwood-devnet-forger");
+            assert!(!after.contains(&act), "{acts:?}");
+        }
+        assert_eq!(after.contains(&"swap back".to_owned()), !error.is_empty());
+        assert!(!error.contains("left stopped"), "{error}");
+        let line = "left running: heartwood-devnet-forger was started by another hand";
+        assert!(lines.iter().any(|l| l.starts_with(line)), "{lines:?}");
+        let unsure = "heartwood-devnet-forger may not run the file now in place";
+        assert_eq!(
+            lines.iter().any(|l| l.starts_with(unsure)),
+            wrong_file.is_some(),
+            "{lines:?}"
+        );
+    }
+}
+
 #[test]
 fn a_relay_stopped_by_another_hand_is_not_started_and_its_forger_stays_stopped() {
     let steps = plan(&relay_and_forger(), &chosen(&relay_and_forger(), &all()));
@@ -834,7 +929,7 @@ fn a_drop_in_exec_start_is_the_one_read_and_an_empty_one_clears_the_lines_before
     let unit = "[Service]\nType=exec\nExecStart=/srv/bin/heartwood relay run\n";
     fs::write(&file, unit).unwrap();
     assert_eq!(
-        unit_exec_start(&file, &[]).unwrap(),
+        unit_exec_start(&file, &[], Scope::User).unwrap(),
         ["/srv/bin/heartwood", "relay", "run"]
     );
     // `systemctl edit` writes its drop-in beside the unit file: systemd runs its line.
@@ -843,7 +938,7 @@ fn a_drop_in_exec_start_is_the_one_read_and_an_empty_one_clears_the_lines_before
     let reset = "[Service]\nExecStart=\nExecStart=/opt/old/heartwood relay run\n";
     fs::write(beside.join("override.conf"), reset).unwrap();
     assert_eq!(
-        unit_exec_start(&file, &[]).unwrap(),
+        unit_exec_start(&file, &[], Scope::User).unwrap(),
         ["/opt/old/heartwood", "relay", "run"]
     );
     // A drop-in systemd lists from another directory is read in the order of the names.
@@ -853,17 +948,17 @@ fn a_drop_in_exec_start_is_the_one_read_and_an_empty_one_clears_the_lines_before
     fs::write(other.join("zz.conf"), later).unwrap();
     let listed = [other.join("zz.conf"), beside.join("override.conf")];
     assert_eq!(
-        unit_exec_start(&file, &listed).unwrap()[0],
+        unit_exec_start(&file, &listed, Scope::User).unwrap()[0],
         "/run/bin/heartwood"
     );
     // A second line without the empty one first is not one command: refused.
     let added = "[Service]\nExecStart=/opt/old/heartwood relay run\n";
     fs::write(beside.join("override.conf"), added).unwrap();
-    let error = unit_exec_start(&file, &[]).unwrap_err();
+    let error = unit_exec_start(&file, &[], Scope::User).unwrap_err();
     assert!(error.contains("more than one ExecStart"), "{error}");
     // Only an empty line left: no command.
     fs::write(beside.join("override.conf"), "[Service]\nExecStart=\n").unwrap();
-    let error = unit_exec_start(&file, &[]).unwrap_err();
+    let error = unit_exec_start(&file, &[], Scope::User).unwrap_err();
     assert!(error.contains("no ExecStart"), "{error}");
 }
 
@@ -915,7 +1010,7 @@ fn a_unit_folded_with_tab_indented_lines_reads_as_the_same_unit_folded_with_spac
         "ExecStart=/srv/bin/heartwood\trelay run\t\t--token t --network devnet".to_owned(),
     ] {
         fs::write(&file, format!("[Service]\n{spelling}\n")).unwrap();
-        let read = unit_exec_start(&file, &[]);
+        let read = unit_exec_start(&file, &[], Scope::User);
         assert_eq!(read, Ok(run.map(String::from).to_vec()), "{spelling:?}");
     }
 }
@@ -937,7 +1032,7 @@ fn unit_lines_are_read_as_systemd_reads_them_spaces_around_the_equals_and_folded
     ];
     for spelling in spellings {
         fs::write(&file, format!("[Service]\nType=exec\n{spelling}\n")).unwrap();
-        let read = unit_exec_start(&file, &[]);
+        let read = unit_exec_start(&file, &[], Scope::User);
         assert_eq!(read, Ok(run.map(String::from).to_vec()), "{spelling:?}");
     }
     // A drop-in with spaces around the `=` replaces the command: the old file is seen.
@@ -946,14 +1041,14 @@ fn unit_lines_are_read_as_systemd_reads_them_spaces_around_the_equals_and_folded
     fs::create_dir(&beside).unwrap();
     let reset = "[Service]\nExecStart =\nExecStart = /opt/old/heartwood relay run\n";
     fs::write(beside.join("override.conf"), reset).unwrap();
-    let read = unit_exec_start(&file, &[]).unwrap();
+    let read = unit_exec_start(&file, &[], Scope::User).unwrap();
     assert_eq!(read, ["/opt/old/heartwood", "relay", "run"]);
     // `ExecStartPre` is another key, spaced or not.
     let pre =
         "[Service]\nExecStartPre = /bin/true\nExecStart=\nExecStart=/srv/bin/heartwood relay run\n";
     fs::write(beside.join("override.conf"), pre).unwrap();
     assert_eq!(
-        unit_exec_start(&file, &[]).unwrap()[0],
+        unit_exec_start(&file, &[], Scope::User).unwrap()[0],
         "/srv/bin/heartwood"
     );
     // `Wants=` folded over two lines names both units.
@@ -964,6 +1059,139 @@ fn unit_lines_are_read_as_systemd_reads_them_spaces_around_the_equals_and_folded
         unit_wants(&forger, &[]),
         ["a-devnet-relay.service", "b-devnet-relay.service"]
     );
+}
+
+/// The home folder of this account, which its user manager reads for `%h`.
+fn account_home() -> String {
+    let user = nix::unistd::User::from_uid(nix::unistd::geteuid());
+    let home = user.unwrap().unwrap().dir;
+    home.to_str().unwrap().to_owned()
+}
+
+/// Each spelling of a program that systemd runs is read as the file it runs: with one of its signs
+/// before the path, or several, quoted in either way, whole or in part, and with `%h`, the home
+/// of the account in a user unit and `/root` in a system unit, whatever its `User=` says. The name
+/// after an `@` is shown only and is no argument of the role. Behind the program a word is read as
+/// before.
+#[test]
+fn a_units_program_is_read_with_its_signs_its_quotes_and_the_home_folder_as_systemd_reads_it() {
+    let dir = Scratch::new("unit-program");
+    let file = dir.0.join("heartwood-devnet-relay.service");
+    for scope in [Scope::User, Scope::System] {
+        let read = |line: &str| {
+            let unit = format!("[Service]\nUser=nobody\nExecStart={line}\n");
+            fs::write(&file, unit).unwrap();
+            unit_exec_start(&file, &[], scope)
+        };
+        let home = match scope {
+            Scope::User => account_home(),
+            Scope::System => "/root".to_owned(),
+        };
+        let run = |program: &str| Ok([program, "relay", "run"].map(str::to_owned).to_vec());
+        for sign in [
+            "-", "@", ":", "+", "!", "!!", "-@", "@-:+", ":!-!", "!!@", "",
+        ] {
+            let shown = if sign.contains('@') { " shown" } else { "" };
+            for (spelled, program) in [
+                (format!("{sign}/opt/bin/heartwood"), "/opt/bin/heartwood"),
+                (
+                    format!("{sign}\"/opt/my bin/heartwood\""),
+                    "/opt/my bin/heartwood",
+                ),
+                (
+                    format!("'{sign}/opt/my bin/heartwood'"),
+                    "/opt/my bin/heartwood",
+                ),
+                (
+                    format!("{sign}/opt/'my bin'/heart\"wood\""),
+                    "/opt/my bin/heartwood",
+                ),
+                (format!("{sign}/opt/100%%/heartwood"), "/opt/100%/heartwood"),
+            ] {
+                let line = format!("{spelled}{shown} relay run");
+                assert_eq!(read(&line), run(program), "{scope:?}: {line}");
+            }
+            let line = format!("{sign}'%h/bin/heartwood'{shown} relay run");
+            let program = format!("{home}/bin/heartwood");
+            assert_eq!(read(&line), run(&program), "{scope:?}: {line}");
+        }
+        // `%%h` is a percent sign and an `h`, and a `$$` in the path is two characters of it.
+        assert_eq!(read("/opt/%%h/x relay run"), run("/opt/%h/x"), "{scope:?}");
+        assert_eq!(read("/opt/a$$b/x relay run"), run("/opt/a$$b/x"));
+        // Behind the program: quotes of either kind, `%%` and `$$` undone, a specifier left as it is.
+        let words =
+            r#"/opt/x relay run '--token=a b' --x='c d'"e" 'it\'s' "\"q\"" 50%% $$5 %h/pass"#;
+        let words = read(words).unwrap();
+        assert_eq!(
+            words[3..],
+            [
+                "--token=a b",
+                "--x=c de",
+                "it's",
+                "\"q\"",
+                "50%",
+                "$5",
+                "%h/pass"
+            ]
+        );
+        // A `:` keeps every `$` behind the program.
+        assert_eq!(read(":/opt/x relay $$5 50%%").unwrap()[2..], ["$$5", "50%"]);
+    }
+}
+
+/// What systemd would not run, or what is not read here, is refused with its own reason and the
+/// cure, and never read as another file.
+#[test]
+fn a_units_program_that_is_not_read_is_refused_by_what_is_in_its_way() {
+    let dir = Scratch::new("unit-program-refused");
+    let file = dir.0.join("heartwood-devnet-relay.service");
+    for scope in [Scope::User, Scope::System] {
+        for (program, why) in [
+            // A specifier other than `%h` and `%%`, by its name.
+            ("%t/heartwood", "%t"),
+            ("-/opt/%i/heartwood", "%i"),
+            ("'/opt/%H/heartwood'", "%H"),
+            // A sign systemd takes once only, and two of `+`, `!` and `!!`: it reads a path then.
+            ("--/opt/heartwood", "-/opt/heartwood"),
+            ("@@/opt/heartwood", "@/opt/heartwood"),
+            ("!!!/opt/heartwood", "!/opt/heartwood"),
+            ("!+/opt/heartwood", "+/opt/heartwood"),
+            ("+!/opt/heartwood", "!/opt/heartwood"),
+            // No full path: systemd looks in folders of its own, or refuses it.
+            ("heartwood", "write the full path"),
+            ("-bin/heartwood", "write the full path"),
+            ("-", "write the full path"),
+            ("\"\"", "write the full path"),
+            // An escape, and the characters systemd refuses in a program's path.
+            (r"/opt/my\x20bin/heartwood", r"`\`"),
+            (r#""/opt/a\"b/heartwood""#, r"`\`"),
+            (r#"'/opt/a"b/heartwood'"#, "a quote"),
+            ("\"/opt/a'b/heartwood\"", "a quote"),
+        ] {
+            let line = format!("{program} relay run");
+            fs::write(&file, format!("[Service]\nExecStart={line}\n")).unwrap();
+            let refused = unit_exec_start(&file, &[], scope);
+            let error = refused.expect_err(&line);
+            assert!(error.contains(why), "{line}: {error}");
+            assert!(error.contains(&file.display().to_string()), "{error}");
+        }
+        for line in [
+            "\"/opt/heartwood relay run",
+            "/opt/heartwood relay 'run",
+            "/opt/heartwood relay run \"--token=a",
+            // The name behind an `@` is missing.
+            "@/opt/heartwood",
+        ] {
+            fs::write(&file, format!("[Service]\nExecStart={line}\n")).unwrap();
+            let error = unit_exec_start(&file, &[], scope).expect_err(line);
+            let why = if line.starts_with('@') {
+                "`@`"
+            } else {
+                "not closed"
+            };
+            assert!(error.contains(why), "{line}: {error}");
+        }
+    }
 }
 
 /// A scratch directory in the target directory, removed when dropped.
@@ -1272,6 +1500,29 @@ fn a_relay_its_supervisor_still_starts_after_the_rollback_is_not_named_as_left_s
         why.contains("heartwood forger start --token heartwood"),
         "{why}"
     );
+}
+
+/// The commands of that message reach an instance whose token begins with a dash too.
+#[test]
+fn a_relay_still_starting_is_ended_by_the_named_command_when_its_token_begins_with_a_dash() {
+    let roles = [
+        known("-acme", Role::Relay, true),
+        known("-acme", Role::Forger, true),
+    ];
+    let fake = Fake {
+        start_fails: Some("relay"),
+        restore_fails: Some("relay"),
+        still_starting: Some("relay"),
+        synced: true,
+        ..Fake::default()
+    };
+    let why = run(&plan(&roles, &roles), &fake).0.unwrap_err();
+    for command in [
+        "(`heartwood relay stop --token=-acme --network devnet` ends it)",
+        "heartwood forger start --token=-acme --network devnet",
+    ] {
+        assert!(why.contains(command), "{why}");
+    }
 }
 
 /// The same relay under its unit, which the manager still starts again and again: it is named as

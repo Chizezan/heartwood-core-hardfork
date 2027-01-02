@@ -88,9 +88,11 @@ pub const TEMPLATES: &[Template] = &[
     t("DoubleForgingDetected", Relay, Warning, &["Detected double forging by ", ""], Some("⛓️"), "packages/blockchain/src/processor/unchained.rs"),
     t("AttestationSessionReplaced", Relay, Warning, &["A new attestation session from ", " replaces the session from ", ""], None, "packages/p2p/src/attestation_links.rs"),
     t("AttestationKeysRepeated", Relay, Warning, &["The attestation session from ", " declares ", " keys again; each copy counts as a validator on this node"], None, "packages/p2p/src/attestation_links.rs"),
-    t("StatusUnasked", Relay, Warning, &["No peer has asked this relay for its status for ", " minutes, so the attestations of its ", " linked validators reach no other node: other relays count them offline and refuse their revokes as validator_offline. Make the relay's P2P port reachable so that other nodes hold it as a peer, or list a reachable relay first in the forgers' relays, which also moves their block calls to it (docs/operating.md, section 15)"], None, "packages/p2p/src/status_server.rs"),
+    t("StatusUnasked", Relay, Warning, &["No peer has asked this relay for its status for ", " minutes, so the attestations of its ", " linked validators reach no other node: other relays count them offline and refuse their revokes as validator_offline. Make the relay's P2P port reachable so that other nodes hold it as a peer, or list a reachable relay ", " (docs/operating.md, section 15)"], None, "packages/p2p/src/status_server.rs"),
     t("StatusAskedAgain", Relay, Info, &["A peer asked this relay for its status again: attestations leave it again"], None, "packages/p2p/src/status_server.rs"),
+    t("PoolBusy", Relay, Warning, &["The pool had no room for ", " post(s) and ", " request(s) of peers and ", " request(s) of the forger since the last such line"], None, "packages/core/src/app/services.rs"),
     t("BlockReceived", Relay, Info, &["Received new block forged by validator ", " (#", ") at height ", " with ", " reward on ", ""], Some("📦"), "packages/p2p/src/server/controllers/blocks.rs"),
+    t("ClockApart", Relay, Warning, &["This host's clock and the chain are about ", " s apart: the middle one of the last 5 new blocks of peers came that much too ", " for its slot. The clock of this host may be wrong, or those of the hosts that forge. Check it (heartwood doctor, clock.sync): a validator whose clock is wrong loses its blocks"], None, "packages/p2p/src/server/controllers/blocks.rs"),
     t("RemoteAccessNoMatch", Relay, Warning, &["The remoteAccess entry ", " matches no address: it admits no forger"], None, "packages/p2p/src/server/controllers/mod.rs"),
     t("RemoteAccessEmpty", Relay, Warning, &["remoteAccess admits no address: no forger can reach this relay's internal routes"], None, "packages/p2p/src/server/controllers/mod.rs"),
     t("RemoteAccessEmpty", Relay, Warning, &["remoteAccess is empty: no forger can reach this relay's internal routes"], None, "packages/core/src/app/relay.rs"),
@@ -119,6 +121,10 @@ pub const TEMPLATES: &[Template] = &[
     t("WaitingForHost", Forger, Warning, &["Waiting for a responsive host"], None, "packages/forger/src/forger_service.rs"),
     t("WaitingForRelayReady", Forger, Info, &["Waiting for relay to become ready"], None, "packages/forger/src/forger_service.rs"),
     t("NoOpenSocket", Forger, Debug, &["No open socket connection to any host: ", ""], Some("‼️"), "packages/forger/src/client.rs"),
+    t("RelayNotLinked", Forger, Warning, &["The relay at ", " could not be linked: ", ""], Some("‼️"), "packages/forger/src/client.rs"),
+    t("RelayNotLinked", Forger, Warning, &["The relay at ", " was not linked: ", ""], Some("‼️"), "packages/forger/src/client.rs"),
+    t("LinkRefused", Forger, Warning, &["The relay at ", " refused the link of validator ", ": ", ""], Some("‼️"), "packages/forger/src/client.rs"),
+    t("AttestationCallFailed", Forger, Warning, &["Attestation: ", ""], None, "packages/forger/src/attestation.rs"),
     t("RelayRequestFailed", Forger, Warning, &["Request to ", " failed, because of '", "'"], Some("‼️"), "packages/forger/src/errors.rs"),
     t("HostsDidNotRespond", Forger, Warning, &["", " didn't respond. Trying again later"], Some("🎇"), "packages/forger/src/errors.rs"),
     t("SyncCheckFailed", Forger, Error, &["Could not sync check: ", ""], Some("‼️"), "packages/forger/src/client.rs"),
@@ -322,6 +328,13 @@ const FAR_STATUS: &[&str] = &[
     "",
 ];
 
+/// Where the relay's warning that no peer asks for its status says to list another relay: in this
+/// release, and in those before it, whose logs are still read.
+const WHERE: [&str; 2] = [
+    "in the forgers' relays as well",
+    "first in the forgers' relays, which also moves their block calls to it",
+];
+
 /// The validators of a list (`a, b`) that pass the address or the name grammar.
 fn validators(text: &str) -> Vec<Id> {
     text.split(", ").filter_map(validator).collect()
@@ -358,6 +371,8 @@ fn plain(kind: &str) -> Option<(LineKind, bool)> {
         "ApiNotStarted" => free(K::ApiNotStarted),
         "RemoteAccessNoMatch" => free(K::RemoteAccessNoMatch),
         "NoOpenSocket" => free(K::NoOpenSocket),
+        "RelayNotLinked" => free(K::RelayNotLinked),
+        "AttestationCallFailed" => free(K::AttestationCallFailed),
         "RelayRequestFailed" => free(K::RelayRequestFailed),
         "HostsDidNotRespond" => free(K::HostsDidNotRespond),
         "SyncCheckFailed" => free(K::SyncCheckFailed),
@@ -439,8 +454,11 @@ fn build(kind: &str, c: &[&str]) -> Option<LineKind> {
         }
         "ForkDetected" => K::ForkDetected { height: n(1)? },
         "BranchSwitched" if n(0).is_some() => K::BranchSwitched,
-        "StatusUnasked" if n(0).is_some() && n(1).is_some() => K::StatusUnasked,
+        "StatusUnasked" if n(0).is_some() && n(1).is_some() && WHERE.contains(c.get(2)?) => {
+            K::StatusUnasked
+        }
         "RoundOffClock" if n(1).is_some() => K::RoundOffClock,
+        "ClockApart" if n(0).is_some() && ["early", "late"].contains(c.get(1)?) => K::ClockApart,
         "PeersRefreshedAfterFork" => K::PeersRefreshedAfterFork {
             peers: count(c.first()?)?,
         },
@@ -485,12 +503,20 @@ fn build(kind: &str, c: &[&str]) -> Option<LineKind> {
         "WillNotSign" => K::WillNotSign {
             far_slot: far(FAR_SIGN, c.first()),
         },
+        "LinkRefused" => K::LinkRefused {
+            name: Id::new(IdKind::Address, c.get(1)?)?,
+        },
         "HeightsOutOfSync" => K::HeightsOutOfSync {
             ours: n(0)?,
             theirs: n(1)?,
         },
         "NotAttesting" => K::NotAttesting {
             far_slot: far(FAR_STATUS, c.first()),
+        },
+        "PoolBusy" => K::PoolBusy {
+            posts: c.first()?.parse().ok()?,
+            requests: c.get(1)?.parse().ok()?,
+            forger: c.get(2)?.parse().ok()?,
         },
         "SigningRecordSlow" => K::SigningRecordSlow {
             millis: c.first()?.parse().ok()?,

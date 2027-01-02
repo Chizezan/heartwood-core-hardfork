@@ -587,6 +587,23 @@ impl Tree {
     }
 }
 
+/// A line of `.env` under each name of the API's settings, with `value`.
+pub fn api_lines(value: &str) -> String {
+    let limits = [
+        "DISABLED",
+        "WHITELIST",
+        "BLACKLIST",
+        "USER_LIMIT",
+        "USER_EXPIRES",
+    ];
+    let limits = limits.map(|name| format!("RATE_LIMIT_{name}"));
+    let names = ["HOST", "PORT", "DISABLED", "TRUST_PROXY"].map(String::from);
+    let names = names.into_iter().chain(limits);
+    names
+        .map(|name| format!("HEARTWOOD_API_{name}={value}\n"))
+        .collect()
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     heartwood_primitives::hex::encode(bytes)
 }

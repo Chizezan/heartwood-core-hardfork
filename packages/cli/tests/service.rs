@@ -269,8 +269,8 @@ fn a_unit_has_the_settings_the_plan_names_and_only_the_sandboxing_a_host_support
             "UMask=0077",
             "NoNewPrivileges=yes",
             "LimitNOFILE=65536",
-            "StartLimitIntervalSec=10",
-            "StartLimitBurst=5",
+            "StartLimitIntervalSec=1260",
+            "StartLimitBurst=20",
             "Environment=HEARTWOOD_SERVICE_MANAGER=systemd",
         ] {
             assert!(
@@ -308,6 +308,92 @@ fn a_unit_has_the_settings_the_plan_names_and_only_the_sandboxing_a_host_support
     );
 }
 
+/// When the manager gives up on a node whose every run lasts `run` seconds, in seconds from its
+/// first start, as systemd reads the restart settings of `unit`: the pause grows in `RestartSteps=`
+/// steps from `RestartSec=` to `RestartMaxDelaySec=`, and the start over `StartLimitBurst=` within
+/// `StartLimitIntervalSec=` of the first of them is refused. `None` when it never does.
+fn gives_up(unit: &str, run: f64) -> Option<f64> {
+    let value = |key: &str| {
+        let line = unit.lines().find_map(|l| l.strip_prefix(key));
+        line.map(|v| v.trim_end_matches('s').parse::<f64>().unwrap())
+    };
+    let (interval, burst) = (
+        value("StartLimitIntervalSec=").unwrap(),
+        value("StartLimitBurst=").unwrap(),
+    );
+    let pause = value("RestartSec=").unwrap_or(0.1);
+    let steps = value("RestartSteps=").unwrap_or(0.0);
+    let longest = value("RestartMaxDelaySec=").unwrap_or(pause);
+    let (mut now, mut window, mut starts, mut restarts) = (0.0, 0.0, 1.0, 0.0);
+    while now < 86_400.0 {
+        now += run
+            + match restarts < steps {
+                true => pause * (longest / pause).powf(restarts / steps),
+                false => longest,
+            };
+        restarts += 1.0;
+        if now - window > interval {
+            (window, starts) = (now, 0.0);
+        }
+        starts += 1.0;
+        if starts > burst {
+            return Some(now);
+        }
+    }
+    None
+}
+
+#[test]
+fn a_unit_pauses_before_a_restart_and_gives_up_only_after_a_quarter_of_an_hour() {
+    let root = scratch("restart");
+    for manager in [Manager::SystemdUser, Manager::SystemdSystem] {
+        let unit = |version| {
+            let relay = instance(&root, Role::Relay);
+            render_for(&relay, Role::Relay, manager, Path::new(BINARY), version).unwrap()
+        };
+        let lines = |text: &str, key: &str| -> Vec<String> {
+            let lines = text.lines().filter(|l| l.starts_with(key));
+            lines.map(str::to_owned).collect()
+        };
+        // From systemd 254 on the pause grows as the supervisor's does.
+        for version in [Some(254), Some(255), Some(259)] {
+            let text = unit(version);
+            assert_eq!(
+                lines(&text, "Restart"),
+                [
+                    "Restart=always",
+                    "RestartSec=1s",
+                    "RestartSteps=6",
+                    "RestartMaxDelaySec=60s"
+                ],
+                "{version:?}"
+            );
+        }
+        // An older systemd, and one that is not known, gets no line it would ignore.
+        for version in [None, Some(229), Some(253)] {
+            let text = unit(version);
+            assert_eq!(
+                lines(&text, "Restart"),
+                ["Restart=always", "RestartSec=5s"],
+                "{version:?}"
+            );
+        }
+        for version in [None, Some(253), Some(254)] {
+            let text = unit(version);
+            // A node that ends at once is started again for a quarter of an hour, not for ever.
+            for run in [0.0, 0.5, 1.0] {
+                let after = gives_up(&text, run).expect("the manager gives up");
+                assert!(
+                    (840.0..1300.0).contains(&after),
+                    "{version:?} {run}: {after}"
+                );
+            }
+            // One that runs for a while each time is never given up.
+            assert_eq!(gives_up(&text, 30.0), None, "{version:?}");
+        }
+    }
+}
+
 #[test]
 fn a_binary_path_is_quoted_for_systemd_and_a_relative_one_refused() {
     let root = scratch("quote");
@@ -321,10 +407,10 @@ fn a_binary_path_is_quoted_for_systemd_and_a_relative_one_refused() {
             None,
         )
     };
-    let text = unit("/opt/my heartwood/100%/bin/$x\"y").unwrap();
+    let text = unit("/opt/my heartwood/100%/bin/x").unwrap();
     let exec = text.lines().find(|l| l.starts_with("ExecStart=")).unwrap();
     assert!(
-        exec.starts_with("ExecStart=\"/opt/my heartwood/100%%/bin/$$x\\\"y\" relay run"),
+        exec.starts_with("ExecStart=\"/opt/my heartwood/100%%/bin/x\" relay run"),
         "{exec}"
     );
     assert!(unit("heartwood").is_err());
@@ -347,6 +433,36 @@ fn a_binary_path_is_quoted_for_systemd_and_a_relative_one_refused() {
     .unwrap();
     assert!(
         !text.lines().any(|l| l.starts_with("ExecStartPre")),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_program_path_with_a_dollar_a_quote_or_a_backslash_is_refused_and_no_unit_written() {
+    let root = scratch("program-path");
+    let out = root.join("units");
+    let relay = instance(&root, Role::Relay);
+    let write = |manager, binary: &str| {
+        let binary = Path::new(binary);
+        install_text(&relay, Role::Relay, manager, binary, None, Some(&out))
+    };
+    for manager in [Manager::SystemdUser, Manager::SystemdSystem] {
+        for sign in ['$', '"', '\'', '\\'] {
+            let program = format!("/srv/a{sign}b/heartwood");
+            let refused = write(manager, &program).expect_err(&program).to_string();
+            assert!(
+                refused.contains(&program) && refused.contains("/usr/local/bin"),
+                "{refused}"
+            );
+            assert!(!out.exists(), "a unit was written for {program}");
+        }
+    }
+    // What systemd reads back in a program's path is written, quoted.
+    let text = write(Manager::SystemdUser, "/srv/a b/100%/#;é/heartwood").unwrap();
+    assert!(text.starts_with("Wrote "), "{text}");
+    let text = fs::read_to_string(out.join("node1-devnet-relay.service")).unwrap();
+    assert!(
+        text.contains("\nExecStart=\"/srv/a b/100%%/#;é/heartwood\" relay run --token="),
         "{text}"
     );
 }
@@ -506,6 +622,71 @@ fn install_writes_the_unit_into_the_directory_and_uninstall_removes_it() {
     assert!(refused.to_string().contains("symbolic link"), "{refused}");
     assert_eq!(fs::read_to_string(&target).unwrap(), "kept");
     assert!(fs::symlink_metadata(&done.path).unwrap().is_symlink());
+}
+
+#[test]
+fn an_install_over_a_unit_with_other_lines_keeps_it_and_says_where() {
+    let root = scratch("kept");
+    let out = root.join("units");
+    let relay = instance(&root, Role::Relay);
+    let write = |binary: &str| {
+        install_text(
+            &relay,
+            Role::Relay,
+            Manager::SystemdUser,
+            Path::new(binary),
+            None,
+            Some(&out),
+        )
+    };
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let files = || fs::read_dir(&out).unwrap().count();
+    let path = out.join("node1-devnet-relay.service");
+    let old = |end: &str| out.join(format!("node1-devnet-relay.service.old{end}"));
+    let written = write(BINARY).unwrap();
+    let unit = fs::read_to_string(&path).unwrap();
+    // The same unit again: nothing is lost, so nothing is kept or said.
+    assert_eq!(write(BINARY).unwrap(), written);
+    assert_eq!(files(), 1);
+
+    // Edited by hand and closed to other accounts: the copy is not open to them either.
+    let edited = unit.replace("[Service]\n", "[Service]\nLoadCredentialEncrypted=pass\n");
+    fs::write(&path, &edited).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+    let said = write(BINARY).unwrap();
+    assert_eq!(fs::read_to_string(old("")).unwrap(), edited);
+    assert_eq!(mode(&old("")), 0o400);
+    assert_eq!(fs::read_to_string(&path).unwrap(), unit);
+    assert!(said.contains(&old("").display().to_string()), "{said}");
+    assert!(said.contains("systemctl --user daemon-reload\n"), "{said}");
+
+    // An older copy is never written over, nor a link in the copy's place followed.
+    let target = root.join("elsewhere");
+    std::os::unix::fs::symlink(&target, old(".1")).unwrap();
+    fs::write(&path, "[Unit]\n# mine\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    let said = write(BINARY).unwrap();
+    assert!(!target.exists() && fs::symlink_metadata(old(".1")).unwrap().is_symlink());
+    assert_eq!(fs::read_to_string(old("")).unwrap(), edited);
+    assert_eq!(fs::read_to_string(old(".2")).unwrap(), "[Unit]\n# mine\n");
+    assert_eq!(mode(&old(".2")), 0o600);
+    assert!(said.contains(&old(".2").display().to_string()), "{said}");
+
+    // Other options are other lines too.
+    write("/opt/heartwood/bin/heartwood").unwrap();
+    assert_eq!(fs::read_to_string(old(".3")).unwrap(), unit);
+
+    // A link in the unit's place is refused as before, and no copy is made of what it leads to.
+    fs::remove_file(&path).unwrap();
+    fs::write(&target, "kept").unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let before = files();
+    let refused = write(BINARY).unwrap_err();
+    assert!(refused.to_string().contains("symbolic link"), "{refused}");
+    assert_eq!(
+        (files(), fs::read_to_string(&target).unwrap()),
+        (before, "kept".to_owned())
+    );
 }
 
 #[test]
@@ -872,6 +1053,32 @@ fn a_unit_names_every_directory_of_the_instance_it_was_installed_for() {
 }
 
 #[test]
+fn a_unit_keeps_sqlites_temporary_files_with_the_data_also_in_place_of_an_earlier_versions_unit() {
+    let root = scratch("sqlite-folder");
+    let mut relay = instance(&root, Role::Relay);
+    relay.paths.data = root.join("ssd data/100% \"fast\"\\db");
+    let (role, binary, dir) = (Role::Relay, Path::new(BINARY), root.join("units"));
+    for manager in [Manager::SystemdUser, Manager::SystemdSystem] {
+        let text = render_unit(&relay, role, manager, binary, None).unwrap();
+        let vars = unit_environment(&text, "node1-devnet-relay.service");
+        let folder = vars.get("SQLITE_TMPDIR").map(String::as_str);
+        assert_eq!(folder, relay.paths.data.to_str(), "{text}");
+    }
+    // The unit of an earlier version, which has no such line: an install puts the new one in its
+    // place and keeps it beside it.
+    let manager = Manager::SystemdUser;
+    let done = install(&relay, role, manager, binary, None, Some(&dir)).unwrap();
+    let new = fs::read_to_string(&done.path).unwrap();
+    let without = |line: &&str| !line.contains("SQLITE_TMPDIR=");
+    let earlier: String = new.split_inclusive('\n').filter(without).collect();
+    assert_ne!(earlier, new);
+    fs::write(&done.path, &earlier).unwrap();
+    let again = install(&relay, role, manager, binary, None, Some(&dir)).unwrap();
+    assert_eq!(fs::read_to_string(&again.path).unwrap(), new);
+    assert_eq!(fs::read_to_string(again.kept.unwrap()).unwrap(), earlier);
+}
+
+#[test]
 fn no_unit_hides_the_shared_temporary_directory_from_its_node() {
     let root = scratch("private-tmp");
     let relay = instance(&root, Role::Relay);
@@ -891,6 +1098,43 @@ fn no_unit_hides_the_shared_temporary_directory_from_its_node() {
             );
         }
     }
+}
+
+/// A unit whose name begins with a dash, its token's, is given to `systemctl` after the `--` that
+/// ends the options, and the command that removes the unit gives the token after `=`.
+#[test]
+fn the_printed_steps_of_a_unit_that_begins_with_a_dash_can_be_run() {
+    let name = "the_printed_steps_of_a_unit_that_begins_with_a_dash_can_be_run";
+    let (root, child) = isolated(name, |_| Vec::new());
+    if !child {
+        return;
+    }
+    let out = root.join("units");
+    let relay = Instance {
+        token: "-acme".into(),
+        ..instance(&root, Role::Relay)
+    };
+    let unit = "-acme-devnet-relay.service";
+    let said = install_text(
+        &relay,
+        Role::Relay,
+        Manager::SystemdUser,
+        Path::new(BINARY),
+        None,
+        Some(&out),
+    )
+    .unwrap();
+    let enable = format!("systemctl --user enable --now -- {unit}\n");
+    assert!(said.contains(&enable), "{said}");
+    let wants = out.join("default.target.wants");
+    fs::create_dir_all(&wants).unwrap();
+    std::os::unix::fs::symlink(out.join(unit), wants.join(unit)).unwrap();
+    let kept = uninstall_text(&relay, Role::Relay, Manager::SystemdUser, Some(&out));
+    let said = kept.expect_err("an enabled unit is kept").to_string();
+    let disable = format!("systemctl --user disable --now -- {unit}\n");
+    assert!(said.contains(&disable), "{said}");
+    let again = "heartwood service uninstall --role relay --token=-acme --network devnet";
+    assert!(said.contains(again), "{said}");
 }
 
 #[test]
@@ -976,10 +1220,14 @@ fn uninstall_looks_for_the_enable_link_in_the_managers_own_and_runtime_directori
         std::os::unix::fs::symlink(&placed.path, wants.join(unit)).unwrap();
         in_use(None);
         assert!(placed.path.exists(), "{}", base.display());
-        // A unit written elsewhere is kept too while the manager has it enabled.
+        // A unit written elsewhere is kept too while the manager has it enabled, as the copy it is.
         let out = root.join("units");
         install(&relay, Role::Relay, user, binary, None, Some(&out)).unwrap();
-        in_use(Some(&out));
+        let refused = uninstall_text(&relay, Role::Relay, user, Some(&out));
+        assert!(
+            matches!(refused, Err(ServiceError::Copy { .. })),
+            "{refused:?}"
+        );
         assert!(out.join(unit).exists());
         fs::remove_file(wants.join(unit)).unwrap();
     }
@@ -1017,6 +1265,65 @@ fn uninstall_looks_for_the_enable_link_in_the_managers_own_and_runtime_directori
         other => panic!("an enabled system unit was not kept: {other:?}"),
     }
     assert!(written.path.exists());
+}
+
+#[test]
+fn uninstall_of_a_staged_copy_names_the_step_that_removes_only_it() {
+    let name = "uninstall_of_a_staged_copy_names_the_step_that_removes_only_it";
+    let (root, child) = isolated(name, |_| Vec::new());
+    if !child {
+        return;
+    }
+    let (own, _) = user_dirs(&root);
+    let relay = instance(&root, Role::Relay);
+    let unit = "node1-devnet-relay.service";
+    let (binary, user) = (Path::new(BINARY), Manager::SystemdUser);
+    let out = root.join("my units");
+    let refused = |dir: &Path| {
+        let refused = uninstall_text(&relay, Role::Relay, user, Some(dir));
+        refused.expect_err("a unit in use is kept").to_string()
+    };
+    let staged = install(&relay, Role::Relay, user, binary, None, Some(&out)).unwrap();
+    let placed = install(&relay, Role::Relay, user, binary, None, None).unwrap();
+    let wants = own.join("default.target.wants");
+    fs::create_dir_all(&wants).unwrap();
+    std::os::unix::fs::symlink(&placed.path, wants.join(unit)).unwrap();
+    let copy_only = |said: &str| {
+        assert!(!said.contains("systemctl"), "{said}");
+        assert!(said.contains(&placed.path.display().to_string()), "{said}");
+        let step = format!("\nrm '{}'", staged.path.display());
+        assert!(said.ends_with(&step), "{said}");
+        assert!(staged.path.exists() && placed.path.exists());
+    };
+    // Enabled, from the manager's own file: the staged one is a copy that nothing uses.
+    copy_only(&refused(&out));
+
+    // The manager's own directory under another name is no staged copy, nor is a directory that
+    // enables the unit itself, nor one the manager's own file is a link into.
+    let disable = format!("systemctl --user disable --now {unit}");
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&own, &alias).unwrap();
+    assert!(refused(&alias).contains(&disable));
+    let enabling = out.join("default.target.wants");
+    fs::create_dir_all(&enabling).unwrap();
+    std::os::unix::fs::symlink(&staged.path, enabling.join(unit)).unwrap();
+    assert!(refused(&out).contains(&disable));
+    fs::remove_file(enabling.join(unit)).unwrap();
+    fs::remove_file(&placed.path).unwrap();
+    std::os::unix::fs::symlink(&staged.path, &placed.path).unwrap();
+    assert!(refused(&out).contains(&disable));
+    fs::remove_file(&placed.path).unwrap();
+    install(&relay, Role::Relay, user, binary, None, None).unwrap();
+
+    // Not enabled, but its node runs: from the manager's file too.
+    fs::remove_file(wants.join(unit)).unwrap();
+    run_dir(&relay).unwrap();
+    let lock = take_lock(&relay.lock_path()).unwrap().unwrap();
+    let dir = RunDir::beside(&relay.lock_path()).unwrap();
+    let env = |name: &str| (name == MANAGER_VARIABLE).then(|| "systemd".to_owned());
+    record_manager(&dir, &relay, &env).unwrap();
+    copy_only(&refused(&out));
+    drop(lock);
 }
 
 #[test]

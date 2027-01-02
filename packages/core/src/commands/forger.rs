@@ -6,6 +6,8 @@ use std::process::ExitCode;
 use clap::{ArgAction, Args, Subcommand};
 use heartwood_cli::Role;
 use heartwood_cli::instance::InstanceFlags;
+use heartwood_crypto::crypto::slots;
+use heartwood_kernel::timestamp::UtcDateTime;
 
 use super::{Manage, on_instance};
 
@@ -165,6 +167,32 @@ pub fn confirmation_text(
     )
 }
 
+/// What `confirm-record` adds when the slot of the record's block is still ahead of this host's
+/// clock (`now_ms`), as after a block signed while the clock was wrong: until when the validator
+/// signs no new block, and up to which height the confirmation holds then.
+pub fn slot_ahead_text(
+    confirmed: &heartwood_forger::signing_record_by_validator::SigningRecordByValidator,
+    now_ms: i64,
+    epoch_ms: i64,
+    block_time: u64,
+) -> Option<String> {
+    let recorded = confirmed.last.slot;
+    let own = slots::slot_number(slots::epoch_time(now_ms, epoch_ms), block_time);
+    if recorded <= own {
+        return None;
+    }
+    let next = recorded.saturating_add(1);
+    let from_ms =
+        (slots::slot_time(next, block_time).saturating_mul(1_000)).saturating_add(epoch_ms);
+    let from = UtcDateTime::from_unix_ms(from_ms)
+        .map_or_else(|| format!("slot {next}"), |time| time.to_iso_string());
+    Some(format!(
+        "The record's last block is in slot {recorded}, and this host's clock is in slot {own}: the validator signs no new block before {from}.\n\
+         This confirmation allows blocks up to height {} then. If the chain is higher by that time, run this command once more after it.",
+        heartwood_forger::restart::height_allowed(confirmed, next)
+    ))
+}
+
 /// The instance `run` names.
 pub(crate) fn run_instance(run: &ForgerRun) -> InstanceFlags {
     let (token, network) = (run.token.clone(), run.network.clone());
@@ -229,7 +257,7 @@ mod tests {
     use heartwood_forger::restart::{self, ChainFacts};
     use heartwood_forger::signing_record_by_validator::SigningRecordByValidator;
 
-    use super::{ForgerConfirmRecord, confirmation_text};
+    use super::{ForgerConfirmRecord, confirmation_text, slot_ahead_text};
 
     #[derive(Debug, Parser)]
     struct Line {
@@ -395,6 +423,32 @@ mod tests {
         assert_eq!(risk, restart::RISK);
         for phrase in ["bounds, not heights of blocks", "supply higher values"] {
             assert!(text.contains(phrase), "{phrase}");
+        }
+    }
+
+    /// The slot of the record's block is 50, blocks come every 8 s and the epoch is
+    /// 2026-01-01T00:00:00Z: until slot 51 begins the confirmation says when that is.
+    #[test]
+    fn a_confirmation_says_when_the_recorded_slot_is_still_ahead_and_until_when() {
+        let facts = ChainFacts {
+            own_latest: 12,
+            tip: 20,
+            expected_mhp: 15,
+        };
+        let confirmed = restart::confirm_record(Some(&record(10, 9, 2)), facts, None, None);
+        let confirmed = confirmed.unwrap();
+        let epoch = 1_767_225_600_000;
+        let at = |slot: i64| slot_ahead_text(&confirmed, epoch + slot * 8_000 + 500, epoch, 8);
+        assert_eq!(
+            at(49).as_deref(),
+            Some(
+                "The record's last block is in slot 50, and this host's clock is in slot 49: the validator signs no new block before 2026-01-01T00:06:48.000Z.\n\
+                 This confirmation allows blocks up to height 126 then. If the chain is higher by that time, run this command once more after it."
+            )
+        );
+        assert!(at(-3).is_some());
+        for slot in [50, 51, 400] {
+            assert_eq!(at(slot), None, "slot {slot}");
         }
     }
 

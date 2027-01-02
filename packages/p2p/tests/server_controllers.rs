@@ -32,7 +32,9 @@ use heartwood_p2p::node_services::PeerSide;
 use heartwood_p2p::peer::Peer;
 use heartwood_p2p::scoring::{ScoreRules, Scoring};
 use heartwood_p2p::server::controllers::Controllers;
-use heartwood_p2p::server::seams::{RouteHandlers, ServerRefusal, ServerRequest, SessionId};
+use heartwood_p2p::server::seams::{
+    PoolNote, RouteHandlers, ServerRefusal, ServerRequest, SessionId,
+};
 use heartwood_p2p::tls::{self, TlsProfile};
 use heartwood_p2p::transport::{Dial, Stream};
 use heartwood_p2p_wire::RouteId;
@@ -125,6 +127,7 @@ impl Bench {
             session: SessionId(1),
             from_forger: ip == forger(),
             node_id,
+            pool: PoolNote::default(),
         };
         self.controllers.handle(route, request).await
     }
@@ -230,6 +233,28 @@ async fn a_sentry_never_lists_its_private_relay_named_by_node_id() {
     let hidden = HiddenPeers::new([HiddenEntry::parse(&relay_id).unwrap()]).with_keys(Arc::new(
         ProvenAt(vec![(IpAddr::from([10, 9, 9, 9]), id_of(5))]),
     ));
+    let bench = bench_with(chain(3, 0), ScoreRules::default(), hidden);
+    let at = |ip: [u8; 4]| Peer::new(IpAddr::from(ip), 4002);
+    bench.peers.know(at([10, 3, 0, 1]), Some(id_of(1)));
+    bench.peers.know(at([10, 9, 9, 9]), Some(id_of(5)));
+    let answer = bench
+        .ask_as(RouteId::GetPeers, get_peers_request(), caller(), None)
+        .await
+        .unwrap();
+    let listed = get_peers_decode_response(&answer).unwrap();
+    let named: Vec<String> = listed.iter().filter_map(|peer| peer.ip.clone()).collect();
+    assert_eq!(named, ["10.3.0.1"]);
+}
+
+/// A handshake can change the record of an address between two reads of it: the id an entry would
+/// carry is the one that is asked for.
+#[tokio::test]
+async fn a_hidden_node_id_is_not_listed_when_the_record_of_its_address_has_just_changed() {
+    let hidden = HiddenPeers::new([HiddenEntry::parse(&hex::encode(&id_of(5))).unwrap()]);
+    let hidden = hidden.with_keys(Arc::new(ProvenAt(vec![(
+        IpAddr::from([10, 9, 9, 9]),
+        id_of(6),
+    )])));
     let bench = bench_with(chain(3, 0), ScoreRules::default(), hidden);
     let at = |ip: [u8; 4]| Peer::new(IpAddr::from(ip), 4002);
     bench.peers.know(at([10, 3, 0, 1]), Some(id_of(1)));

@@ -23,7 +23,7 @@ use std::fs;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use heartwood_blockchain::rollback;
+use heartwood_blockchain::{RollbackRefusal, rollback};
 use heartwood_cli::Role;
 use heartwood_indexer::reader::Reader;
 use heartwood_indexer::routes::Context;
@@ -44,7 +44,7 @@ use super::relay::{
 };
 use super::services::copy_of;
 use crate::commands::indexer::IndexerRun;
-use crate::config::{Package, RelayConfig};
+use crate::config::{ONE_ADDRESS, Package, RelayConfig, seed_ip};
 use crate::lock::{self, ProcessLock};
 use crate::signals::Signals;
 use crate::unlock::Unlocker;
@@ -82,7 +82,13 @@ pub fn index_path(data: &std::path::Path) -> std::path::PathBuf {
 pub fn check_one_relay(config: &RelayConfig) -> Result<(), IndexerError> {
     let peers = &config.peers;
     match peers.list.as_slice() {
-        [only] if only.node_id.is_some() && peers.sources.is_empty() => Ok(()),
+        [only] if only.node_id.is_some() && peers.sources.is_empty() => match seed_ip(only) {
+            Some(_) => Ok(()),
+            None => Err(IndexerError::Config(format!(
+                "the indexer follows one relay: its entry {:?} in peers.json is no single address: {ONE_ADDRESS}",
+                only.ip
+            ))),
+        },
         [_] => Err(IndexerError::Config(
             "the indexer follows one relay: its entry in peers.json needs its nodeId, and a seed source is not read"
                 .to_owned(),
@@ -96,7 +102,7 @@ pub fn check_one_relay(config: &RelayConfig) -> Result<(), IndexerError> {
 
 /// The address of the one relay the indexer follows.
 pub fn relay_ip(config: &RelayConfig) -> Option<std::net::IpAddr> {
-    config.peers.list.first()?.ip.parse().ok()
+    seed_ip(config.peers.list.first()?)
 }
 
 /// The chain the index is bound to, from the network's files.
@@ -176,22 +182,7 @@ fn launch(config: RelayConfig, run: &IndexerRun) -> Result<(), IndexerError> {
         );
         runtime.block_on(async {
             let started = Indexing::start(&config, prepared).await?;
-            let mut halted = started.health.subscribe();
-            let ended = started
-                .serving
-                .wait(async {
-                    tokio::select! {
-                        () = signals.requested() => {}
-                        () = async {
-                            let _ = halted.wait_for(Option::is_some).await;
-                            // The indexer stops following and keeps its history: the state is
-                            // reported, and a signal ends the process.
-                            started.serving.follower.stop();
-                            std::future::pending::<()>().await;
-                        } => {}
-                    }
-                })
-                .await;
+            let ended = started.wait(signals.requested()).await;
             started.stop(ended).await.map_err(IndexerError::from)
         })
     })();
@@ -210,24 +201,31 @@ fn launch(config: RelayConfig, run: &IndexerRun) -> Result<(), IndexerError> {
 /// any after that: the index is behind it, or the two stand on different branches, as a hard end
 /// during a switch to another branch leaves them (the index is saved block by block, the store
 /// after it at once). The follower then takes the index back to the store, and the relay brings
-/// the blocks again.
-fn catch_up_store(config: &RelayConfig, index: &Shared, prepared: &mut super::relay::Prepared) {
+/// the blocks again. A read that fails is no other block: it ends the start, as does a store that
+/// cannot be read or written on the way back.
+fn catch_up_store(
+    config: &RelayConfig,
+    index: &Shared,
+    prepared: &mut super::relay::Prepared,
+) -> Result<(), IndexerError> {
     use heartwood_database::ChainRead;
     let node = prepared.restored.state.height();
     let index = index
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Ok(Some(tip)) = index.tip() else { return };
+    let Some(tip) = index.tip()? else {
+        return Ok(());
+    };
     let database = prepared.store.database();
     let common = last_common(
         tip.height,
         node,
-        |height| index.id_at(height).ok().flatten(),
-        |height| database.block_id_at(height).ok().flatten(),
-    );
+        |height| index.id_at(height).map_err(IndexerError::from),
+        |height| database.block_id_at(height).map_err(unusable),
+    )?;
     drop(index);
     if common >= node {
-        return;
+        return Ok(());
     }
     let milestones = &config.crypto.milestones;
     let request = (Some(i64::from(common)), None);
@@ -251,23 +249,39 @@ fn catch_up_store(config: &RelayConfig, index: &Shared, prepared: &mut super::re
                 );
             }
         }
+        Err(RollbackRefusal::Store(error)) | Ok(Err(RollbackRefusal::Store(error))) => {
+            return Err(unusable(error));
+        }
         _ => heartwood_kernel::warning!(
             "The index holds {} blocks and the node's store {node}, alike up to block {common}, and the store cannot go back to that block",
             tip.height
         ),
     }
+    Ok(())
+}
+
+/// The error of a start whose node's store could not be read or written.
+fn unusable(error: impl std::fmt::Display) -> IndexerError {
+    IndexerError::Relay(RelayError::Component(error.to_string()))
 }
 
 /// The last height at or below both the index's tip `index_tip` and the store's `node` whose block
 /// the index and the store hold alike, by id (`index_id`, `store_id`); 0 when they hold none alike.
-fn last_common(
+/// The error of the first read that fails.
+fn last_common<E>(
     index_tip: u32,
     node: u32,
-    index_id: impl Fn(u32) -> Option<[u8; 32]>,
-    store_id: impl Fn(u32) -> Option<[u8; 32]>,
-) -> u32 {
-    let alike = |height: &u32| index_id(*height).is_some_and(|id| store_id(*height) == Some(id));
-    (1..=index_tip.min(node)).rev().find(alike).unwrap_or(0)
+    index_id: impl Fn(u32) -> Result<Option<[u8; 32]>, E>,
+    store_id: impl Fn(u32) -> Result<Option<[u8; 32]>, E>,
+) -> Result<u32, E> {
+    for height in (1..=index_tip.min(node)).rev() {
+        if let Some(id) = index_id(height)?
+            && store_id(height)? == Some(id)
+        {
+            return Ok(height);
+        }
+    }
+    Ok(0)
 }
 
 /// The finalized height of the store, `finalized`, when a rollback to `target` goes below it.
@@ -323,7 +337,7 @@ impl Indexing {
         // Keep the previous round-boundary rollback only on other networks.
         let sealed = prepared.store.database().activation().is_some();
         if !sealed {
-            catch_up_store(config, &index, &mut prepared);
+            catch_up_store(config, &index, &mut prepared)?;
         }
         let health = Health::new();
         let milestones = Arc::new(config.crypto.milestones.clone());
@@ -437,6 +451,32 @@ impl Indexing {
     /// The address the HTTP server listens on, when it is served.
     pub fn http_addr(&self) -> Option<std::net::SocketAddr> {
         self.server.as_ref().map(ServerHandle::local_addr)
+    }
+
+    /// Wait until `shutdown` is ready, the relay's parts end on a fatal error, or the index could
+    /// not be read or written for now ([`IndexError::Storage`]): the last two are the error, and the
+    /// service manager starts the process again.
+    pub async fn wait(
+        &self,
+        shutdown: impl std::future::Future<Output = ()>,
+    ) -> Result<(), RelayError> {
+        let mut halted = self.health.subscribe();
+        let unstored = async {
+            let halted = halted.wait_for(Option::is_some).await;
+            if let Some(failure) = halted.ok().and_then(|failure| failure.clone())
+                && failure.storage
+            {
+                return RelayError::Fatal(failure.reason);
+            }
+            // The indexer stops following and keeps its history: the state is
+            // reported, and a signal ends the process.
+            self.serving.follower.stop();
+            std::future::pending().await
+        };
+        tokio::select! {
+            ended = self.serving.wait(shutdown) => ended,
+            error = unstored => Err(error),
+        }
     }
 
     /// Stop in order: the HTTP server, the note of the relay, then the relay's parts. `ended` is
@@ -608,6 +648,10 @@ mod tests {
 
     #[test]
     fn the_store_goes_back_to_the_last_block_it_holds_alike_with_the_index_by_id() {
+        type Id = Option<[u8; 32]>;
+        fn common(a: u32, b: u32, index: impl Fn(u32) -> Id, store: impl Fn(u32) -> Id) -> u32 {
+            last_common(a, b, |h| Ok::<_, ()>(index(h)), |h| Ok(store(h))).unwrap()
+        }
         let block = |branch: u8, height: u32| [branch, height.to_le_bytes()[0], 0, 0].repeat(8);
         let id = |branch: u8, height: u32| <[u8; 32]>::try_from(block(branch, height)).ok();
         // One chain up to 57; from 58 the index holds another branch (to 60) than the store (to 59),
@@ -622,22 +666,37 @@ mod tests {
                 .then(|| id(if h <= 57 { 1 } else { 3 }, h))
                 .flatten()
         };
-        assert_eq!(last_common(60, 59, index, store), 57);
+        assert_eq!(common(60, 59, index, store), 57);
         // Both at the same height on two branches.
         let index = |h: u32| {
             (h <= 59)
                 .then(|| id(if h <= 57 { 1 } else { 2 }, h))
                 .flatten()
         };
-        assert_eq!(last_common(59, 59, index, store), 57);
+        assert_eq!(common(59, 59, index, store), 57);
         // The same chain: the lower tip, as before (the index behind, or ahead of, the store).
         let one = |h: u32| (h <= 59).then(|| id(1, h)).flatten();
         let shorter = |h: u32| (h <= 50).then(|| id(1, h)).flatten();
-        assert_eq!(last_common(50, 59, shorter, one), 50);
-        assert_eq!(last_common(59, 50, one, shorter), 50);
+        assert_eq!(common(50, 59, shorter, one), 50);
+        assert_eq!(common(59, 50, one, shorter), 50);
         // Nothing alike, not even the first block: 0.
         let other = |h: u32| (h <= 59).then(|| id(4, h)).flatten();
-        assert_eq!(last_common(59, 59, other, one), 0);
+        assert_eq!(common(59, 59, other, one), 0);
+    }
+
+    #[test]
+    fn a_read_that_fails_is_not_another_block() {
+        let id = |_: u32| Ok(Some([1_u8; 32]));
+        let failing = |at: u32| {
+            move |height: u32| match height == at {
+                true => Err("unread"),
+                false => Ok(Some([1_u8; 32])),
+            }
+        };
+        assert_eq!(last_common(59, 60, failing(59), id), Err("unread"));
+        assert_eq!(last_common(60, 59, id, failing(59)), Err("unread"));
+        // Below the last block both hold alike nothing is read.
+        assert_eq!(last_common(59, 59, failing(58), failing(57)), Ok(59));
     }
 
     #[test]

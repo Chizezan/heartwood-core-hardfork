@@ -34,6 +34,9 @@ pub const MAX_RUN: u64 = 32 * 1024 * 1024;
 pub const MAX_EXCERPT: usize = 512;
 /// How far a line's time may run backwards against the line before it and still count.
 pub const BACKWARDS_MS: i64 = 1_000;
+/// How far before a role's start its error capture may be written and still count: a file's time is
+/// that of the system's last clock tick, which lies a little back.
+pub const CAPTURE_SLACK_MS: i64 = 100;
 
 /// Why a role's start failed, from the start errors the relay and the forger print (their error
 /// capture, and the relay's own log at error level). The kinds are the node's own error types.
@@ -192,6 +195,9 @@ pub enum LineKind {
         /// The block's height.
         height: u32,
     },
+    /// "This host's clock and the chain are about N s apart: ...": the new blocks of peers come far
+    /// from the start of their slots.
+    ClockApart,
     /// "No peer has asked this relay for its status for N minutes, ...": no other node holds the
     /// relay as a peer, so the attestations of its linked validators reach no other node.
     StatusUnasked,
@@ -273,6 +279,17 @@ pub enum LineKind {
     RelayRequestFailed,
     /// "... didn't respond. Trying again later".
     HostsDidNotRespond,
+    /// "The relay at ... could not be linked: ..." or "The relay at ... was not linked: ...": carries
+    /// the reason of a relay's host, kept only as an excerpt.
+    RelayNotLinked,
+    /// "The relay at ... refused the link of validator V: `<code>`".
+    LinkRefused {
+        /// V: its address.
+        name: Id,
+    },
+    /// "Attestation: ...": a call of the attester failed; carries a relay's text, kept only as an
+    /// excerpt.
+    AttestationCallFailed,
     /// A session error the forger logs at error level: kept only as an excerpt.
     SessionError,
     /// "Could not sync check: ...".
@@ -294,6 +311,16 @@ pub enum LineKind {
     AttestationsNotDelivered,
     /// "Could not get unconfirmed transactions from pool".
     PoolUnavailable,
+    /// "The pool had no room for N post(s) and N request(s) of peers and N request(s) of the
+    /// forger since the last such line".
+    PoolBusy {
+        /// The peers' posts.
+        posts: u64,
+        /// The peers' requests.
+        requests: u64,
+        /// The forger's requests.
+        forger: u64,
+    },
     /// "Writing the signing record took N ms".
     SigningRecordSlow {
         /// N.
@@ -360,10 +387,11 @@ pub struct LogWindow {
 }
 
 impl LogWindow {
-    /// Whether the file log level writes lines of `level`; the unknown for when it does not.
+    /// Whether the file log level writes lines of `level`; the unknown for when it does not. A
+    /// level that is not known (a configuration the doctor cannot read) hides what `info` hides.
     pub fn shows(&self, level: Level) -> Result<(), Unknown> {
-        match self.file_level {
-            Some(file) if file < level => Err(Unknown::new(source_of(self.role), Reason::LogLevel)),
+        match self.file_level.unwrap_or(Level::Info) {
+            file if file < level => Err(Unknown::new(source_of(self.role), Reason::LogLevel)),
             _ => Ok(()),
         }
     }
@@ -445,6 +473,9 @@ pub fn carries_outside(kind: &LineKind) -> bool {
         kind,
         K::DownloadFailed
             | K::RelayRequestFailed
+            | K::RelayNotLinked
+            | K::LinkRefused { .. }
+            | K::AttestationCallFailed
             | K::SessionError
             | K::SyncCheckFailed
             | K::BroadcastFailed
@@ -810,9 +841,9 @@ pub fn read_log(context: &LogContext<'_>) -> Result<LogWindow, Unknown> {
 }
 
 /// The role's error capture from `since_ms` (its last start, or for a role that keeps restarting
-/// a while before it) on. The capture has no times: a file last written before that holds nothing
-/// since it, and otherwise its end is read whole, so a start error of an earlier start may still be
-/// in it.
+/// a while before it) on. The capture has no times: a file last written more than
+/// [`CAPTURE_SLACK_MS`] before that holds nothing since it, and otherwise its end is read whole, so
+/// a start error of an earlier start may still be in it.
 pub fn read_capture(
     context: &LogContext<'_>,
     since_ms: Option<i64>,
@@ -820,9 +851,9 @@ pub fn read_capture(
     let source = Source::ErrorCapture;
     let file = readable(context, &context.files.error_capture(), source)?;
     let facts = context.fs.facts(file.path()).ok();
-    let stale = since_ms
-        .zip(facts)
-        .is_some_and(|(since, facts)| facts.own.modified_ms < since);
+    let stale = since_ms.zip(facts).is_some_and(|(since, facts)| {
+        facts.own.modified_ms < since.saturating_sub(CAPTURE_SLACK_MS)
+    });
     let mut window = CaptureWindow::default();
     if stale {
         return Ok(window);

@@ -195,6 +195,84 @@ fn start_error(
     )
 }
 
+/// The cases of `relay.pool-busy`.
+fn pool_busy() -> Vec<Case> {
+    let online = |window| {
+        let mut view = view(SupervisedStatus::Online, None);
+        view.logs.insert(Role::Relay, window);
+        view
+    };
+    let busy = |posts, requests, forger| LineKind::PoolBusy {
+        posts,
+        requests,
+        forger,
+    };
+    let mut quiet = log(Vec::new());
+    quiet.file_level = Some(Level::Error);
+    let unread = Err(Unknown::new(Source::RelayLog, Reason::Denied));
+    let rows = [
+        (
+            "pool-busy: no such line",
+            online(Ok(log(vec![LineKind::InSync]))),
+            Status::Pass,
+            "none",
+        ),
+        (
+            "pool-busy: two lines",
+            online(Ok(log(vec![busy(1, 0, 0), busy(700, 40, 2)]))),
+            Status::Warn,
+            "busy",
+        ),
+        (
+            "pool-busy: the forger's request alone",
+            online(Ok(log(vec![busy(0, 0, 1)]))),
+            Status::Warn,
+            "busy",
+        ),
+        (
+            "pool-busy: the level hides the line",
+            online(Ok(quiet)),
+            Status::Unknown,
+            "unknown",
+        ),
+        (
+            "pool-busy: the log unreadable",
+            online(unread),
+            Status::Unknown,
+            "unknown",
+        ),
+        (
+            "pool-busy: no relay here",
+            no_relay(),
+            Status::Skipped,
+            "skipped-absent",
+        ),
+    ];
+    let rows = rows.into_iter().map(|(name, view, status, advice)| {
+        case(name, "relay.pool-busy", view, RELAY, status, advice)
+    });
+    rows.collect()
+}
+
+/// The counts of `relay.pool-busy` are those of every line in the window together.
+#[test]
+fn the_calls_of_every_pool_busy_line_are_added_up() {
+    let cases = pool_busy();
+    let two = (cases.iter())
+        .find(|case| case.name == "pool-busy: two lines")
+        .expect("the case");
+    let entry = (ENTRIES.iter())
+        .find(|entry| entry.id == two.check)
+        .expect("a check");
+    let found = (entry.run)(&CheckInput {
+        entry,
+        view: &two.view,
+        options: &two.options,
+    });
+    let facts = [("posts", 701), ("requests", 40), ("forger", 2)];
+    assert_eq!(found[0].facts, facts.map(|(name, n)| (name, Fact::Int(n))));
+}
+
 /// Every case of the area.
 pub fn cases() -> Vec<Case> {
     let up = SupervisedStatus::Online;
@@ -265,7 +343,7 @@ pub fn cases() -> Vec<Case> {
     forger_only
         .processes
         .insert(Role::Forger, Ok(facts(up, 0, 3_600)));
-    vec![
+    let mut cases = vec![
         roles(
             "roles: the relay runs",
             view(up, Some(up)),
@@ -292,7 +370,7 @@ pub fn cases() -> Vec<Case> {
             forger_down,
             FORGER,
             Status::Fail,
-            "not-running",
+            "not-running-forger",
         ),
         roles(
             "roles: the supervisor gave up",
@@ -609,7 +687,9 @@ pub fn cases() -> Vec<Case> {
             true,
             "other",
         ),
-    ]
+    ];
+    cases.extend(pool_busy());
+    cases
 }
 
 /// Runs a check over a view.
@@ -685,6 +765,37 @@ fn an_address_in_use_carries_its_port_and_the_capture_excerpts_stay_untrusted() 
     assert_eq!(finding.status, Status::Fail);
     assert_eq!(finding.untrusted.len(), 3);
     assert!(finding.untrusted.iter().all(|u| u.text == text));
+}
+
+/// The capture holds the lines of every start since it was opened: the newest name the fault that
+/// is there now, the oldest perhaps one that was repaired.
+#[test]
+fn a_start_error_of_the_relay_shows_the_newest_lines_of_its_capture() {
+    let mut view = failed(StartError::Other, true);
+    let line = |n: i32| Untrusted {
+        source: UntrustedSource::ErrorCapture(Role::Relay),
+        at_ms: None,
+        text: format!("fault {n}"),
+    };
+    let shown = |view: &FakeView| -> Vec<String> {
+        let findings = run("relay.start-errors", view);
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        let lines = findings[0].untrusted.iter();
+        lines.map(|line| line.text.clone()).collect()
+    };
+    for (lines, expected) in [
+        (5, &["fault 3", "fault 4", "fault 5"][..]),
+        (2, &["fault 1", "fault 2"]),
+        (0, &[]),
+    ] {
+        let capture = CaptureWindow {
+            errors: vec![StartError::Other],
+            other_lines: u32::try_from(lines).unwrap(),
+            excerpts: (1..=lines).map(line).collect(),
+        };
+        view.captures.insert(Role::Relay, Ok(capture));
+        assert_eq!(shown(&view), expected, "{lines} lines");
+    }
 }
 
 #[test]

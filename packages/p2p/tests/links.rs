@@ -40,7 +40,9 @@ use heartwood_p2p::node_services::{
 use heartwood_p2p::scoring::Scoring;
 use heartwood_p2p::server::controllers::{ControllerParts, Controllers};
 use heartwood_p2p::server::seams::SessionId;
-use heartwood_p2p::server::seams::{RouteHandlers, ServerRefusal, ServerRequest, SessionEvents};
+use heartwood_p2p::server::seams::{
+    PoolNote, RouteHandlers, ServerRefusal, ServerRequest, SessionEvents,
+};
 use heartwood_p2p::server::wire::Wire;
 use heartwood_p2p::server::{P2pServer, ServerParts};
 use heartwood_p2p::status_server::{LOOK_EVERY, StatusServer, UNASKED_FOR_MS, WARN_EVERY_MS};
@@ -383,6 +385,7 @@ impl Relay {
             session: SessionId(number),
             from_forger: true,
             node_id: Some(NodeId::of(key).0),
+            pool: PoolNote::default(),
         }
     }
 
@@ -2519,6 +2522,7 @@ async fn peer_asks(relay: &Relay) {
         session: SessionId(90),
         from_forger: false,
         node_id: None,
+        pool: PoolNote::default(),
     };
     let reply = relay.controllers.handle(RouteId::GetStatus, request).await;
     reply.expect("the status reply");

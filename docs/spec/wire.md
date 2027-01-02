@@ -97,19 +97,26 @@ hello's `nodeId` must equal it (`node_id_mismatch`). The TLS profile is unchange
 - **One session per node id.** A newer authenticated session of the same node id replaces the older
   one only after its own handshake has finished; a connection that has not finished its handshake
   evicts nothing. A forger link has one session per consensus key (see The forger link).
-- **Bans and scores** are kept per node id and per source address and subnet. A ban on either refuses
-  a connection at accept time, before any ML-DSA work, so a peer that makes a new node key for every
-  connection stays banned by its address.
-- **Admission.** Handshakes are rate-limited per source address and in total; inbound connections are
+- **Bans and scores** are kept per node id and per source address and subnet. A ban on the address or
+  the subnet refuses a connection at accept time, before any ML-DSA work, so a peer that makes a new node
+  key for every connection stays banned by its address. A banned node id is known, and refused, only once
+  the handshake has shown the peer's key.
+- **Admission.** Handshakes are rate-limited per source address, per /24 (IPv4) or /48 (IPv6), and in
+  total; inbound connections are
   capped per subnet (a development network may raise the cap for loopback). A connection that fails
   the post-handshake check, the hello or the validator check is closed and the peer is scored.
-- **Outbound peers** are spread across subnets, up to 2 per /24 (IPv4) or /48 (IPv6), except when private IP ranges are allowed. A relay may run privately behind
+- **Outbound peers** are spread across subnets, up to 2 per /24 (IPv4) or /48 (IPv6), except when private IP ranges are allowed. Every peer held counts towards the 2, inbound peers too. A relay may run privately behind
   sentries, public relays that carry no validator identity.
 - **Misbehaviour** accumulates in a score; the peer is banned when the score crosses a limit.
 - **Finality conflicts.** A peer whose chain conflicts with the node's finality (`docs/finality.md` section 7) is
   disconnected for the period of the option `finalityConflictDisconnectSeconds` (`config.md`): its node id's sessions
   are refused and not dialled until the period ends. It is not scored or banned, and its address and subnet are not
   limited.
+- **A pool with no room.** A node's transaction pool takes a bounded amount of waiting work. When it has no room, the
+  node answers a peer's post with no accepted id and a peer's request for the pool with the pool's size and no
+  transaction, and the socket stays open. A socket that has had nothing from the pool but such answers for 60 s, at
+  least 10 posts or 30 requests among them, is closed without a ban. The forger link's request fails instead. These
+  are local node limits.
 - **No weaker transport.** The listener has no plaintext port, and a dial that does not complete the
   profile is not retried in plaintext.
 
@@ -164,6 +171,10 @@ timeout. A node does not use the WebSocket protocol's own ping and pong frames; 
 Blocks and transactions travel as opaque bytes in the formats of `blocks.md` and `transactions.md`.
 Public routes carry protobuf messages and internal routes carry JSON; the field-level schema of those
 messages is the codec's and is frozen with the wire gate, not here.
+
+A node that keeps no pool, such as an indexer, answers a peer's `getUnconfirmedTransactions` with pool
+size 0 and no transactions, and a peer's `postTransactions` with none accepted. It answers a forger's
+`getUnconfirmedTransactions` with an error, because an empty list would become an empty block.
 
 > **PROVISIONAL (hello-layout).** The names of the two attestation routes of the forger link and
 > the long-poll shape are this specification's proposal, because the forger has no listener and the
@@ -268,7 +279,11 @@ verified attestation names `(H, v)`, whichever peer carried it: only the validat
 can make that signature, the signing message is bound to the chain id and genesis, and an
 attestation counts only in its round or the next. An attestation of a lower round than the one the
 node holds for the validator changes nothing; a newer one replaces it, so a seat whose newer
-attestation names nothing, or another activation, no longer counts toward `(H, v)`. A tag for an
+attestation names nothing, or another activation, no longer counts toward `(H, v)`. Over a restart
+the node keeps the attestations that name an activation, and the first of a validator that names none
+after one that did; it may lose any other that names none. So after a restart one of the round
+before that names `(H, v)` can count although the node had seen a newer one that names nothing, until a
+newer attestation of the validator reaches the node again. A tag for an
 activation the node's milestones schedule, or with `v` at or below the node's own protocol version,
 is ignored, and so are the attestations of validators that hold no seat. A seat counts once,
 whether its relay's hello, its own attestation or both vouch for it. A relay that predates the
@@ -470,7 +485,7 @@ both cases. This is a rule of the relay, not of the chain, and no byte on the wi
 - Signatures and attestations are verified with the key active for their round, whichever key the
   link used.
 - The link reaches the internal routes of the catalogue; the public routes work as for any peer.
-- A forger connects to up to three relays, in order, with failover.
+- A forger connects to up to three relays: in order, with failover, for its blocks, and to each of them for the attestations that relay asks for.
 - A relay answers `p2p.internal.getCurrentRound`, `getSlotNumber`, `getAttestationRequest`, `postAttestation`, `getOwnLatest` and `getFinalityView` on a link only when the protocol version that the
   link's hello states for the block after the relay's tip is the relay's own for that block. Both
   are read from `protocolVersion` and `next` as the hello reads them: the announced version from its
@@ -510,8 +525,12 @@ or if the node-wide backlog exceeds 1 GiB and the socket has more than 1 MiB que
 the node budget, reads pause on sockets with more than 1 MiB queued. Reads resume once the
 socket has at most 1 MiB queued or the node backlog falls to half the budget or below.
 Between the 15-second heartbeat checks, a socket must write at least 64 KiB of the bytes that were
-waiting at the previous check, or all of those bytes if fewer were waiting. These are local node
-limits.
+waiting at the previous check, or all of those bytes if fewer were waiting. Received bytes have a
+budget too: once the unfinished messages and unanswered requests of all strangers, or those of all
+known peers, exceed 384 MiB, the node reads the messages of sockets that hold more than 576 KiB in
+turn, oldest first. It then drops, without a ban, a socket whose turn brings less than 64 KiB in
+5 seconds, one whose message is not whole 10 seconds after its first turn began, and one whose
+message is no request on a known route. These are local node limits.
 
 Discovery samples entries from collected `getPeers` replies and merges them in query order. The
 first sampled reply in merge order that includes an address supplies its candidate port. Selected

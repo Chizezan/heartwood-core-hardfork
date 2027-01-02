@@ -262,3 +262,62 @@ async fn the_open_sessions_of_the_node_id_are_closed_when_its_minute_ends() {
     let _ = shutdown.send(true);
     serving.await.unwrap();
 }
+
+/// The minute's end closes a session of the node id, or of the address where no id was proved,
+/// that had made no request yet or was still opening: a finality conflict bans nobody
+/// (`docs/spec/wire.md`, "Session policy").
+#[tokio::test(start_paused = true)]
+async fn a_session_that_made_no_request_by_the_end_of_the_minute_is_closed_without_a_ban() {
+    use heartwood_p2p::server::ban_hammer::SYNC_GRACE_MS;
+    let synced = Some(START_MS - SYNC_GRACE_MS);
+    let s = setup().await;
+    s.bench.fakes.node.set_first_synced(synced);
+    let (_stop, signal) = watch::channel(false);
+    let (server, stop) = (Arc::clone(&s.bench.server), signal.clone());
+    tokio::spawn(async move { server.serve(stop).await });
+    let client = identity(2);
+    let session = s.session_from(peer(2), &client).await.expect("a session");
+    s.found(peer(2), &client);
+    s.advance(60_000);
+    sleep(Duration::from_millis(1_500)).await;
+    assert!(status(&session).await.is_err(), "the session was closed");
+    s.unscored(peer(2), &client);
+    // A server whose clients prove no key: the sanction is by address.
+    let bench = Bench::new().await;
+    bench.fakes.node.set_first_synced(synced);
+    let clock = Arc::clone(&bench.fakes.clock) as Arc<dyn Clock>;
+    let conflicts = Arc::new(ConflictSanctions::new(PERIOD, clock));
+    bench.server.use_conflicts(Arc::clone(&conflicts));
+    let server = Arc::clone(&bench.server);
+    tokio::spawn(async move { server.serve(signal).await });
+    for last in 2..6 {
+        assert!(conflicts.found(peer(last)));
+    }
+    // In the minute a peer is banned for its own doing as at any time: one leaves without a
+    // request, and one sends a message that is none.
+    let mut leaves = bench.raw(peer(4)).await.expect("a socket");
+    leaves.hello().await;
+    drop(leaves);
+    let mut wrong = bench.raw(peer(5)).await.expect("a socket");
+    wrong.hello().await;
+    wrong.frame(0x81, b"text").await;
+    assert_eq!(wrong.next().await, Sent::Ended);
+    let mut idle = bench.raw(peer(2)).await.expect("a socket");
+    idle.hello().await;
+    let (mut opening, served) = tokio::io::duplex(1024);
+    bench.server.accept(Box::new(served), peer(3));
+    bench.fakes.clock.advance(60_000);
+    sleep(Duration::from_millis(1_500)).await;
+    assert!(matches!(idle.next().await, Sent::Close(_)));
+    drop(idle);
+    let end = tokio::io::AsyncReadExt::read(&mut opening, &mut [0; 8]).await;
+    assert_eq!(end.expect("the end"), 0, "the socket was closed");
+    sleep(Duration::from_millis(10)).await;
+    let reasons = [2, 3, 4, 5].map(|last| bench.server.ban_reason(peer(last)));
+    let reasons = reasons.each_ref().map(Option::as_deref);
+    let (left, sent) = (
+        "Did not make an endpoint request",
+        "Invalid message received",
+    );
+    assert_eq!(reasons, [None, None, Some(left), Some(sent)]);
+}

@@ -418,6 +418,51 @@ fn a_peer_has_a_budget_of_failed_evidence_verifications_at_each_block() {
     post_from(&mut pool, &mut world, peer(1), &second).expect("a new block");
 }
 
+/// A client of the API has the budget of a peer and is answered as one beyond it, in a count of its
+/// own: a peer at the very same address, another client and the node itself are verified as ever.
+#[test]
+fn a_client_of_the_api_has_the_evidence_budget_of_a_peer_and_uses_none_of_a_peers() {
+    let (mut world, validators) = enforcing(2);
+    let dir = TempDir::new("evidence-client-budget");
+    let mut pool = pool(&dir);
+    let forger = (
+        validators[0].0,
+        AnySecretKey::MlDsa65(MlDsaSeed::generate().expect("a seed")),
+    );
+    let ip = |last: u8| std::net::IpAddr::from([192, 0, 2, last]);
+    let mut contents = 3..;
+    let mut bad = |world: &World| {
+        let content = contents.next().expect("a byte");
+        double_sign(world, &forger, 8, 2, content)
+    };
+    let good = double_sign(&world, &validators[0], 8, 2, 2);
+    let mut beyond = Vec::new();
+    for source in [Source::Api(ip(1)), Source::Peer(ip(1))] {
+        for n in 0..EVIDENCE_CHECK_BUDGET {
+            let forged = bad(&world);
+            let refused = post_from(&mut pool, &mut world, source, &forged);
+            assert_eq!(reason(&refused), Some("evidence_signature"), "{n}");
+        }
+        let verified = pool.evidence_verifications();
+        for transaction in [bad(&world), good.clone()] {
+            let refused = post_from(&mut pool, &mut world, source, &transaction);
+            beyond.push(refused.expect_err("over the budget").refusal);
+        }
+        assert_eq!(pool.evidence_verifications(), verified);
+    }
+    assert_eq!(beyond[0].code, PoolCode::Retry);
+    assert_eq!(beyond[0].reason, "view_unavailable");
+    assert!(beyond.iter().all(|refusal| *refusal == beyond[0]));
+    for source in [Source::Local, Source::Api(ip(2)), Source::Peer(ip(2))] {
+        let forged = bad(&world);
+        let refused = post_from(&mut pool, &mut world, source, &forged);
+        assert_eq!(reason(&refused), Some("evidence_signature"), "{source:?}");
+    }
+    // The next block starts the count again.
+    world.advance(1);
+    post_from(&mut pool, &mut world, Source::Api(ip(1)), &good).expect("a new block");
+}
+
 /// One peer's full batch of forged evidence objects, each against a registered validator and each
 /// distinct: only the peer's budget of them is verified, the rest are answered `view_unavailable`
 /// without a verification, and none is admitted.

@@ -11,9 +11,9 @@ use super::locks::{self, LockClock};
 use super::state_read::{at_one_tip, key_id_text, public_key_text, validator_summary};
 use crate::context::ApiContext;
 use crate::errors::{ApiCode, ApiError};
-use crate::facts::{Facts, currency_of};
+use crate::facts::Facts;
 use crate::request::{Fields, PartialBlock, account_identifier, resolve_block_at};
-use crate::response::{self, Answer, Reply, currency};
+use crate::response::{self, Answer, Reply};
 use crate::text;
 
 /// What `/account/balance` and `/account/all-balances` ask: the account, the block (the tip is
@@ -172,24 +172,16 @@ async fn judge_currencies(
     layer: bool,
 ) -> Result<Vec<AssetId>, ApiError> {
     let existing = context.state.assets().await?;
+    let named = currencies.iter().map(|asked| asked.asset).collect();
+    let facts = Facts::for_assets(context, named, layer).await?;
     let mut judged = Vec::with_capacity(currencies.len());
     for asked in currencies {
         if !existing.contains(&asked.asset) {
             return Err(ApiError::new(ApiCode::CurrencyUnknown));
         }
-        let record = match layer && !asked.asset.is_root() {
-            true => context.state.asset_record(asked.asset).await?,
-            false => None,
-        };
-        let shown = match &record {
-            Some(record) => Some(currency_of(
-                &asked.asset,
-                record.symbol.as_str(),
-                record.decimals.get(),
-            )),
-            None => currency(&asked.asset),
-        }
-        .ok_or_else(|| ApiError::new(ApiCode::CurrencyUnknown))?;
+        let shown = facts
+            .currency(&asked.asset)
+            .ok_or_else(|| ApiError::new(ApiCode::CurrencyUnknown))?;
         let symbol = shown.get("symbol").and_then(Value::as_str);
         let decimals = shown.get("decimals").and_then(Value::as_u64);
         if symbol != Some(asked.symbol.as_str()) || decimals != Some(asked.decimals) {
@@ -213,12 +205,15 @@ async fn balance_answer(
     };
     let account = context.state.account(query.address).await?;
     let stamp = response::stamp(context)?;
-    let held: Vec<AssetId> = account
-        .iter()
-        .flat_map(|account| account.balances().map(|(asset, _)| *asset))
-        .chain(requested.iter().flatten().copied())
-        .collect();
-    let facts = Facts::for_assets(context, held, layer).await?;
+    // Only what the answer shows: the currencies asked for, or every asset the account holds.
+    let shown: Vec<AssetId> = match &requested {
+        Some(assets) => assets.clone(),
+        None => account
+            .iter()
+            .flat_map(|account| account.balances().map(|(asset, _)| *asset))
+            .collect(),
+    };
+    let facts = Facts::for_assets(context, shown, layer).await?;
     let list = balances(account.as_ref(), requested.as_deref(), &facts)?;
     Ok((stamp, account, list))
 }

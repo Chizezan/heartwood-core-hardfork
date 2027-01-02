@@ -54,16 +54,45 @@ const ANSWER_ENTRIES: usize = 16;
 type Cell = Arc<Mutex<Option<Map<String, Value>>>>;
 
 /// The most voter lines the kept measurements hold together ([`Reader::keep_settled`]): a
-/// measurement that would pass it is not kept, and the next request measures it again from the
-/// start.
+/// measurement that would pass it is not kept, and the next request measures again from the older
+/// one that stays, or from the start when there is none.
 const SETTLED_LINES: usize = 1_000_000;
 
-/// The measurement of each validator at the newest block it was asked at, and the voter lines
-/// they hold together.
+/// The least time between two lines of the log about a measurement that was not kept.
+const TOLD_EVERY: Duration = Duration::from_secs(3_600);
+
+/// The measurements of one validator, the one at the newest block first.
+pub(crate) type Measurements = Vec<(Tip, Arc<Settled>)>;
+
+/// The voter lines the newest of `held` and an older one hold together.
+fn lines_of(held: &[(Tip, Arc<Settled>)]) -> usize {
+    let mut newer = &Settled::default();
+    held.iter().fold(0, |lines, (_, settled)| {
+        let own = settled.lines_beside(newer);
+        newer = settled;
+        lines.saturating_add(own)
+    })
+}
+
+/// The measurement of each validator at the newest block it was asked at and one at an older
+/// block, and the voter lines they hold together.
 #[derive(Debug, Default)]
 struct Kept {
-    by_validator: HashMap<[u8; 32], (Tip, Arc<Settled>)>,
+    by_validator: HashMap<[u8; 32], Measurements>,
     lines: usize,
+    /// When the log last said that a measurement was not kept.
+    told: Option<Instant>,
+}
+
+impl Kept {
+    /// Whether the log says now that a measurement was not kept: once in [`TOLD_EVERY`].
+    fn tells(&mut self, now: Instant) -> bool {
+        let due = (self.told).is_none_or(|at| now.saturating_duration_since(at) >= TOLD_EVERY);
+        if due {
+            self.told = Some(now);
+        }
+        due
+    }
 }
 
 /// The connections of a reader: the idle ones and how many are open in all.
@@ -287,34 +316,45 @@ impl Reader {
         Ok(answer)
     }
 
-    /// The measurement of `validator` kept at the newest block it was asked at, with that block.
-    /// The caller checks that the block is still in the chain it reads.
-    pub(crate) fn settled(&self, validator: &[u8; 32]) -> Option<(Tip, Arc<Settled>)> {
+    /// The measurements of `validator` kept, each with its block: at the newest block it was asked
+    /// at, and at an older one. The caller checks that the blocks are still in the chain it reads.
+    pub(crate) fn settled(&self, validator: &[u8; 32]) -> Measurements {
         let kept = self.settled.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.by_validator.get(validator).cloned()
+        kept.by_validator
+            .get(validator)
+            .cloned()
+            .unwrap_or_default()
     }
 
-    /// Keep the measurement of `validator` at the block `at`, in place of one at an older block or
-    /// one the caller found taken back (`stale`), within [`SETTLED_LINES`].
-    pub(crate) fn keep_settled(
-        &self,
-        validator: [u8; 32],
-        at: Tip,
-        settled: Arc<Settled>,
-        stale: bool,
-    ) {
+    /// Keep `held`, the measurement of `validator` at a block and one at an older block, in place
+    /// of those whose newest block is older or that the caller found taken back (`stale`), within
+    /// [`SETTLED_LINES`]: without the older one when both do not fit. When the newer one alone does
+    /// not fit, those kept before stay.
+    pub(crate) fn keep_settled(&self, validator: [u8; 32], mut held: Measurements, stale: bool) {
         let mut kept = self.settled.lock().unwrap_or_else(PoisonError::into_inner);
         let before = kept.by_validator.get(&validator);
-        if before.is_some_and(|(tip, _)| tip.height > at.height) && !stale {
+        let height = |list: &Measurements| list.first().map(|(tip, _)| tip.height);
+        if before.and_then(height) > height(&held) && !stale {
             return;
         }
-        if let Some((_, old)) = kept.by_validator.remove(&validator) {
-            kept.lines = kept.lines.saturating_sub(old.lines());
+        let others = (kept.lines).saturating_sub(before.map_or(0, |old| lines_of(old)));
+        while !held.is_empty() {
+            let lines = others.saturating_add(lines_of(&held));
+            if lines <= SETTLED_LINES {
+                kept.lines = lines;
+                kept.by_validator.insert(validator, held);
+                return;
+            }
+            held.pop();
         }
-        let lines = settled.lines();
-        if kept.lines.saturating_add(lines) <= SETTLED_LINES {
-            kept.lines = kept.lines.saturating_add(lines);
-            kept.by_validator.insert(validator, (at, settled));
+        if stale {
+            kept.lines = others;
+            kept.by_validator.remove(&validator);
+        }
+        if kept.tells(Instant::now()) {
+            heartwood_kernel::warning!(
+                "Indexer: the memory for the measurements of reward sharing is full; a validator whose newest one does not fit is measured from an older block at each request, which takes longer"
+            );
         }
     }
 
@@ -441,6 +481,7 @@ impl Drop for Lease<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::measure::tests::settled_of;
     use crate::routes::MAX_BODY_BYTES;
 
     /// How many totals `reader` remembers.
@@ -522,6 +563,71 @@ pub(crate) mod tests {
             id: [u8::try_from(height).unwrap_or(u8::MAX); 32],
             timestamp: height,
         }
+    }
+
+    #[test]
+    fn a_measurement_that_does_not_fit_leaves_the_older_one() {
+        let reader = reader();
+        let of_validator = [1; 32];
+        let keep = |at: u32, lines: u8, stale: bool| {
+            let held = vec![(tip(at), Arc::new(settled_of(lines)))];
+            reader.keep_settled(of_validator, held, stale);
+        };
+        let held = || {
+            let kept = reader.settled(&of_validator);
+            kept.first()
+                .map(|(at, settled)| (at.height, settled.lines()))
+        };
+        keep(1, 2, false);
+        assert_eq!(held(), Some((1, 2)));
+        // The measurements of other validators take all but one of the lines.
+        reader.settled.lock().unwrap().lines = SETTLED_LINES - 1;
+        keep(2, 5, false);
+        assert_eq!(
+            held(),
+            Some((1, 2)),
+            "the older one is where the next starts"
+        );
+        assert_eq!(reader.settled.lock().unwrap().lines, SETTLED_LINES - 1);
+        keep(3, 3, false);
+        assert_eq!(held(), Some((3, 3)), "one that fits takes its place");
+        assert_eq!(reader.settled.lock().unwrap().lines, SETTLED_LINES);
+        // One whose block was taken back is no start for anything.
+        keep(3, 4, true);
+        assert_eq!(held(), None);
+        assert_eq!(reader.settled.lock().unwrap().lines, SETTLED_LINES - 3);
+    }
+
+    #[test]
+    fn the_older_measurement_gives_way_when_both_do_not_fit() {
+        let reader = reader();
+        let pair = || {
+            vec![
+                (tip(2), Arc::new(settled_of(3))),
+                (tip(1), Arc::new(settled_of(2))),
+            ]
+        };
+        let blocks = || -> Vec<u32> {
+            let kept = reader.settled(&[1; 32]);
+            kept.iter().map(|(at, _)| at.height).collect()
+        };
+        reader.keep_settled([1; 32], pair(), false);
+        assert_eq!(blocks(), [2, 1]);
+        assert_eq!(reader.settled.lock().unwrap().lines, 5);
+        reader.settled.lock().unwrap().lines = SETTLED_LINES + 1;
+        reader.keep_settled([1; 32], pair(), false);
+        assert_eq!(blocks(), [2]);
+        assert_eq!(reader.settled.lock().unwrap().lines, SETTLED_LINES - 1);
+    }
+
+    #[test]
+    fn a_full_memory_is_told_once_an_hour() {
+        let mut kept = Kept::default();
+        let start = Instant::now();
+        assert!(kept.tells(start));
+        assert!(!kept.tells(start + TOLD_EVERY - Duration::from_secs(1)));
+        assert!(kept.tells(start + TOLD_EVERY));
+        assert!(!kept.tells(start + TOLD_EVERY));
     }
 
     #[test]

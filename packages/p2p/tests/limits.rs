@@ -699,6 +699,51 @@ async fn a_full_stranger_pool_makes_room_for_a_new_address() {
     assert!(!closed_socket_of(&bench, peer(2)));
 }
 
+/// The socket closed to make room has said nothing yet, has not sent its hello, or has made no
+/// request: its peer had no time to, and is not banned for it.
+#[tokio::test(start_paused = true)]
+async fn a_socket_closed_to_make_room_bans_nobody() {
+    for stage in 0..3 {
+        let bench = Bench::with(ServerOptions {
+            max_inbound_connections: 5,
+            reserved_inbound_connections: 1,
+            ..options()
+        })
+        .await;
+        // Synced long ago: a socket that closes with no request made is banned otherwise.
+        bench.fakes.node.set_first_synced(Some(SYNCED));
+        let mut held = Vec::new();
+        for ip in [peer(2), peer(3), far_block(1)] {
+            held.push(bench.raw(ip).await.expect("within the total"));
+        }
+        let (mut silent, served) = tokio::io::duplex(64 * 1024);
+        bench.server.accept(Box::new(served), peer(4));
+        if stage == 0 {
+            sleep(ms(10)).await;
+            held.push(bench.raw(far_block(2)).await.expect("makes room"));
+            assert!(closed_by_server(&mut silent).await);
+        } else {
+            let mut raw = Raw::open(silent).await.expect("within the total");
+            if stage == 2 {
+                raw.hello().await;
+            }
+            held.push(bench.raw(far_block(2)).await.expect("makes room"));
+            assert_eq!(raw.next().await, Sent::Ended);
+        }
+        sleep(ms(10)).await;
+        assert_eq!(bench.server.ban_reason(peer(4)), None, "stage {stage}");
+        // It comes back when there is room. One that leaves by itself without a request is banned.
+        drop(held);
+        sleep(ms(10)).await;
+        drop(bench.raw(peer(4)).await.expect("not banned"));
+        sleep(ms(10)).await;
+        assert_eq!(
+            bench.server.ban_reason(peer(4)).as_deref(),
+            Some("Did not make an endpoint request")
+        );
+    }
+}
+
 /// Whether the server has already closed `client`, without waiting.
 fn already_closed(client: &mut tokio::io::DuplexStream) -> bool {
     use futures_util::FutureExt;

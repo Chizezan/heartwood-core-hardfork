@@ -1,6 +1,6 @@
 //! Error types of the crate.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
@@ -13,6 +13,18 @@ pub enum DatabaseError {
     /// SQLite could not open the file or refused a statement.
     #[error("SQLite: {0}")]
     Sqlite(String),
+    /// SQLite found the file damaged. The text says what the operator does.
+    #[error("SQLite: {}: {}", .0, DAMAGED)]
+    Damaged(String),
+    /// This user may not write the database file or a file beside it, or make one in their
+    /// directory. The text names the files.
+    #[error("cannot use the database {}: {detail}: the node reads and writes this file and the files {} and {} beside it, and makes those two where they are missing: check the owner and the permissions of each of them and of their directory", path.display(), beside(path, "-wal"), beside(path, "-shm"))]
+    Access {
+        /// The database file.
+        path: PathBuf,
+        /// What SQLite answered.
+        detail: String,
+    },
     /// The directory of the database file could not be created.
     #[error("cannot create {}: {detail}", path.display())]
     Directory {
@@ -68,6 +80,11 @@ pub enum DatabaseError {
     Busy,
 }
 
+/// The path of the file SQLite keeps beside `path` under `suffix`.
+fn beside(path: &Path, suffix: &str) -> String {
+    format!("{}{suffix}", path.display())
+}
+
 /// What an operator does with a store this build does not read: delete the store and let the node
 /// sync the chain again. One literal, which both texts below take.
 macro_rules! remedy {
@@ -80,6 +97,11 @@ macro_rules! remedy {
 
 /// The text of `remedy!`, for the store that misses a table.
 const REMEDY: &str = remedy!();
+
+/// What an operator does with a damaged store, whether SQLite or the store's own checks
+/// ([`crate::ChainRead::integrity`]) found the damage: a store synced again onto a failing disk
+/// would be damaged again, so the disk comes first.
+pub const DAMAGED: &str = concat!("check the disk first, then stop the node, ", remedy!());
 
 /// What an operator does with a store of another schema version. A store of version 3 is changed
 /// to version 4 in place by the node's own open at its next start (`Database::open`), so a reader
@@ -113,6 +135,9 @@ impl From<rusqlite::Error> for DatabaseError {
             && failure.code == rusqlite::ErrorCode::OperationInterrupted
         {
             return DatabaseError::Busy;
+        }
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt) {
+            return DatabaseError::Damaged(error.to_string());
         }
         DatabaseError::Sqlite(error.to_string())
     }

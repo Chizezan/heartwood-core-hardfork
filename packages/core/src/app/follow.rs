@@ -68,13 +68,18 @@ where
             Refresh::Reseed => self.monitor.accept_missing_seeds().await,
             Refresh::Discover => {
                 if self.monitor.discover_peers(false, true, true).await {
-                    self.monitor.cleanse_peers(CleanseOptions::default()).await;
+                    let options = CleanseOptions {
+                        leave_paused: true,
+                        ..CleanseOptions::default()
+                    };
+                    self.monitor.cleanse_peers(options).await;
                 }
             }
             Refresh::AfterFork => self.monitor.refresh_peers_after_fork().await,
             Refresh::Reverify => {
                 let forced = CleanseOptions {
                     force_ping: true,
+                    leave_paused: true,
                     ..CleanseOptions::default()
                 };
                 self.monitor.cleanse_peers(forced).await;

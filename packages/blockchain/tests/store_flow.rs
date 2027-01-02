@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{Knobs, LATE, Limits, Net, Scratch};
+use common::{Knobs, LATE, Limits, Net, Scratch, put_undo, swell_undo};
 use heartwood_blockchain::{
     ChainRules, ChainStore, PinnedGenesis, Processed, ReplayReason, RestorePath, Restored,
     RollbackRefusal, StartError, StoreError, restore, rollback,
@@ -16,7 +16,8 @@ use heartwood_blockchain::{
 use heartwood_database::{ChainRead, ChainWrite};
 use heartwood_kernel::log::__private::tracing;
 use heartwood_state::State;
-use heartwood_state::persist::export_records;
+use heartwood_state::journal::JOURNAL_BYTES;
+use heartwood_state::persist::{encode_block_undo, export_records};
 
 fn start(net: &Net, scratch: &Scratch) -> (ChainStore, Restored) {
     let mut store = scratch.open();
@@ -315,6 +316,94 @@ fn a_start_says_that_it_restores_the_stored_chain_and_how_it_got_the_state() {
     );
 }
 
+/// A store of ordinary records: the start puts every record back in memory, each the one stored.
+#[test]
+fn a_start_puts_back_every_undo_record_of_ordinary_blocks_and_says_nothing_of_it() {
+    let net = Net::new(3, 4, Limits::default());
+    let scratch = Scratch::new("undo-ordinary");
+    let (mut store, first) = start(&net, &scratch);
+    let mut state = first.state;
+    for n in 0..9 {
+        step(&net, &mut store, &mut state, n, 0);
+    }
+    drop(store);
+    assert_eq!(start_lines(&net, &scratch).len(), 2);
+    let (store, restored) = start(&net, &scratch);
+    assert_eq!(restored.state.journal().len(), 9);
+    for height in 2..=10 {
+        let held = restored.state.undo_at(height).expect("a record in memory");
+        let stored = store.database().undo(height).unwrap().expect("a record");
+        assert_eq!(encode_block_undo(held).unwrap(), stored.record, "{height}");
+    }
+}
+
+/// The start keeps undo records in memory, the newest first, only as far as the journal's bytes go,
+/// and says so in one line. A record below that is read all the same: one that does not read is a
+/// reason to replay, as ever.
+#[test]
+fn a_start_keeps_undo_records_only_as_far_as_the_journals_bytes_go_and_checks_the_older_ones() {
+    let net = Net::new(3, 4, Limits::default());
+    let scratch = Scratch::new("undo-cut");
+    let (mut store, first) = start(&net, &scratch);
+    let mut state = first.state;
+    for n in 0..9 {
+        step(&net, &mut store, &mut state, n, 0);
+    }
+    for height in [5, 7] {
+        swell_undo(&mut store, &net, height, JOURNAL_BYTES / 2);
+    }
+    drop(store);
+
+    let lines = start_lines(&net, &scratch);
+    let (mut store, restored) = start(&net, &scratch);
+    assert_eq!(restored.path, RestorePath::FromRecords);
+    assert_eq!(restored.reason, None);
+    assert_eq!(restored.state, state);
+    let held: Vec<u32> = (2..=10)
+        .filter(|height| restored.state.undo_at(*height).is_some())
+        .collect();
+    assert_eq!(held, [6, 7, 8, 9, 10]);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(
+        lines[1],
+        "Restoring the stored chain: the undo records of the newest 5 blocks are in memory; the 4 \
+         older ones stay in the store and are read when they are needed"
+    );
+
+    put_undo(&mut store, 3, vec![0xFF; 40]);
+    drop(store);
+    let (_store, replayed) = start(&net, &scratch);
+    assert_eq!(replayed.path, RestorePath::Replayed);
+    assert!(
+        matches!(&replayed.reason, Some(ReplayReason::RecordsRejected(text)) if text.contains("the undo record of height 3 does not read")),
+        "{:?}",
+        replayed.reason
+    );
+    assert_eq!(replayed.state, state);
+    assert_eq!(replayed.state.journal().len(), 9);
+}
+
+/// The newest record is put back whatever its size, as a running node keeps it.
+#[test]
+fn a_start_puts_the_newest_undo_record_back_when_it_alone_is_above_the_journals_bytes() {
+    let net = Net::new(3, 4, Limits::default());
+    let scratch = Scratch::new("undo-newest");
+    let (mut store, first) = start(&net, &scratch);
+    let mut state = first.state;
+    for n in 0..3 {
+        step(&net, &mut store, &mut state, n, 0);
+    }
+    state.revert_last_block().expect("a revert");
+    swell_undo(&mut store, &net, 4, JOURNAL_BYTES * 11 / 10);
+    drop(store);
+    let (_store, restored) = start(&net, &scratch);
+    let mut restored = restored.state;
+    assert_eq!(restored.newest_undo().map(|(height, _)| height), Some(4));
+    assert_eq!(restored.journal().len(), 1);
+    restored.revert_last_block().expect("a revert");
+    assert_eq!(restored, state);
+}
+
 #[test]
 fn blocks_stored_ahead_of_the_state_records_are_replayed_over() {
     let net = Net::new(3, 4, Limits::default());
@@ -403,6 +492,32 @@ fn snapshot_rollback_lands_on_the_last_block_of_a_finished_round_and_the_next_st
     assert!(store.database().integrity().unwrap().is_ok());
 }
 
+/// The height of the stored tip is a height of the stored chain: the rollback goes to the last block
+/// before its round, as for any other height of that round, and the next start replays.
+#[test]
+fn snapshot_rollback_at_the_height_of_the_tip_takes_the_round_of_the_tip_back() {
+    let net = Net::new(3, 4, Limits::default());
+    let scratch = Scratch::new("rollback-at-tip");
+    let (mut store, first) = start(&net, &scratch);
+    let mut state = first.state;
+    let mut states = vec![state.clone()];
+    for n in 0..10 {
+        step(&net, &mut store, &mut state, n, 0);
+        states.push(state.clone());
+    }
+    // The tip is block 11, in round 4 (heights 10 to 12): the last block of round 3 is 9.
+    let at = |height| rollback::plan(Some(height), None, 11, &net.milestones, no_slot);
+    let plan = at(11).expect("a plan");
+    assert_eq!((plan.target, plan.round, plan.current), (9, 4, 11));
+    assert_eq!(at(10).expect("a plan").target, plan.target);
+    let rolled = rollback::roll_back(&mut store, &plan).expect("the rollback");
+    assert_eq!((rolled.from, rolled.target, rolled.blocks), (11, 9, 2));
+    drop(store);
+    let (_store, restored) = start(&net, &scratch);
+    assert_eq!(restored.path, RestorePath::Replayed);
+    assert_eq!(restored.state, states[8]);
+}
+
 #[test]
 fn a_rollback_that_cannot_land_or_is_not_asked_for_is_refused_with_the_references_lines() {
     let net = Net::new(3, 4, Limits::default());
@@ -415,9 +530,9 @@ fn a_rollback_that_cannot_land_or_is_not_asked_for_is_refused_with_the_reference
         RollbackRefusal::Invalid { height: -4 }
     );
     assert_eq!(
-        refusal(Some(10), None),
-        RollbackRefusal::NotBelowCurrent {
-            height: 10,
+        refusal(Some(11), None),
+        RollbackRefusal::AboveCurrent {
+            height: 11,
             current: 10
         }
     );
@@ -429,7 +544,7 @@ fn a_rollback_that_cannot_land_or_is_not_asked_for_is_refused_with_the_reference
             current: 10
         }
     );
-    let lines: Vec<String> = refusal(Some(10), None)
+    let lines: Vec<String> = refusal(Some(11), None)
         .lines()
         .into_iter()
         .map(|(_, text)| text)
@@ -438,9 +553,100 @@ fn a_rollback_that_cannot_land_or_is_not_asked_for_is_refused_with_the_reference
         lines,
         vec![
             "Rolling back the blockchain".to_owned(),
-            "Rollback height 10 is not less than the current height 10".to_owned()
+            "Rollback height 11 is above the current height 10".to_owned()
         ]
     );
+}
+
+/// Every page of a store overwritten in turn, as a disk fault does: a start that stops on it says
+/// what an operator does, whether SQLite or the store's own checks found the damage.
+#[test]
+fn a_start_that_stops_on_a_damaged_store_says_what_to_do() {
+    let net = Net::new(3, 4, Limits::default());
+    let scratch = Scratch::new("damaged-start");
+    let (mut store, first) = start(&net, &scratch);
+    let mut state = first.state;
+    for n in 0..9 {
+        step(&net, &mut store, &mut state, n, 0);
+    }
+    drop(store);
+    let path = scratch.settings().path;
+    let whole = std::fs::read(&path).expect("the store");
+    let (mut by_sqlite, mut by_checks) = (0, 0);
+    // The first page holds SQLite's own header: without it the file is no database at all.
+    for page in 1..whole.len() / 4096 {
+        let mut damaged = whole.clone();
+        damaged[page * 4096..(page + 1) * 4096].fill(0x5a);
+        std::fs::write(&path, damaged).expect("written");
+        let started = heartwood_blockchain::restore::open_for_restore(
+            &scratch.settings(),
+            &net,
+            &net.pinned,
+            &net.genesis.bytes,
+        )
+        .and_then(|mut store| restore(&mut store, &net, &net.pinned, &net.genesis.bytes));
+        for beside in ["blockchain.db-wal", "blockchain.db-shm"] {
+            let _ = std::fs::remove_file(path.with_file_name(beside));
+        }
+        let Err(error) = started else { continue };
+        let text = error.to_string();
+        if matches!(error, StartError::Integrity(_)) {
+            by_checks += 1;
+        } else if text.contains("malformed") {
+            by_sqlite += 1;
+        } else {
+            continue;
+        }
+        for part in [
+            "check the disk first",
+            "stop the node",
+            "delete the `database` directory of the node's data directory",
+            "nothing else there (the forger's signing record is kept",
+        ] {
+            assert!(text.contains(part), "page {page}: {part}: {text}");
+        }
+    }
+    assert!(by_sqlite > 0 && by_checks > 0, "{by_sqlite} {by_checks}");
+}
+
+/// A store that this user may read and not write is refused before the node serves: the message
+/// names the file and the two beside it. SQLite makes those two with the mode of the store, so the
+/// mode of the store given back alone is not enough, and with that of all three the start goes on.
+#[test]
+fn a_start_on_a_store_it_may_not_write_is_refused_and_names_the_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let net = Net::new(3, 4, Limits::default());
+    let scratch = Scratch::new("read-only-start");
+    drop(start(&net, &scratch));
+    let settings = scratch.settings();
+    let files = ["blockchain.db", "blockchain.db-wal", "blockchain.db-shm"]
+        .map(|name| settings.path.with_file_name(name));
+    let set = |file: &std::path::Path, mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(file, mode).expect("the mode");
+    };
+    let refused = || {
+        let opened = heartwood_blockchain::restore::open_for_restore(
+            &settings,
+            &net,
+            &net.pinned,
+            &net.genesis.bytes,
+        );
+        let text = opened.expect_err("the start stops").to_string();
+        for file in &files {
+            assert!(text.contains(&file.display().to_string()), "{text}");
+        }
+        assert!(text.contains("the owner and the permissions"), "{text}");
+    };
+    set(&files[0], 0o444);
+    refused();
+    set(&files[0], 0o600);
+    assert!(files[2].exists());
+    refused();
+    for file in &files {
+        set(file, 0o600);
+    }
+    drop(start(&net, &scratch));
 }
 
 /// The same network under another milestone file or another chain id.

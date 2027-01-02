@@ -1,11 +1,12 @@
 //! `heartwood top`: the token's running instances across its networks, with `status`'s columns;
 //! `--network` and `--role` narrow them, `--json` prints them as JSON. With none running it exits
-//! 1, saying so (`[]` on standard output with `--json`).
+//! 1, saying so (`[]` on standard output with `--json`). A flag that can name no instance is a
+//! usage error, exit status 2.
 
 use std::process::ExitCode;
 
 use clap::Args;
-use heartwood_cli::Role;
+use heartwood_cli::{Role, errln, out};
 
 /// The flags of `top`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
@@ -26,6 +27,11 @@ pub struct Top {
 
 /// Run `top`.
 pub fn run(top: Top) -> ExitCode {
+    let flags = (top.token.as_deref(), top.network.as_deref());
+    if let Err(error) = heartwood_cli::instance::check_flags(flags) {
+        errln!("error: {error}");
+        return ExitCode::from(2);
+    }
     let token = top
         .token
         .unwrap_or_else(|| heartwood_cli::instance::DEFAULT_TOKEN.to_owned());
@@ -36,12 +42,12 @@ pub fn run(top: Top) -> ExitCode {
     let rows = heartwood_cli::top::top_where(&token, &root, keep).map_err(|e| e.to_string());
     let table = rows.and_then(|rows| match (rows.is_empty(), top.json) {
         (true, true) => {
-            print!("{}", heartwood_cli::process_table::render_json(&rows));
+            out!("{}", heartwood_cli::process_table::render_json(&rows));
             Err(heartwood_cli::top::NONE_RUNNING.to_owned())
         }
         (true, false) => Err(heartwood_cli::top::NONE_RUNNING.to_owned()),
         (false, true) => Ok(heartwood_cli::process_table::render_json(&rows)),
         (false, false) => Ok(heartwood_cli::process_table::render(&rows)),
     });
-    crate::exit(table.map(|text| print!("{text}")))
+    crate::exit(table.map(|text| out!("{text}")))
 }

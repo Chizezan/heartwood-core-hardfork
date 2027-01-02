@@ -110,11 +110,13 @@ need-name = $(if $(NAME),,$(error set NAME, the corpus under CORPUS=$(CORPUS)))
 # forging run's live check, which reads IMAGE itself. A record of a live run's check (live-check,
 # api-compare, live-resources, p2p-compare, await-report, suites) also names the devnet tooling
 # each run was made with, from its run directory's tooling.sha256. The default tested paths hold the code, the workspace's
-# manifest and lockfile, this file and the check scripts the gate targets run.
+# manifest and lockfile, the vendored crates and cargo's settings, the vectors and the Python references the code is
+# judged against, this file and the check scripts the gate targets run.
 GATE_RECORDS  ?=
 LEDGER_DIR    ?=
 BASELINE_CRITERIA ?=
 GATE_TESTED   ?= packages tools/txgen tools/difftest fuzz Cargo.toml Cargo.lock Makefile \
+                 vendor .cargo vectors tools/idref tools/seedbed-model tools/finality-ref \
                  tools/check-layers.sh tools/check-lines.sh tools/test-integration.sh tools/gate-record.sh \
                  tools/fuzz-run.sh
 GATE_LEDGER   ?=
@@ -143,7 +145,7 @@ need-criteria = $(if $(BASELINE_CRITERIA),,$(error set BASELINE_CRITERIA, the ba
         l1 corpus-import corpus-judge corpus-verify l2 l2-synthetic l2-restart crash-test pool-bench \
         layers licences lines lines-compiled lines-if-tokei l2-processor relay-binary relay-image live live-check api-compare doc \
         test-integration rollback-replay p2p-compare await-report scenario suites live-resources \
-        stubs test-targets fuzz-manifest partition-tool-test testpeer-tool-test release-tool-test l1-long fuzz-long fuzz-pq2 ledger-merge gate-baseline gated
+        stubs test-targets fuzz-manifest gate-tool-test partition-tool-test testpeer-tool-test release-tool-test l1-long fuzz-long fuzz-pq2 ledger-merge gate-baseline gated
 
 help: ## this list
 	@grep -hE '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/' | awk -F'\t' '{ printf "  make %-15s %s\n", $$1, $$2 }'
@@ -152,15 +154,16 @@ help: ## this list
 # Keep the gates visible as direct prerequisites for CI. Only a check run needs the tools
 # before any gate starts. Standalone targets such as build remain independent.
 CHECK_GATES := build clippy fmt-check test test-integration release-check layers \
-               licences stubs test-targets fuzz-manifest partition-tool-test testpeer-tool-test release-tool-test \
+               licences stubs test-targets fuzz-manifest gate-tool-test partition-tool-test testpeer-tool-test release-tool-test \
                doc lines-if-tokei check-vendor test-memlock test-keystore test-update
 check: check-prereqs $(CHECK_GATES) ## build, clippy, fmt check, tests, release check, layers, licences, stubs, rustdoc, ceilings, vendored copies, fuzz manifest
 ifneq ($(filter check,$(MAKECMDGOALS)),)
 $(CHECK_GATES) ops-doc-check ops-doc-check-paths test-cli test-operator: | check-prereqs
 endif
 
-check-prereqs: ## the programs make check needs besides Rust (check-vendor, its last step, needs curl and jq)
+check-prereqs: ## the programs make check needs besides Rust (check-vendor, its last step, needs curl and jq; the tests of the tools python3)
 	@for tool in curl jq; do command -v $$tool >/dev/null 2>&1 || { echo "check: $$tool not found; install it and rerun (make check-vendor needs it)" >&2; exit 1; }; done
+	@command -v python3 >/dev/null 2>&1 || { echo "check: python3 not found; install it and rerun (the tests of the tools need it, such as make gate-tool-test)" >&2; exit 1; }
 
 build: ## cargo build (the workspace members)
 	$(TOOLCHAIN) && cargo build --locked
@@ -322,7 +325,7 @@ licences: ## every crate's licence agrees with REUSE.toml; no Apache-2.0 crate d
 
 .PHONY: excluded
 excluded: ## the crates and tools that are not workspace members yet, with the milestone that brings each back
-	@printf '%s\n' $(EXCLUDED_UNTIL) | tr '=' ' ' | awk '{ printf "  %-18s returns at %s\n", $$1, $$2 }'
+	@$(if $(strip $(EXCLUDED_UNTIL)),printf '%s\n' $(EXCLUDED_UNTIL) | tr '=' ' ' | awk '{ printf "  %-18s returns at %s\n"$(comma) $$1$(comma) $$2 }',echo "  none")
 
 lines: ## code lines per crate against the review ceilings (tokei, test code excluded)
 	$(TOOLCHAIN) && tools/check-lines.sh
@@ -362,6 +365,21 @@ test-targets: ## every tests/*.rs is built by a target or excluded with a reason
 fuzz-manifest: ## every fuzz/fuzz_targets/*.rs has one [[bin]] entry and every entry has its file
 	tools/check-fuzz-manifest.sh
 	tools/check-fuzz-manifest-test.sh
+
+# The gate tools' own tests (plain Python, no build): the devnet launcher and the endpoint stand-in, which
+# start no devnet, no node and no indexer, the check of the removed names, the paths of a gate record, the texts of the
+# deliberate breaks, and the verdicts of the model suite and of the two readings of the asset rules. The finality
+# simulator answers the stored vectors of the rounds, the codec, the evidence, the sets and the recovery (seconds).
+gate-tool-test: ## the tests of the gate tools (tools/gate-devnet-test.sh, tools/id-clean-check.sh, GATE_TESTED, the texts of the deliberate breaks, the verdicts of the model checks) and the finality simulator against its stored vectors
+	tools/check-governance-test.sh
+	tools/gate-devnet-test.sh
+	python3 -W error -B tools/id_clean_check_test.py
+	python3 -W error -B tools/gate_tested_test.py
+	python3 -W error -B tools/mutant_texts_test.py
+	python3 -W error -B tools/finality-model/run_suite_test.py
+	cd $(SEEDBED_MODEL_DIR) && $(PYTHON) -W error -B -m unittest tests.test_indep_checks
+	cd tools/finality-sim && $(PYTHON) -W error -B -m unittest tests.test_more
+	cd tools/finality-sim && $(PYTHON) -W error -B check_vectors_more.py ../finality-ref/vectors
 
 # The devnet partition tool's own tests (plain Python, no build).
 partition-tool-test: ## the tests of tools/devnet_partition.py
@@ -733,7 +751,7 @@ endif
 # compares every help page with its checked-in text.
 .PHONY: test-operator
 test-operator: ## operator commands, API contracts and local devnet helpers
-	$(TOOLCHAIN) && cargo test --locked -p heartwood-core --test colon --test config_service --test doctor_run_files --test fin4_checkpoint_cmd --test options_doc --test recovery_commands --test top_env --test openapi --test ac_served_chain --test fin39_indexer --test fin38_anchor_hold --test key_command --test help_snapshots
+	$(TOOLCHAIN) && cargo test --locked -p heartwood-core --test colon --test config_service --test doctor_run_files --test fin4_checkpoint_cmd --test options_doc --test recovery_commands --test top_env --test openapi --test ac_served_chain --test fin39_indexer --test fin38_anchor_hold --test key_command --test help_snapshots --test temporary_files
 	$(TOOLCHAIN) && cargo test --locked -p heartwood-core --features test-program --test cli_matrix --test update_cmd
 	$(TOOLCHAIN) && cargo test --locked -p heartwood-api --lib --test chain_routes
 	$(TOOLCHAIN) && cargo test --locked -p heartwood-indexer --test routes --test options_fees_routes --test network_routes --test schema_version

@@ -216,7 +216,7 @@ fn doctor_reads_the_election_floor_by_entry_height_even_inside_a_round() {
     );
     assert_eq!(upgrade(), Some((at, "0.2.0".into())));
     let floor = |version, height| view.floor(&relay, version, height).unwrap();
-    assert_eq!(view.build().version, "0.2.3");
+    assert_eq!(view.build().version, "0.2.4");
     for old in ["0.1.0", "0.2.0-testnet.1"] {
         let before = floor(old, at - 1);
         assert!(!before.refused_now);
@@ -345,7 +345,7 @@ fn doctor_fails_the_forger_s_configuration_that_lists_a_package_twice() {
         .filter(|f| f.subject == heartwood_cli::doctor::seams::Subject::Forger)
         .collect();
     assert_eq!(forger.len(), 1, "{:#?}", report.findings);
-    assert_eq!(forger[0].advice.key, "refused", "{:#?}", forger[0]);
+    assert_eq!(forger[0].advice.key, "refused-file", "{:#?}", forger[0]);
 }
 
 /// An IPv6 glob in the relay's lists that matches no peer: the relay starts with it, and the
@@ -415,5 +415,225 @@ fn doctor_warns_of_a_list_entry_that_matches_no_peer() {
     ] {
         assert!(shown.contains(part), "{part}: {shown}");
     }
-    assert_eq!(load("203.0.113.0/24").0, "refused");
+    assert_eq!(load("203.0.113.0/24").0, "refused-file");
+}
+
+/// The options that the start of a relay and of an indexer reads before anything runs, those of the
+/// pool, the database and the blockchain among them: one that the start refuses fails the doctor's
+/// `config.load`, and the text names the file.
+#[test]
+fn doctor_fails_an_option_of_the_pool_the_database_or_the_blockchain_that_the_start_refuses() {
+    use heartwood_cli::doctor::registry::CheckId;
+    use heartwood_cli::doctor::report::Status;
+    use heartwood_cli::doctor::seams::Subject;
+    use heartwood_cli::doctor::{
+        DoctorOptions, DoctorScope, HostWorld, RoleSelection, render, run,
+    };
+    use serde_json::{Value, json};
+    use std::fs;
+
+    let node = Node::new("refused-options", "");
+    let network = json!({
+        "name": "devnet", "chainId": 1, "hrp": "tice",
+        "ports": {"api": 6003, "p2p": 6002, "indexer": 6004},
+        "epoch": "2026-01-01T00:00:00Z", "genesisHash": "06".repeat(32),
+    });
+    node.write("crypto/network.json", &network.to_string());
+    node.write(
+        "crypto/milestones.json",
+        r#"{"milestones":[{"height":1,"activeValidators":6,"blockTime":8}]}"#,
+    );
+    node.write("crypto/genesisBlock.json", "{}");
+    node.write("crypto/exceptions.json", "{}");
+    let relay = json!({"ip": "192.0.2.1", "port": 6002, "nodeId": "01".repeat(32)});
+    node.write("peers.json", &json!({"list": [relay]}).to_string());
+    let path = node.config().join("app.json");
+    let mut first: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let mut plugins = first["relay"]["plugins"].as_array().unwrap().clone();
+    plugins.retain(|plugin| plugin["package"] != "heartwood-api");
+    plugins.push(json!({"package": "heartwood-indexer"}));
+    first["indexer"] = json!({ "plugins": plugins });
+    let mut instance = node.instance(Role::Relay);
+    instance.network = "devnet".into();
+    fs::create_dir_all(instance.lock_path().parent().unwrap()).unwrap();
+    fs::write(instance.lock_path(), "").unwrap();
+    // The finding on each role, with `option` in the entry of `package` and `line` in the .env.
+    let load = |package: &str, option: Value, line: &str| {
+        let mut app = first.clone();
+        for profile in ["relay", "indexer"] {
+            for plugin in app[profile]["plugins"].as_array_mut().unwrap() {
+                if plugin["package"] == package {
+                    plugin["options"] = option.clone();
+                }
+            }
+        }
+        fs::write(&path, app.to_string()).unwrap();
+        node.write(".env", line);
+        let view = node.view();
+        let scope = DoctorScope::of(&instance, None, None);
+        let world = HostWorld::new(&scope, &view);
+        [
+            (RoleSelection::Relay, Subject::Relay),
+            (RoleSelection::Indexer, Subject::Indexer),
+        ]
+        .map(|(roles, subject)| {
+            let options = DoctorOptions {
+                roles,
+                checks: vec![CheckId::parse("config.load").unwrap()],
+                ..DoctorOptions::default()
+            };
+            let report = run(&world, &scope, &options);
+            let of = report.findings.iter().find(|f| f.subject == subject);
+            let status = of.map(|finding| finding.status);
+            (status, render::render_text(&report, false))
+        })
+    };
+    for (status, shown) in load("heartwood-pool", json!({"maxTransactionsPerSender": 1}), "") {
+        assert_eq!(status, Some(Status::Pass), "{shown}");
+    }
+    let refused = [
+        ("heartwood-pool", json!({"maxTransactionsPerSender": 0}), ""),
+        (
+            "heartwood-pool",
+            json!({}),
+            "HEARTWOOD_MAX_TRANSACTIONS_IN_POOL=0\n",
+        ),
+        ("heartwood-database", json!({"apiConnectionTimeout": 0}), ""),
+        ("heartwood-blockchain", json!({"databaseRollback": 5}), ""),
+    ];
+    let mut wrong = Vec::new();
+    for (package, option, line) in refused {
+        for (status, shown) in load(package, option.clone(), line) {
+            let named = shown.contains("app.json");
+            if status != Some(Status::Fail) || !named {
+                wrong.push(format!("{package} {option} {line}: {shown}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "not refused, or the file not named: {wrong:#?}"
+    );
+}
+
+/// An `.env` with a line under each name of the API's settings: `config.load` warns of the nine and
+/// does not fail, and neither form of the report holds their value.
+#[test]
+fn doctor_warns_of_the_names_of_the_apis_settings_in_the_env_file() {
+    use heartwood_cli::doctor::registry::CheckId;
+    use heartwood_cli::doctor::report::Status;
+    use heartwood_cli::doctor::seams::Subject;
+    use heartwood_cli::doctor::{DoctorOptions, DoctorScope, HostWorld, render, run};
+    use serde_json::json;
+    use std::fs;
+
+    let limits = [
+        "DISABLED",
+        "WHITELIST",
+        "BLACKLIST",
+        "USER_LIMIT",
+        "USER_EXPIRES",
+    ];
+    let limits = limits.map(|name| format!("RATE_LIMIT_{name}"));
+    let names = ["HOST", "PORT", "DISABLED", "TRUST_PROXY"].map(String::from);
+    let lines = (names.into_iter().chain(limits)).map(|n| format!("HEARTWOOD_API_{n}=zq7391\n"));
+    let node = Node::new("env-api-names", &lines.collect::<String>());
+    let network = json!({
+        "name": "devnet",
+        "chainId": 1,
+        "hrp": "tice",
+        "epoch": "2026-01-01T00:00:00Z",
+        "genesisHash": "06".repeat(32),
+        "ports": {"p2p": 6102, "api": 6103, "indexer": 6104},
+    });
+    node.write("crypto/network.json", &network.to_string());
+    node.write(
+        "crypto/milestones.json",
+        r#"{"milestones":[{"height":1,"activeValidators":6,"blockTime":8}]}"#,
+    );
+    node.write("crypto/genesisBlock.json", "{}");
+    node.write("crypto/exceptions.json", "{}");
+    node.write("peers.json", r#"{"list": []}"#);
+    let mut instance = node.instance(Role::Relay);
+    instance.network = "devnet".into();
+    fs::create_dir_all(instance.lock_path().parent().unwrap()).unwrap();
+    fs::write(instance.lock_path(), "").unwrap();
+    let view = node.view();
+    let scope = DoctorScope::of(&instance, None, None);
+    let options = DoctorOptions {
+        checks: vec![CheckId::parse("config.load").unwrap()],
+        ..DoctorOptions::default()
+    };
+    let report = run(&HostWorld::new(&scope, &view), &scope, &options);
+    let shown = render::render_text(&report, false);
+    let relay = report.findings.iter().find(|f| f.subject == Subject::Relay);
+    let relay = relay.unwrap();
+    assert_eq!(relay.status, Status::Warn, "{shown}");
+    let named = relay.untrusted.iter();
+    let named = named.filter(|u| u.text.starts_with("HEARTWOOD_API_"));
+    assert_eq!(named.count(), 9, "{shown}");
+    let json = render::render_json(&report);
+    assert!(
+        !json.contains("zq7391") && !shown.contains("zq7391"),
+        "{shown}"
+    );
+}
+
+/// The node gives the doctor no reader of the relay's store, so the two checks that judge its
+/// window say that they come with a later release, as the other checks that are not built do, and
+/// not that a source of the operator's node could not be read. Both roles run here.
+#[test]
+fn doctor_says_that_the_checks_of_the_store_come_with_a_later_release() {
+    use heartwood_cli::doctor::registry::CheckId;
+    use heartwood_cli::doctor::report::Status;
+    use heartwood_cli::doctor::{DoctorOptions, DoctorScope, HostWorld, render, run};
+    use serde_json::json;
+    use std::fs;
+
+    let node = Node::new("store-checks", "");
+    let network = json!({
+        "name": "devnet", "chainId": 1, "hrp": "tice",
+        "ports": {"api": 6003, "p2p": 6002, "indexer": 6004},
+        "epoch": "2026-01-01T00:00:00Z", "genesisHash": "06".repeat(32),
+    });
+    node.write("crypto/network.json", &network.to_string());
+    node.write(
+        "crypto/milestones.json",
+        r#"{"milestones":[{"height":1,"activeValidators":6,"blockTime":8}]}"#,
+    );
+    node.write("crypto/genesisBlock.json", "{}");
+    node.write("crypto/exceptions.json", "{}");
+    let instance = |role| {
+        let mut instance = node.instance(role);
+        instance.network = "devnet".into();
+        instance
+    };
+    let mut held = Vec::new();
+    for role in [Role::Relay, Role::Forger] {
+        let path = instance(role).lock_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, std::process::id().to_string()).unwrap();
+        let lock = fs::File::open(&path).unwrap();
+        lock.lock().unwrap();
+        held.push(lock);
+    }
+    let view = node.view();
+    let scope = DoctorScope::of(&instance(Role::Relay), None, None);
+    let world = HostWorld::new(&scope, &view);
+    let ids = ["slots.missed", "clock.vs-chain"];
+    let options = DoctorOptions {
+        checks: ids.map(|id| CheckId::parse(id).unwrap()).to_vec(),
+        validators: vec!["exampleval".into()],
+        ..DoctorOptions::default()
+    };
+    let report = run(&world, &scope, &options);
+    let shown = render::render_text(&report, false);
+    for id in ids {
+        let mut of = report.findings.iter().filter(|f| f.id.as_str() == id);
+        let finding = of.next().unwrap();
+        assert_eq!(finding.status, Status::Skipped, "{shown}");
+        assert_eq!(finding.advice.key, "skipped-release", "{shown}");
+        assert!(of.next().is_none(), "{shown}");
+    }
+    assert!(!shown.contains("could not read"), "{shown}");
 }

@@ -197,6 +197,18 @@ pub trait RelayLink: Send + Sync {
     /// the next relay that is ready for a while. Nothing to do by default.
     fn pass_over(&self) {}
 
+    /// The answers of the relay last selected used up a slot of the forger: the next selections take
+    /// another relay that is ready and not marked so, if there is one, until
+    /// [`RelayLink::time_slow`] finds this one quick. Nothing to do by default.
+    fn mark_slow(&self) {}
+
+    /// Ask each relay marked slow for its round: one that answers `within` the time is slow no
+    /// more. The relay last selected stays selected. Nothing to do by default.
+    fn time_slow(&self, within: Duration) -> impl Future<Output = ()> + Send {
+        let _ = within;
+        async {}
+    }
+
     /// How many relays the link holds. One by default: the slot loop then reads a relay's network
     /// state in the validators' own slots alone.
     fn relays(&self) -> usize {
@@ -214,19 +226,27 @@ pub trait RelayLink: Send + Sync {
     fn dispose(&self);
 }
 
-/// The attestation routes, on the link of one consensus key.
+/// The attestation routes, on the link of one consensus key to one relay.
 pub trait AttestLink: Send + Sync {
     /// The key the link presents as its TLS client key.
     fn presents(&self) -> AnyPublicKey;
 
+    /// The same key's link to the next relay of the list, if there is one: the attester serves each.
+    /// None by default.
+    fn next_relay(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// The last call on this link failed, or was not answered as a relay that works answers: the
-    /// next [`AttestLink::select`] prefers another relay for a while, and uses this one again only
-    /// when no other is ready.
+    /// next [`AttestLink::select`] leaves this relay alone for a while, and uses it again earlier only
+    /// when no other serves the key. The key's links to the other relays are not touched.
     fn failed(&self);
 
-    /// Select the relay this key's link uses: the first relay, in order, where the key's session
-    /// is ready. A key whose sessions are down on the relay the other keys use moves to the next
-    /// alone.
+    /// Wait until this link may be used: its session is ready. An error when it does not become so
+    /// in time and no other relay serves the key either.
     fn select(&self) -> impl Future<Output = Result<(), RelayError>> + Send;
 
     /// `getAttestationRequest`: the long poll for the round to attest, on this key's link.

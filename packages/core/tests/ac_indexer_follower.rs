@@ -21,6 +21,8 @@
 
 #[path = "../../blockchain/tests/common/mod.rs"]
 mod common;
+#[path = "../../api/tests/common/described.rs"]
+mod described;
 #[path = "../../blockchain/tests/lifted/mod.rs"]
 mod lifted;
 
@@ -36,7 +38,7 @@ use heartwood_crypto::transactions::types::Operation;
 use heartwood_crypto::transactions::{MemberKey, Transaction, UnsignedTransaction};
 use heartwood_indexer::reader::Reader;
 use heartwood_indexer::routes::{Context, Request, respond};
-use heartwood_indexer::{ChainPin, Health, IndexerObserver, Ingest};
+use heartwood_indexer::{ChainPin, Health, IndexerObserver, Ingest, Shared};
 use heartwood_primitives::{Amount, Hrp};
 use heartwood_state::State;
 use heartwood_transactions::handlers::transaction::fee_floor;
@@ -155,6 +157,7 @@ fn hex(bytes: &[u8]) -> String {
 /// node's state that applies the blocks the follower is given.
 struct Following {
     _scratch: Scratch,
+    index: Shared,
     observer: IndexerObserver,
     health: Health,
     context: Context,
@@ -162,9 +165,11 @@ struct Following {
 }
 
 impl Following {
-    fn new(net: &Net) -> Following {
-        let dir =
-            std::env::temp_dir().join(format!("heartwood-ac-follower-{}", std::process::id()));
+    fn new(net: &Net, name: &str) -> Following {
+        let dir = std::env::temp_dir().join(format!(
+            "heartwood-ac-follower-{name}-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a directory");
         let file = dir.join("index.sqlite");
@@ -178,7 +183,7 @@ impl Following {
         let health = Health::new();
         let milestones = Arc::new(net.milestones.clone());
         let mut observer = IndexerObserver::new(
-            index,
+            Arc::clone(&index),
             Ingest::new(Arc::clone(&milestones)),
             net.genesis.bytes.clone(),
             health.clone(),
@@ -202,6 +207,7 @@ impl Following {
         };
         Following {
             _scratch: Scratch(dir),
+            index,
             observer,
             health,
             context,
@@ -223,6 +229,55 @@ impl Following {
         assert_eq!(self.node.height(), chain.state.height());
     }
 
+    /// As [`Following::block`], with the rows of `table` in a file another process holds: the
+    /// failure of the observer. The block is then given again to an observer that can read them.
+    fn block_with_held_rows(
+        &mut self,
+        net: &Net,
+        chain: &mut Lifted<'_>,
+        txs: &[Transaction<Operation>],
+        (table, columns): (&str, &str),
+    ) -> String {
+        let slot = chain.next_slot();
+        let bytes = chain.accept(slot, txs);
+        let processed = (net.process(&mut self.node, bytes.clone(), LATE)).expect("a good block");
+        let file = self._scratch.0.join(format!("{table}.sqlite"));
+        let holder = rusqlite::Connection::open(&file).expect("another file");
+        holder
+            .execute_batch(&format!("CREATE TABLE {table} ({columns})"))
+            .expect("a table");
+        let on_index = |sql: &str| {
+            let index = self.index.lock().expect("the index");
+            let connection = index.connection();
+            connection
+                .busy_timeout(std::time::Duration::ZERO)
+                .expect("no wait");
+            connection.execute_batch(sql).expect("a statement");
+        };
+        on_index(&format!(
+            "ATTACH '{}' AS held; CREATE TEMP VIEW {table} AS SELECT * FROM held.{table}",
+            file.display()
+        ));
+        holder
+            .execute_batch("BEGIN EXCLUSIVE")
+            .expect("the file is held");
+        self.observer
+            .applied(&self.node, &bytes, &processed.applied);
+        let failure = self.health.failure().expect("the read failed");
+        on_index(&format!("DROP VIEW temp.{table}; DETACH held"));
+        self.health = Health::new();
+        self.observer = IndexerObserver::new(
+            Arc::clone(&self.index),
+            Ingest::new(Arc::new(net.milestones.clone())),
+            net.genesis.bytes.clone(),
+            self.health.clone(),
+        );
+        self.observer
+            .applied(&self.node, &bytes, &processed.applied);
+        assert_eq!(self.health.failure(), None, "the rows can be read again");
+        failure
+    }
+
     fn ask(&self, path: &str, extra: &Value) -> Value {
         let mut body = json!({
             "network_identifier": { "blockchain": "iceroot", "network": "iceroot-devnet" }
@@ -240,6 +295,7 @@ impl Following {
                 body: &bytes,
             },
         );
+        described::check(path, reply.status, &reply.body);
         assert_eq!(reply.status, 200, "{path} {body}: {}", reply.body);
         reply.body
     }
@@ -265,11 +321,52 @@ fn history(answer: &Value) -> Vec<(u64, String)> {
 }
 
 #[test]
+fn a_read_of_the_index_that_fails_is_named_and_not_taken_for_a_row_that_is_not_there() {
+    let net = net();
+    let act = activation(&net);
+    let mut chain = Lifted::new(&net);
+    let mut follower = Following::new(&net, "held");
+    while chain.state.height() < act {
+        follower.block(&net, &mut chain, &[]);
+    }
+    // The chain the index is bound to, which the id of a new asset is made from.
+    let creation = signed(&net, &chain.state, CREATOR, None, &|b| {
+        b.asset_create("Test asset", "TST", 6, SUPPLY_OF_ASSET, None, &[])
+            .expect("a creation")
+    });
+    let failure =
+        follower.block_with_held_rows(&net, &mut chain, &[creation], ("meta", "key, value"));
+    assert!(failure.contains("locked"), "{failure}");
+    // The lock a claim names.
+    let assets = chain.state.ledger().assets().expect("the asset layer");
+    let asset = *assets.iter().next().expect("one asset").0;
+    let secret = [7_u8; 32];
+    let expiry = chain.state.height() + 500;
+    let taker = net.others[FIRST_TAKER].address;
+    let lock = signed(&net, &chain.state, CREATOR, None, &|b| {
+        b.htlc_lock(asset, taker, ONE_UNIT, hash_lock(&secret), expiry)
+            .expect("a lock")
+    });
+    let escrow = EscrowId::htlc(&lock.id());
+    follower.block(&net, &mut chain, &[lock]);
+    let claim = signed(&net, &chain.state, ANYONE, None, &|b| {
+        b.htlc_claim(asset, escrow, secret).expect("a claim")
+    });
+    let failure = follower.block_with_held_rows(
+        &net,
+        &mut chain,
+        &[claim],
+        ("locks", "id, asset, amount, sender, recipient"),
+    );
+    assert!(failure.contains("locked"), "{failure}");
+}
+
+#[test]
 fn the_follower_reads_a_served_chain_with_real_asset_operations() {
     let net = net();
     let act = activation(&net);
     let mut chain = Lifted::new(&net);
-    let mut follower = Following::new(&net);
+    let mut follower = Following::new(&net, "served");
     let ones = |who: usize| net.others[who].address;
 
     // Up to the block that puts the layer in force, then the creation with a distribution.

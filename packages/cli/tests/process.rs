@@ -7,7 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use heartwood_cli::process::{Supervisors, follow_once, path_env, tail};
+use heartwood_cli::process::{
+    StopMarks, Supervisors, follow_once, given_up, mark_stop, path_env, tail,
+};
 use heartwood_cli::process_table::{self, render};
 use heartwood_cli::seams::{Instance, Role, StatusRow, SupervisedStatus};
 use heartwood_cli::supervisor::signals::{
@@ -85,6 +87,48 @@ fn a_follower_keeps_the_last_lines_before_a_rotation() {
     fs::write(&path, "cut\n").unwrap();
     follow_once(&mut file, &path, &mut offset, &mut out).unwrap();
     assert_eq!(String::from_utf8_lossy(&out), "cut\n");
+}
+
+/// An output that fails with this kind of error.
+struct Failing(std::io::ErrorKind);
+
+impl std::io::Write for Failing {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(self.0.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A follower whose output fails names the output and never the log, in the rest of a rotated file
+/// too; one whose log cannot be read names the log's file.
+#[test]
+fn a_followers_failed_output_is_not_taken_for_its_log() {
+    use std::io::ErrorKind::{BrokenPipe, StorageFull};
+    let dir = scratch("follow-output");
+    for (at, rotated) in [false, true].into_iter().enumerate() {
+        let path = dir.join(format!("{at}.log"));
+        fs::write(&path, "one\ntwo\n").unwrap();
+        let mut file = fs::File::open(&path).unwrap();
+        if rotated {
+            fs::rename(&path, dir.join("old.log")).unwrap();
+            fs::write(&path, "").unwrap();
+        }
+        for kind in [BrokenPipe, StorageFull] {
+            let failed = follow_once(&mut file, &path, &mut 4, &mut Failing(kind));
+            let said = failed.unwrap_err().to_string();
+            assert!(said.contains("output"), "{rotated} {kind}: {said}");
+            assert!(!said.contains(".log"), "{rotated} {kind}: {said}");
+        }
+    }
+    // A directory opens and does not read.
+    let mut file = fs::File::open(&dir).unwrap();
+    let failed = follow_once(&mut file, &dir, &mut 0, &mut Vec::new());
+    let said = failed.unwrap_err().to_string();
+    let named = format!("{} cannot be read or written: ", dir.display());
+    assert!(said.starts_with(&named), "{said}");
 }
 
 #[test]
@@ -287,6 +331,40 @@ fn status_uses_the_version_and_restart_count_of_the_process_in_the_row() {
     assert_eq!(row.restarts, state.restarts);
 }
 
+/// A node whose `/proc/<pid>/exe` can be read is judged by the file it runs, whatever its times say.
+#[cfg(target_os = "linux")]
+#[test]
+fn status_judges_a_node_by_the_file_it_has_open_where_it_can_be_read() {
+    use heartwood_cli::process::status;
+    use heartwood_cli::seams::OLDER;
+    use heartwood_cli::supervisor::VERSION;
+    use std::os::unix::process::CommandExt;
+
+    let relay = instance(&scratch("status-open-file"), Role::Relay);
+    run_dir(&relay).unwrap();
+    let _node_lock = take_lock(&relay.lock_path()).unwrap().unwrap();
+    let version = |pid: u32| {
+        fs::write(relay.pid_path(), pid.to_string()).unwrap();
+        let written = fs::File::options().write(true).open(relay.pid_path());
+        written
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        status(&relay).unwrap().version
+    };
+    assert_eq!(version(std::process::id()), VERSION);
+    // Started just now from this path, but another file than the one there.
+    let mut other = std::process::Command::new("/bin/sleep")
+        .arg0(std::env::current_exe().unwrap())
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let shown = version(other.id());
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert_eq!(shown, OLDER);
+}
+
 #[test]
 fn status_gives_no_uptime_for_a_start_time_it_cannot_subtract() {
     let root = scratch("uptime");
@@ -338,6 +416,58 @@ fn extra_arguments_come_after_the_network_and_none_leave_the_line_as_it_was() {
     let plain = text(ops.node_argv_with(&forger, &[]));
     assert_eq!(with[..plain.len()], plain[..]);
     assert_eq!(with[plain.len()..], ["--never-signed"]);
+}
+
+/// A name that begins with a dash is one a flag may hold: the command lines the supervisor and the
+/// node are started with read back to the same names, and an ordinary name keeps its two words.
+#[test]
+fn the_command_lines_of_a_start_read_back_to_names_that_begin_with_a_dash() {
+    use clap::Parser;
+    use heartwood_cli::instance::InstanceFlags;
+    use heartwood_cli::supervisor::SuperviseArgs;
+    #[derive(Parser)]
+    struct Run {
+        #[command(flatten)]
+        flags: InstanceFlags,
+    }
+    #[derive(Parser)]
+    struct Supervise {
+        #[command(flatten)]
+        args: SuperviseArgs,
+    }
+    let ops = Supervisors {
+        binary: "/opt/heartwood".into(),
+    };
+    let mut lost = Vec::new();
+    for (token, network) in [
+        ("node1", "devnet"),
+        ("-node1", "devnet"),
+        ("node1", "-net"),
+        ("--network", "-h"),
+    ] {
+        let relay = Instance {
+            token: token.into(),
+            network: network.into(),
+            ..instance(Path::new("/srv"), Role::Relay)
+        };
+        let named = Some((token.to_owned(), network.to_owned()));
+        let node = ops.node_argv_with(&relay, &[]);
+        // `heartwood relay run` and its flags: the verb stands for the program here.
+        let read = Run::try_parse_from(&node[2..]).ok();
+        if read.and_then(|run| run.flags.token.zip(run.flags.network)) != named {
+            lost.push(format!("{node:?}"));
+        }
+        let line = SuperviseArgs::command_line(&relay, &node, true);
+        let read = Supervise::try_parse_from(&line).ok().map(|read| read.args);
+        assert!(read.as_ref().is_none_or(|read| read.argv == node));
+        if read.map(|read| (read.token, read.network)) != named {
+            lost.push(format!("{line:?}"));
+        }
+    }
+    assert!(lost.is_empty(), "not read back: {lost:#?}");
+    let plain = ops.node_argv_with(&instance(Path::new("/srv"), Role::Relay), &[]);
+    let words = "/opt/heartwood relay run --token node1 --network devnet";
+    assert_eq!(plain, words.split(' ').collect::<Vec<_>>());
 }
 
 #[test]
@@ -394,6 +524,36 @@ fn online_state() -> SupervisorState {
     }
 }
 
+/// A supervisor that runs is given up on once it has started its node again three times since the
+/// first look, whatever it had counted by then, and another supervisor is counted anew.
+#[test]
+fn a_running_supervisor_is_given_up_on_at_its_third_restart_since_the_first_look() {
+    let relay = instance(&scratch("restarts-seen"), Role::Relay);
+    run_dir(&relay).unwrap();
+    let _lock = take_lock(&relay.supervisor_lock_path()).unwrap().unwrap();
+    let looks = [
+        (41, 7, false),
+        (41, 9, false),
+        (41, 10, true),
+        (43, 12, false),
+        (43, 14, false),
+        (43, 15, true),
+    ];
+    for (supervisor_pid, restarts, given) in looks {
+        let state = SupervisorState {
+            supervisor_pid,
+            restarts,
+            last_exit: Some("exit status: 1".into()),
+            ..online_state()
+        };
+        state.write(&relay.state_path()).unwrap();
+        let why = given_up(&relay).map(|e| e.to_string());
+        assert_eq!(why.is_some(), given, "{supervisor_pid} {restarts}: {why:?}");
+        let says = |why: String| why.contains("(exit status: 1; it keeps restarting)");
+        assert!(why.is_none_or(says));
+    }
+}
+
 #[test]
 fn the_run_files_are_made_in_the_directory_that_was_checked() {
     let root = scratch("swapped-run-dir");
@@ -432,6 +592,38 @@ fn a_lock_left_as_a_link_is_refused_and_its_target_left_alone() {
     std::os::unix::fs::symlink(&target, run.join("relay.lock")).unwrap();
     assert!(take_lock(&relay.lock_path()).is_err());
     assert_eq!(fs::read_to_string(&target).unwrap(), "kept");
+}
+
+/// A stop's mark counts only for a run that began before it: one left by an earlier stop, and one
+/// that no run could read before either, hold nothing back. A role that never ran here gets none.
+#[test]
+fn a_stop_mark_counts_only_for_a_run_that_began_before_it() {
+    let root = scratch("stop-mark");
+    let (relay, forger) = (instance(&root, Role::Relay), instance(&root, Role::Forger));
+    mark_stop(&forger).unwrap();
+    assert!(!forger.run_dir().exists(), "a directory was made");
+    let run = run_dir(&forger).unwrap();
+    let both = [relay.clone(), forger.clone()];
+    let before = StopMarks::read(&both);
+    assert!(!before.asked_since(&forger));
+    mark_stop(&forger).unwrap();
+    assert!(before.asked_since(&forger));
+    assert!(!before.asked_since(&relay));
+    let mark = run.join("forger.stop.json");
+    let earlier = fs::read(&mark).unwrap();
+    let next = StopMarks::read(&both);
+    assert!(!next.asked_since(&forger));
+    // A later stop of the same role is told from the one before.
+    std::thread::sleep(Duration::from_millis(5));
+    mark_stop(&forger).unwrap();
+    assert_ne!(fs::read(&mark).unwrap(), earlier);
+    assert!(next.asked_since(&forger));
+    // A mark that becomes unreadable during the run is taken for a stop, one that was so before
+    // the run is not.
+    fs::remove_file(&mark).unwrap();
+    std::os::unix::fs::symlink(root.join("elsewhere"), &mark).unwrap();
+    assert!(next.asked_since(&forger));
+    assert!(!StopMarks::read(&both).asked_since(&forger));
 }
 
 #[test]

@@ -1078,9 +1078,8 @@ fn check_floor_bound(entry: &Values, inherited: &Values) -> Result<(), ConfigErr
         .ok_or_else(overflow)
 }
 
-/// The three file rules of rounds by slot (`config.md`, `finality.roundsBySlot`). They bind only a
-/// file that sets the key, which no file of the previous release does, so every file valid under
-/// the previous release's rules still loads.
+/// The three file rules of rounds by slot (`config.md`, `finality.roundsBySlot`). The first binds
+/// only a file that sets the key; the other two bind every file.
 ///
 /// * The switch is one way: an entry may not set `finality.roundsBySlot` to `false` after an
 ///   earlier entry set it to `true` (`rounds_by_slot_reverted`).
@@ -1088,10 +1087,13 @@ fn check_floor_bound(entry: &Values, inherited: &Values) -> Result<(), ConfigErr
 ///   none), so no entry may set another value (`active_validators_changed`): `blocks.md` fixes it
 ///   from height 1, and a later value would move the seats, the producer, the resignation guard
 ///   and the key enactment but not the round length. This rule binds a file by height too.
-/// * In a file whose rounds are by slot, no entry sets a `blockTime` other than the first entry's
+/// * In every file, no entry sets a `blockTime` other than the first entry's
 ///   (`block_time_changed`; when the first entry sets none, no entry sets one): a change of the
 ///   block time under rounds by slot is a designed activation of its own, not a milestone edit.
-///   Under rounds by height a changing `blockTime` stays accepted, as before.
+///   Under rounds by height the check that a block follows its parent reads the first entry's
+///   value and the state the one at the block's height, and a longer block time takes the slot
+///   numbers below those the forgers have signed. The refusal gives no value to write into an
+///   entry that the chain has reached: a store refuses a changed entry at start.
 fn check_slot_rounds(entries: &[Entry]) -> Result<(), ConfigError> {
     let mut by_slot = false;
     for entry in entries {
@@ -1116,20 +1118,18 @@ fn check_slot_rounds(entries: &[Entry]) -> Result<(), ConfigError> {
             format!("activeValidators at height {}", entry.height),
         ));
     }
-    if !by_slot {
-        return Ok(());
-    }
     let block_time = entries.first().and_then(|entry| entry.values.block_time);
-    match entries.iter().find(|entry| {
-        entry
-            .values
-            .block_time
-            .is_some_and(|t| Some(t) != block_time)
-    }) {
-        Some(entry) => Err(error(
-            ConfigCode::BlockTimeChanged,
-            format!("blockTime at height {}", entry.height),
-        )),
+    let changed = |entry: &Entry| entry.values.block_time.filter(|t| Some(*t) != block_time);
+    match (entries.iter()).find_map(|entry| Some((entry.height, changed(entry)?))) {
+        Some((height, time)) => {
+            let first = block_time.map_or_else(|| "none".to_owned(), |t| t.to_string());
+            Err(error(
+                ConfigCode::BlockTimeChanged,
+                format!(
+                    "blockTime at height {height} is {time}, but the first entry sets {first}, which holds for the whole chain: take the key out of an entry the chain has not reached; a chain that has blocks from this entry on cannot run on this release"
+                ),
+            ))
+        }
         None => Ok(()),
     }
 }
@@ -1382,8 +1382,8 @@ impl Milestones {
 
     /// [`Milestones::load`], with the asset release's rules when `release` names the chain id.
     fn load_checked(text: &str, hrp: Hrp, release: Option<u64>) -> Result<Milestones, ConfigError> {
-        let doc: Value = serde_json::from_str(text)
-            .map_err(|failure| error(ConfigCode::BadJson, failure.to_string()))?;
+        let doc = crate::utils::json::parse(text)
+            .map_err(|failure| error(ConfigCode::BadJson, failure))?;
         let list = doc
             .as_object()
             .filter(|map| map.len() == 1)

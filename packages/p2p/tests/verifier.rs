@@ -119,7 +119,8 @@ async fn a_fork_signed_by_the_expected_keys_is_verified_as_forked() {
     assert!(peer.snapshot().violations.is_empty());
     // Heights 6 to 10, the end of the round, at most SEGMENT_BLOCKS.
     // The reply starts at the common block itself, whose header gives the parent's slot.
-    assert_eq!(served.fetched(), vec![(4, 6)]);
+    // The tip is in a later round and is fetched too, with the block before it.
+    assert_eq!(served.fetched(), vec![(4, 6), (10, 2)]);
     assert!(
         served
             .fetched()
@@ -457,7 +458,8 @@ async fn only_a_few_segment_fetches_run_at_once_whatever_the_number_of_pings() {
             .iter()
             .all(|outcome| matches!(outcome, Outcome::Verified(_)))
     );
-    assert_eq!(served.fetched().len(), 12);
+    // Each fetches the segment and the tip in a later round.
+    assert_eq!(served.fetched().len(), 24);
     let peak = served.peak_fetches();
     assert!((1..=SEGMENT_FETCHES).contains(&peak), "peak {peak}");
 }

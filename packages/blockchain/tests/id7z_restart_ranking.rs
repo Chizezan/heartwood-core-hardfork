@@ -26,6 +26,7 @@ use heartwood_blockchain::{
     QueueLimits, RestorePath,
 };
 use heartwood_crypto::Milestones;
+use heartwood_database::ChainWrite;
 use heartwood_kernel::ManualClock;
 use heartwood_primitives::{AssetId, Name};
 use heartwood_state::ApplyContext;
@@ -192,16 +193,18 @@ fn serve(
     restarts: &[u32],
     scratch_name: &str,
 ) -> (BTreeMap<u32, Served>, BTreeMap<u32, Served>) {
-    serve_with(net, blocks, restarts, scratch_name, JOURNAL_BUDGET)
+    serve_with(net, blocks, restarts, scratch_name, JOURNAL_BUDGET, None)
 }
 
-/// As [`serve`], with the byte budget of the node's journal of undo records.
+/// As [`serve`], with the byte budget of the node's journal of undo records; with `stored_from` the
+/// undo records below that height are deleted from the store at each restart.
 fn serve_with(
     net: &Arc<Net>,
     blocks: &[Vec<u8>],
     restarts: &[u32],
     scratch_name: &str,
     journal_budget: usize,
+    stored_from: Option<u32>,
 ) -> (BTreeMap<u32, Served>, BTreeMap<u32, Served>) {
     let scratch = Scratch::new(scratch_name);
     let mut node = start(net, &scratch, journal_budget);
@@ -221,6 +224,12 @@ fn serve_with(
         if restarts.contains(&height) {
             before_stop.insert(height, serving(&node.handle()));
             node.stop().expect("a clean stop");
+            if let Some(from) = stored_from {
+                let mut store = scratch.open();
+                let mut chunk = store.database_mut().begin().expect("a chunk");
+                chunk.delete_undo_below(from).expect("the records deleted");
+                chunk.commit().expect("the chunk");
+            }
             node = start(net, &scratch, journal_budget);
             assert_eq!(
                 node.restore_path(),
@@ -375,12 +384,19 @@ fn a_node_restarted_in_round_three_serves_the_table_of_round_three_s_snapshot() 
 #[test]
 fn a_node_whose_undo_records_do_not_reach_the_round_s_first_block_serves_no_table_for_the_rest_of_the_round()
  {
-    // A journal that keeps only the newest record cannot take the state back to the block that
-    // started round 2: the node serves no table (never the table of a later state) until round
+    // A journal and a store that keep only the newest record cannot take the state back to the block
+    // that started round 2: the node serves no table (never the table of a later state) until round
     // 3's snapshot, and forges as the node that stayed up does.
     let (net, blocks) = chain(None);
     let (plain, _) = serve(&net, &blocks, &[], "id7z-short-plain");
-    let (short, _) = serve_with(&net, &blocks, &[BELOW], "id7z-short-restart", 0);
+    let (short, _) = serve_with(
+        &net,
+        &blocks,
+        &[BELOW],
+        "id7z-short-restart",
+        0,
+        Some(BELOW),
+    );
     for height in BELOW..=105 {
         assert!(
             short[&height].table.is_none(),
@@ -395,6 +411,15 @@ fn a_node_whose_undo_records_do_not_reach_the_round_s_first_block_serves_no_tabl
             "tip {height}"
         );
     }
+}
+
+#[test]
+fn a_node_whose_journal_does_not_reach_the_round_s_first_block_reads_the_records_from_the_store() {
+    let (net, blocks) = chain(None);
+    let (plain, _) = serve(&net, &blocks, &[], "id7z-thin-plain");
+    let (thin, _) = serve_with(&net, &blocks, &[BELOW], "id7z-thin-restart", 0, None);
+    let differing = compare("a thin journal", &plain, &thin, &[BELOW], BELOW);
+    assert!(differing.is_empty(), "tips {differing:?}");
 }
 
 #[test]

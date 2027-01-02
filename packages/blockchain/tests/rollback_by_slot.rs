@@ -71,6 +71,27 @@ fn the_rollback_by_slot_lands_on_the_last_block_of_the_round_before_with_empty_s
 }
 
 #[test]
+fn a_height_at_the_tip_lands_on_the_last_block_before_the_round_of_the_tip() {
+    // Every slot forged: the tip in the middle of round 4, and the tip as the only block of it.
+    for (tip, target) in [(14, 12), (13, 12), (12, 8)] {
+        let slots: Vec<u32> = (0..tip).collect();
+        let plan = plan_on_slots(&slots, (Some(i64::from(tip)), None)).expect("a plan");
+        assert_eq!(
+            (plan.requested, plan.current, plan.target),
+            (i64::from(tip), tip, target)
+        );
+    }
+    // A tip in the first round has no block before its round.
+    assert_eq!(
+        plan_on_slots(&[0, 1, 2], (Some(3), None)),
+        Err(RollbackRefusal::NoBlock {
+            round_height: 1,
+            current: 3
+        })
+    );
+}
+
+#[test]
 fn a_height_of_the_first_round_has_no_block_before_its_round() {
     let slots: Vec<u32> = (0..10).collect();
     for height in [1, 2, 4] {
@@ -97,9 +118,9 @@ fn number_counts_blocks_down_from_the_tip_by_slot() {
         Err(RollbackRefusal::Invalid { height: 0 })
     );
     assert_eq!(
-        plan_on_slots(&slots, (Some(10), None)),
-        Err(RollbackRefusal::NotBelowCurrent {
-            height: 10,
+        plan_on_slots(&slots, (Some(11), None)),
+        Err(RollbackRefusal::AboveCurrent {
+            height: 11,
             current: 10
         })
     );

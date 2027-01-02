@@ -79,30 +79,30 @@
    "sha256": "435bf7b0eb63a6aa11e8cbd907090b39b1acbdd8c7425cfe582d4476d469d3e0"
   },
   {
-   "bytes": 8667944,
+   "bytes": 8703312,
    "class": "ac-rules",
    "file": "ac-rules.jsonl",
    "minimum": 600,
    "operations": {
     "apply": 794,
-    "replay": 14
+    "replay": 15
    },
-   "records": 808,
-   "sha256": "78367ca08ac5db6aaadc1062491f061fafddea357439569b9590864666839bff"
+   "records": 809,
+   "sha256": "9036e049f211a74d65f760b32706a2b5f0ae07954239b5a05ec76911de538901"
   },
   {
-   "bytes": 3046637,
+   "bytes": 3075794,
    "class": "ac-swap",
    "file": "ac-swap.jsonl",
    "minimum": 120,
    "operations": {
     "apply": 128,
     "offer.file": 3,
-    "offer.file_parse": 70,
+    "offer.file_parse": 74,
     "replay": 4
    },
-   "records": 205,
-   "sha256": "5b8eadd1c7ff590289db0b74638ddaf34cb85c3fb67f97c3cf8c4449e9225360"
+   "records": 209,
+   "sha256": "24f05631308708e919e720d5f0c8ec75d25f656d15588ae6117b25ce08eec8fe"
   },
   {
    "bytes": 2830494,
@@ -127,8 +127,8 @@
   "records": 67,
   "sha256": "d32c37ad4c4121db408c99cc590658fee407573cfa104e2054aed380e6b24c90"
  },
- "spec_sha256": "7c89fa9012fe65d2a77a355dcaa96de49eb33bc2ae5ee856500233804c629acd",
+ "spec_sha256": "2f922669aa64184d0a65d9e6cefcad545c58340d4f7edf88211066a568e4c480",
  "status": "candidates: frozen only when the node agrees record by record",
  "synthetic_fixtures": "Public keys and signatures are the synthetic stand-ins defined in vectors/ac/README.md (not those of docs/spec/primitives.md, which defines the example keys of the worked examples); every other byte is exact.",
- "total_records": 3402
+ "total_records": 3407
 }

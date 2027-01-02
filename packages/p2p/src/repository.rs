@@ -254,6 +254,7 @@ impl PeerRepository {
                 if let Some(time_ms) = latest_violation(&peer) {
                     self.note_node_violation(node_id, time_ms);
                 }
+                let _ = self.forgotten.send(peer.ip());
                 Identified::Replaced(peer)
             }
             None => Identified::Bound,
@@ -631,6 +632,22 @@ mod tests {
         assert!(!repository.is_refused(ip(2), Some(node(2)), 5_000));
         // The window ends for both.
         assert!(!repository.is_refused(ip(1), Some(node(1)), 605_001));
+    }
+
+    #[test]
+    fn the_address_of_a_replaced_peer_is_announced_as_forgotten() {
+        let repository = PeerRepository::new();
+        let mut forgotten = repository.forgotten.subscribe();
+        for last in [1, 2, 3] {
+            repository.set(peer(last, 7668));
+        }
+        repository.identify(ip(1), node(1));
+        repository.identify(ip(1), node(1));
+        repository.identify(ip(2), node(2));
+        assert!(forgotten.try_recv().is_err(), "no peer was replaced yet");
+        repository.identify(ip(3), node(1));
+        assert_eq!(forgotten.try_recv(), Ok(ip(1)));
+        assert!(forgotten.try_recv().is_err(), "it is announced once");
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
-use heartwood_cli::{GenerateOptions, Profile};
+use heartwood_cli::{GenerateOptions, Profile, doneln};
 use heartwood_kernel::SystemClock;
 
 /// A network command.
@@ -86,6 +86,6 @@ pub fn run(command: NetworkCommand) -> ExitCode {
     crate::exit(generated.map(|generated| {
         let (out, files) = (generated.out.display(), generated.files.len());
         let genesis = &generated.genesis_id;
-        println!("Wrote {files} files to {out}: genesis block {genesis}");
+        doneln!("Wrote {files} files to {out}: genesis block {genesis}");
     }))
 }

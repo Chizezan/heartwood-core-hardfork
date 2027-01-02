@@ -3,3 +3,4 @@
 pub mod bytes;
 pub mod fee_floor;
 pub mod js;
+pub mod json;

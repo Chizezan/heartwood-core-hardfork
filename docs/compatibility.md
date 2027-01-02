@@ -44,8 +44,8 @@ list; this table groups it.
 
 | Level | What is compared | Command | Status |
 |---|---|---|---|
-| The reference | The Python reference's unit tests (444 at the tip, 1 skipped) and the worked examples of the specification (28 blocks) | `make idref-test` | runs; passed when this document was written |
-| Vectors | The stored vectors `vectors/id` (classes I01 to I20, 1,643 records) against the generator and the manifest, offline | `make id-vectors-check` | runs; "0 problems" when this document was written |
+| The reference | The Python reference's unit tests (453 at the tip, 1 skipped) and the worked examples of the specification (28 blocks) | `make idref-test` | runs; passed when this document was written |
+| Vectors | The stored vectors `vectors/id` (classes I01 to I20, 1,660 records) against the generator and the manifest, offline | `make id-vectors-check` | runs; "0 problems" when this document was written |
 | Vectors | Every operation of the manifest against the production code, per gate | `make id-vec GATE=G-VEC` or `GATE=all`, `CLASS=I01,I02`, `STRICT=` | runs; see the table below |
 | Properties | Five rule properties (fee floor, vote body, names, forging order, amount text) against the model, seeded | `make id-props CASES=n SEED=s` | command exists; not run for this document |
 | Sequences | Random scenarios of signed blocks: the model's and the production state machine's digest after the genesis block and every block, and the refusal codes of the transactions the model refused | `make id-model SEQS=n SEED=s` | command exists; not run for this document |
@@ -70,35 +70,32 @@ list; this table groups it.
 | Class | Pass | Partial | Fail | Not implemented | Judged in a named test | Total |
 |---|---:|---:|---:|---:|---:|---:|
 | I01 | 136 | 0 | 0 | 0 | 0 | 136 |
-| I02 | 52 | 25 | 0 | 31 | 0 | 108 |
+| I02 | 108 | 0 | 0 | 0 | 0 | 108 |
 | I03 | 132 | 0 | 0 | 0 | 0 | 132 |
-| I04 | 97 | 0 | 0 | 0 | 0 | 97 |
+| I04 | 98 | 0 | 0 | 0 | 0 | 98 |
 | I05 | 115 | 0 | 0 | 0 | 0 | 115 |
 | I06 | 103 | 0 | 0 | 0 | 0 | 103 |
-| I07 | 78 | 0 | 0 | 32 | 0 | 110 |
-| I08 | 42 | 0 | 0 | 9 | 0 | 51 |
+| I07 | 110 | 0 | 0 | 0 | 0 | 110 |
+| I08 | 51 | 0 | 0 | 0 | 0 | 51 |
 | I09 | 80 | 0 | 0 | 0 | 0 | 80 |
-| I10 | 15 | 9 | 0 | 22 | 0 | 46 |
-| I11 | 0 | 0 | 0 | 31 | 0 | 31 |
-| I12 | 65 | 0 | 0 | 48 | 0 | 113 |
-| I13 | 75 | 0 | 0 | 54 | 0 | 129 |
+| I10 | 48 | 0 | 0 | 0 | 0 | 48 |
+| I11 | 31 | 0 | 0 | 0 | 0 | 31 |
+| I12 | 113 | 0 | 0 | 0 | 0 | 113 |
+| I13 | 129 | 0 | 0 | 0 | 0 | 129 |
 | I14 | 69 | 0 | 0 | 0 | 0 | 69 |
 | I15 | 93 | 0 | 0 | 0 | 0 | 93 |
-| I16 | 40 | 0 | 0 | 0 | 0 | 40 |
-| I17 | 0 | 0 | 0 | 29 | 0 | 29 |
-| I18 | 0 | 0 | 0 | 24 | 0 | 24 |
+| I16 | 54 | 0 | 0 | 0 | 0 | 54 |
+| I17 | 29 | 0 | 0 | 0 | 0 | 29 |
+| I18 | 24 | 0 | 0 | 0 | 0 | 24 |
 | I19 | 0 | 0 | 0 | 0 | 92 | 92 |
 | I20 | 0 | 0 | 0 | 0 | 45 | 45 |
-| all | 1,192 | 34 | 0 | 280 | 137 | 1,643 |
+| all | 1,523 | 0 | 0 | 0 | 137 | 1,660 |
 
-No record fails. A record is "not implemented" when the production subject for it does not answer yet
-(for example `tx_encode`, `block_apply` for several classes, `genesis_build`, `genesis_refusal`, the
-attestation operations and `chain_replay`) or when it would need bytes cut, appended or patched on
-purpose; it is "partial" when part of it is compared (for example a body written with raw hexadecimal
-addresses where the API writes address text). The 137 records of I19 and I20 are judged in named tests
-(`packages/indexer/tests/measure_vectors.rs`, `received_vectors.rs`), which passed in the same run and
-are counted apart. `make id-vec GATE=all` without `STRICT=` fails while any selected record is not a full
-pass; that is the condition of a gate, and it does not hold yet.
+No record fails and none is open. A record would be "not implemented" when the production subject for it
+did not answer, and "partial" when only part of it was compared. The 137 records of I19 and I20 are judged
+in named tests (`packages/indexer/tests/measure_vectors.rs`, `received_vectors.rs`), which passed in the
+same run and are counted apart. `make id-vec GATE=all` without `STRICT=` fails while any selected record is
+neither a full pass nor judged in a named test that passed; that is the condition of a gate, and it holds.
 
 ### Refusal inputs
 
@@ -132,7 +129,7 @@ packages/keystore/    heartwood-keystore: the encrypted key file
 packages/memlock/     heartwood-memlock: secret bytes in locked pages (the audited `unsafe` module)
 packages/state/       heartwood-state: accounts, validators and keys, names, supply counters, votes,
                       rounds, undo, genesis, the conservation rule and the state digest
-packages/transactions/  heartwood-transactions: the thirteen operations and the staged judgement
+packages/transactions/  heartwood-transactions: the operations and the staged judgement
 packages/p2p-wire/    heartwood-p2p-wire: nes frames, protobuf messages, route codecs, the hello and the
                       attestation object
 packages/p2p/         heartwood-p2p: the TLS transport, nes sessions, peers and their acceptance, the
@@ -160,7 +157,7 @@ vendor/               the verifier's crates, vendored; `make check-vendor` compa
 fuzz/                 cargo-fuzz targets (own workspace)
 ```
 
-`tools/attack` is excluded from the workspace until its milestone (`make excluded`). The directories of
+The directories of
 the earlier tooling are described under "Earlier tooling".
 
 ## Requirements
@@ -170,6 +167,7 @@ the earlier tooling are described under "Earlier tooling".
 - Python 3 with Unicode 15.0 or 15.1 for the vectors (`tools/idref/make-vectors.sh` refuses another).
 - Node 18 for `make wasm-check` and `make sdk-check`.
 - `tokei` for `make lines` and `make lines-compiled` (the line ceilings). `cargo-deny` for `make deny` (it needs the network).
+- `python3` for the tests of the tools in `make check`, which stops at once when it is missing.
 - `curl` and `jq` for `make check-vendor`, the last step of `make check` (it needs the network); `make check`
   stops at once when either is missing. `rsync` as well for `make check-vendor-test`.
 - Nightly Rust and `cargo-fuzz` for the fuzz targets. `cargo-mutants` is optional (`make id-mutants`).
@@ -321,7 +319,7 @@ them by hand on the final tree.
   until it is listed or pinned (above), so what a listed or pinned macro reads is reviewed when it
   is listed, not by the check.
 - The dependency graphs of the workspaces of their own (the fuzz targets, tools/mldsa-diff and its
-  wasm-check, tools/sign-fixtures, tools/attack): only their `Cargo.toml` files are read (path
+  wasm-check, tools/sign-fixtures): only their `Cargo.toml` files are read (path
   dependencies, build scripts, procedural-macro crates of the repository); a procedural macro or a
   git source that only such a workspace uses is not checked. None of them is in a release artefact.
 - A path to a crate outside this repository given in a cargo configuration file (`paths`, `[patch]`)
@@ -375,7 +373,7 @@ and `heartwood version --verbose` check it).
 | `heartwood-keystore` | none | the key file's known answer and its refusals |
 | `heartwood-memlock` | none | locked pages, a refused lock, the zeroed child of a fork |
 | `heartwood-state` | `migration-drill` | the ledger, key index, validators, rounds, vote weights, the digest, the builder's genesis |
-| `heartwood-transactions` | none | the thirteen operations and the order of their refusals |
+| `heartwood-transactions` | none | the operations and the order of their refusals |
 | `heartwood-p2p-wire` | none | frames, codecs, the hello, the attestation object, byte limits |
 | `heartwood-p2p` | `node`, `devnet`, `tls`, `difftest` | the TLS profile, pinning, bans and scores, caps, sessions, the sentry layouts, connect cycles (`wire_cycles`, `sessions`, `mesh`, `wire_loopback`, `wire_codec`) |
 | `heartwood-forger` | `difftest`, `malicious` | the signing record, key files and signers, the slot loop, failover, attestations |
@@ -408,7 +406,7 @@ the shape of every operation. The generator is `tools/idref` (`make id-vectors`,
 `tools/sign-fixtures` and needs `CARGO_TARGET_DIR` or `SIGN_FIXTURES`); `make id-vectors-check` regenerates
 in memory and compares. A vector holds exact bytes or exact text, and the signatures in it come from the
 signature fixtures that both verifiers accept. At least 20 records per class and 1,500 in all are required
-(there are 1,643).
+(there are 1,660).
 
 ## Earlier tooling
 

@@ -165,22 +165,25 @@ impl Facts {
         Ok(facts)
     }
 
-    /// Read the currency of every asset of `assets` that is not ROOT and not known yet.
+    /// Read the currency of every asset of `assets` that is not ROOT and not known yet, all of them
+    /// in one read of the state.
     async fn resolve(
         &mut self,
         context: &ApiContext,
         assets: BTreeSet<AssetId>,
     ) -> Result<(), ApiError> {
-        for asset in assets {
-            if asset.is_root() || self.currencies.contains_key(&asset) {
-                continue;
-            }
-            if let Some(record) = context.state.asset_record(asset).await? {
-                self.currencies.insert(
-                    asset,
-                    currency_of(&asset, record.symbol.as_str(), record.decimals.get()),
-                );
-            }
+        let unknown: Vec<AssetId> = assets
+            .into_iter()
+            .filter(|asset| !asset.is_root() && !self.currencies.contains_key(asset))
+            .collect();
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        for record in context.state.asset_records(unknown).await? {
+            self.currencies.insert(
+                record.id,
+                currency_of(&record.id, record.symbol.as_str(), record.decimals.get()),
+            );
         }
         Ok(())
     }

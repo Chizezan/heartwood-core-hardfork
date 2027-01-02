@@ -126,7 +126,7 @@ def main():
     for kind,items in sorted(examples.items()):
         print(f'First {len(items)} {kind[0]} {kind[1]} records:')
         for item in items: print(json.dumps(item,indent=2,sort_keys=True))
-    return int(any(c['differ'] for c in counts.values()))
+    return int(not classes or any(c['differ'] or c['skipped'] for c in counts.values()))
 
 if __name__=='__main__':
     sys.exit(main())

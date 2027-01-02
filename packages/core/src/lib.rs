@@ -28,7 +28,9 @@
         clippy::unwrap_used,
         clippy::expect_used,
         clippy::panic,
-        clippy::indexing_slicing
+        clippy::indexing_slicing,
+        clippy::print_stdout,
+        clippy::print_stderr
     )
 )]
 
@@ -104,7 +106,7 @@ pub fn exit_with_status<E: std::fmt::Display + Exit>(result: Result<(), E>) -> E
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error}");
+            heartwood_cli::errln!("{error}");
             ExitCode::from(error.status())
         }
     }

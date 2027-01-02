@@ -208,6 +208,7 @@ mod tests {
         committed.finality = Some(TipFinality {
             finalized_height: 3,
             expected_max_height_prevoted: 5,
+            anchor: 1,
         });
         let tip = committed.tip;
         let published =

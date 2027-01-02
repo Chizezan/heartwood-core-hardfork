@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use heartwood_blockchain::CommitObserver;
 use heartwood_indexer::measure;
+use heartwood_indexer::reader::Reader;
 use measure_chain::{Node, Run, Script, World};
 use serde_json::{Value, json};
 
@@ -64,6 +65,19 @@ fn ask(node: &Node, world: &World) -> Vec<Value> {
     ]
 }
 
+/// The same answers at the block `height`.
+fn ask_at(node: &Node, world: &World, height: u32) -> Vec<Value> {
+    let validator = json!({ "name": world.name_of("v0") });
+    let block = json!({ "index": height });
+    vec![
+        node.ask(
+            "/validator/sharing",
+            json!({ "validator_identifier": validator, "limit": 100, "block_identifier": block }),
+        ),
+        node.ask("/validator/snapshot", json!({ "block_identifier": block })),
+    ]
+}
+
 /// The work of the answers at the last block of a chain of `days` days, after answers at the block
 /// before it, and the number of closed intervals the sharing answer shows.
 fn work_at_the_last_block(days: i64) -> (u64, usize) {
@@ -88,6 +102,65 @@ fn work_at_the_last_block(days: i64) -> (u64, usize) {
         node.saved(&run.state, &made.bytes, &made.processed);
     }
     panic!("the chain has no block at its end");
+}
+
+/// The work of the answers at each block of `below` under the last one of a chain of `days` days,
+/// after answers at the last block alone, and the number of closed intervals. The answers are those
+/// of a reader that was asked nothing before.
+fn work_below_the_last_block(days: i64, below: &[u32]) -> (Vec<u64>, usize) {
+    let mut world = World::new(script(days), &vectors());
+    let mut node = Node::new(&world, "below");
+    let mut run = Run::new(&world);
+    node.observer.restarted(&run.state);
+    while let Some(made) = run.step(&mut world) {
+        node.saved(&run.state, &made.bytes, &made.processed);
+        if made.time == days * DAY {
+            break;
+        }
+    }
+    let last = run.state.height();
+    let answers = ask(&node, &world);
+    let intervals = answers[0]["intervals"].as_array().expect("intervals");
+    let closed = intervals
+        .iter()
+        .filter(|item| item["state"] == "closed")
+        .count();
+    let mut works = Vec::new();
+    let mut warm = Vec::new();
+    for by in below {
+        let before = measure::work();
+        warm.push(ask_at(&node, &world, last - by));
+        works.push(measure::work().saturating_sub(before));
+    }
+    for (by, warm) in below.iter().zip(warm) {
+        let path = node.context.reader.path().to_path_buf();
+        node.context.reader = Reader::open(&path, 2).expect("a reader");
+        assert_eq!(warm, ask_at(&node, &world, last - by), "{by} below");
+    }
+    assert_eq!(ask(&node, &world), answers);
+    (works, closed)
+}
+
+#[test]
+fn the_work_of_an_answer_just_below_the_newest_block_does_not_grow_with_the_closed_intervals() {
+    let below = [1, 7, 50];
+    // ten days at least: the last blocks of a shorter chain are among its first intervals, which
+    // hold less
+    let (short, closed_short) = work_below_the_last_block(10, &below);
+    let (long, closed_long) = work_below_the_last_block(19, &below);
+    assert!(
+        closed_long >= closed_short + 9,
+        "{closed_short} {closed_long}"
+    );
+    let more = u64::try_from(closed_long - closed_short).expect("a count");
+    assert!(short[0] > 0);
+    for (at, (short, long)) in short.iter().zip(&long).enumerate() {
+        assert!(
+            *long < short + more,
+            "work {short} and {long} at {closed_short} and {closed_long} closed intervals, {} below",
+            below[at]
+        );
+    }
 }
 
 #[test]

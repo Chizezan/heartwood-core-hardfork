@@ -63,13 +63,17 @@ fn too_long(length: usize, limit: usize) -> Result<(), ServerRefusal> {
     Ok(())
 }
 
-/// The payload limit of `route`: 413 when a payload of `length` bytes is above it.
-pub fn check_size(route: RouteId, length: usize) -> Result<(), ServerRefusal> {
-    let limit = (route
+/// The payload limit of `route`, whatever the block parameters are.
+fn route_limit(route: RouteId) -> usize {
+    (route
         .max_bytes()
         .and_then(|limit| usize::try_from(limit).ok()))
-    .unwrap_or(DEFAULT_MAX_BYTES);
-    too_long(length, limit)
+    .unwrap_or(DEFAULT_MAX_BYTES)
+}
+
+/// The payload limit of `route`: 413 when a payload of `length` bytes is above it.
+pub fn check_size(route: RouteId, length: usize) -> Result<(), ServerRefusal> {
+    too_long(length, route_limit(route))
 }
 
 /// The payload limit that follows the block parameters, for the two routes whose route limit is
@@ -83,14 +87,25 @@ pub fn check_derived_size(
     largest: &BlockParams,
     per_request: usize,
 ) -> Result<(), ServerRefusal> {
-    let limit = match route {
-        RouteId::PostBlock => limits::post_block_limit(largest.max_block_bytes()),
+    derived_limit(route, largest, per_request).map_or(Ok(()), |limit| too_long(length, limit))
+}
+
+/// The limit of [`check_derived_size`], for the two routes that have one.
+fn derived_limit(route: RouteId, largest: &BlockParams, per_request: usize) -> Option<usize> {
+    match route {
+        RouteId::PostBlock => Some(limits::post_block_limit(largest.max_block_bytes())),
         RouteId::PostTransactions => {
-            limits::transactions_limit(per_request, largest.max_transaction_bytes)
+            let limit = limits::transactions_limit(per_request, largest.max_transaction_bytes);
+            Some(limit)
         }
-        _ => return Ok(()),
-    };
-    too_long(length, limit)
+        _ => None,
+    }
+}
+
+/// The longest payload that both [`check_size`] and [`check_derived_size`] let through.
+pub fn longest_payload(route: RouteId, largest: &BlockParams, per_request: usize) -> usize {
+    let derived = derived_limit(route, largest, per_request).unwrap_or(usize::MAX);
+    route_limit(route).min(derived)
 }
 
 /// Check `payload`, a request on `route` within its size, as the reference's server does: the

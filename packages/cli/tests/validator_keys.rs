@@ -143,6 +143,42 @@ fn an_address_is_bech32m_text_of_either_prefix_and_is_stored_as_the_canonical_te
     assert!(!other.exists());
 }
 
+/// The prefix is how an address is written: the forger's loader compares the 32 bytes.
+#[test]
+fn one_validator_under_either_prefix_is_one_validator() {
+    let dir = dir("either-prefix");
+    let other = Address::from_bytes([1; 32]).to_text(Hrp::Ice);
+    let as_ice = ValidatorFlags {
+        address: Some(other.clone()),
+        ..ValidatorFlags::default()
+    };
+    for twice in [[flags(1), as_ice.clone()], [as_ice.clone(), flags(1)]] {
+        let given = twice[1].address.clone().unwrap();
+        let error = message(v::write(&dir, &twice, false).unwrap_err());
+        assert!(
+            error.contains(&format!("the validator {given} is listed twice")),
+            "{error}"
+        );
+        assert!(!v::path(&dir).exists());
+    }
+    // The commands on a listed validator find it, and leave its address as the file has it.
+    v::write(&dir, &[flags(1), flags(2)], false).unwrap();
+    let id = add_next_consensus_seed(&dir, &other, None).unwrap();
+    let again = message(add_next_consensus_seed(&dir, &other, None).unwrap_err());
+    assert!(again.contains("pending consensus seed already"), "{again}");
+    assert_eq!(promote_pending_consensus_seed(&dir, &other).unwrap(), id);
+    let mut file = read(&dir);
+    assert_eq!(file["validators"][0]["address"], address(1).as_str());
+    // A file that lists one under both prefixes is refused before the forger is started.
+    file["validators"][1]["address"] = other.clone().into();
+    fs::write(v::path(&dir), file.to_string()).unwrap();
+    let error = message(v::describe_for_start(&dir, "devnet", "heartwood").unwrap_err());
+    assert!(
+        error.contains(&format!("the validator {other} twice")),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_file_is_never_replaced_without_force_or_written_through_a_link() {
     let dir = dir("force");
@@ -268,6 +304,92 @@ fn a_file_of_another_format_is_not_changed_and_a_missing_file_is_named() {
     let absent = add_next_consensus_seed(&dir, &address(1), None).unwrap_err();
     assert!(matches!(absent, ConfigError::Absent(_)), "{absent:?}");
     assert!(message(absent).contains("validators.json does not exist"));
+}
+
+/// Every name that is not read is told, at each level of the file, and no value of one; the file is
+/// read as before.
+#[test]
+fn the_names_a_key_file_may_not_hold_are_told_with_their_place() {
+    let dir = dir("unknown-names");
+    v::write(&dir, &[flags(1), flags(2)], false).unwrap();
+    add_next_consensus_seed(&dir, &address(2), None).unwrap();
+    assert_eq!(v::unknown_names(&dir).unwrap(), [""; 0]);
+    let mut file = read(&dir);
+    file["comment"] = "a value".into();
+    file["validators"][0]["pendingConsensu"] = file["validators"][0]["consensus"].clone();
+    file["validators"][1]["pendingConsensus"]["keyID"] = "a value".into();
+    fs::write(v::path(&dir), file.to_string()).unwrap();
+    let (one, two) = (address(1), address(2));
+    assert_eq!(
+        v::unknown_names(&dir).unwrap(),
+        [
+            r#"validators.json: the name "comment" is not known and is not read"#.to_owned(),
+            format!(
+                r#"validators.json: the name "pendingConsensu" of the validator "{one}" is not known and is not read"#
+            ),
+            format!(
+                r#"validators.json: the name "keyID" in pendingConsensus of the validator "{two}" is not known and is not read"#
+            ),
+        ]
+    );
+    let loaded = v::load(&dir).unwrap();
+    assert_eq!(
+        (loaded[0].pending.is_some(), loaded[1].pending.is_some()),
+        (false, true)
+    );
+}
+
+/// A parser keeps the last of two values, and a command that writes the file back would drop the
+/// first: the file is refused, with the name and without a value.
+#[test]
+fn a_file_that_gives_a_name_twice_is_refused_with_the_name_and_not_changed() {
+    let dir = dir("name-twice");
+    let given = |n: u8, seed: &str| ValidatorFlags {
+        consensus_seed: Some(seed.repeat(32)),
+        ..flags(n)
+    };
+    v::write(&dir, &[given(1, "0b"), given(2, "0c")], false).unwrap();
+    let file = read(&dir);
+    let (own, other) = (
+        file["validators"][0]["consensus"].to_string(),
+        file["validators"][1]["consensus"].to_string(),
+    );
+    let whole = file.to_string();
+    for (from, to, name) in [
+        (
+            format!(r#""consensus":{own}"#),
+            format!(r#""consensus":{other},"consensus":{own}"#),
+            "consensus",
+        ),
+        (
+            format!(r#""seed":"{}""#, "0b".repeat(32)),
+            format!(
+                r#""seed":"{}","seed":"{}""#,
+                "0d".repeat(32),
+                "0b".repeat(32)
+            ),
+            "seed",
+        ),
+        (
+            r#""validators":"#.into(),
+            r#""validators":[],"validators":"#.into(),
+            "validators",
+        ),
+    ] {
+        let text = whole.replacen(&from, &to, 1);
+        assert_ne!(text, whole);
+        fs::write(v::path(&dir), &text).unwrap();
+        let said = format!("the name {name:?} is given twice in one object");
+        for refused in [
+            v::describe(&dir).err(),
+            v::load(&dir).err(),
+            add_next_consensus_seed(&dir, &address(1), None).err(),
+        ] {
+            let error = message(refused.expect(name));
+            assert_eq!(error, format!("validators.json: {said}"));
+        }
+        assert_eq!(fs::read_to_string(v::path(&dir)).unwrap(), text);
+    }
 }
 
 #[test]

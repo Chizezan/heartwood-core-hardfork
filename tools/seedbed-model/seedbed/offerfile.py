@@ -52,10 +52,12 @@ def address_text(addr, prefix):
 
 
 def parse_address(text, prefix):
-    if text != text.lower() and text != text.upper():
+    if any("a" <= c <= "z" for c in text) and any("A" <= c <= "Z" for c in text):
         raise Refusal("mixed_case")
+    if any(not 33 <= ord(c) <= 126 for c in text):
+        raise Refusal("bad_format")
     text = text.lower()
-    if not text.isascii() or "1" not in text or len(text) > 90:
+    if "1" not in text or len(text) > 90:
         raise Refusal("bad_format")
     hrp, _, rest = text.rpartition("1")
     if not hrp or len(rest) < 6 or any(c not in CHARSET for c in rest):

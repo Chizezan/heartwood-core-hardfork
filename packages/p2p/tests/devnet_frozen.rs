@@ -27,7 +27,7 @@ use heartwood_p2p::monitor::{DownloadPolicy, PageRefused};
 use heartwood_p2p::node_services::PeerSide;
 use heartwood_p2p::seams::PeerAcceptor;
 use heartwood_p2p::server::controllers::Controllers;
-use heartwood_p2p::server::seams::{RouteHandlers, ServerRequest, SessionId};
+use heartwood_p2p::server::seams::{PoolNote, RouteHandlers, ServerRequest, SessionId};
 use heartwood_p2p::utils::rules::Rules;
 use heartwood_p2p::view::{NoEvents, OnlineSink};
 use heartwood_p2p::{
@@ -129,6 +129,7 @@ async fn watcher(
             my_height: 3,
             their_height: tip.height(),
             highest_common_height: 2,
+            tip_checked: true,
         });
     });
     repository.set(peer);
@@ -221,6 +222,7 @@ async fn ask(controllers: &Controllers, route: RouteId, payload: Vec<u8>) -> Vec
         session: SessionId(1),
         from_forger: false,
         node_id: None,
+        pool: PoolNote::default(),
     };
     (controllers.handle(route, request).await).expect("an answer")
 }

@@ -84,6 +84,30 @@ fn every_colon_spelling_of_the_tree_is_split() {
 }
 
 #[test]
+fn logs_with_a_colon_is_log_for_every_role_and_no_other_group() {
+    for role in ["relay", "forger", "core", "indexer"] {
+        assert_eq!(
+            rewrite(words(&format!("heartwood {role}:logs --no-follow"))),
+            words(&format!("heartwood {role} log --no-follow")),
+            "{role}:logs"
+        );
+    }
+    assert_eq!(
+        rewrite(words("heartwood devnet:logs --follow")),
+        words("heartwood devnet logs --follow")
+    );
+    for line in [
+        "heartwood all:logs",
+        "heartwood env:logs",
+        "heartwood logs:relay",
+        "heartwood relay:logs:now",
+        "heartwood :logs",
+    ] {
+        assert_eq!(rewrite(words(line)), words(line), "{line}");
+    }
+}
+
+#[test]
 fn other_arguments_are_left_as_they_are() {
     for line in [
         "heartwood relay start --token a:b",

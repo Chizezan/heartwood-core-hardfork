@@ -17,15 +17,21 @@
 //! 5. A new peer is marked pending, pinged with `verifyTimeout` as a race against a timer (a ping
 //!    that loses runs on), stored, logged `Accepted new peer <ip>:<port>
 //!    (v<version>)` unless less verbose, and `peer.added` is reported. Any failure disconnects
-//!    it; the pending mark is always removed.
+//!    it; the pending mark is always removed. A seed of the configuration that becomes no peer is
+//!    named in a warning with the reason ([`SeedWarnings`]).
 
+use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use heartwood_kernel::{Clock, Event, ip};
 use heartwood_p2p_wire::replies::PeerAddress;
+use tokio::time::Instant;
 
 use crate::conflict::ConflictSanctions;
+use crate::errors::{PingError, VerificationStopped};
+use crate::monitor::seed_ip;
 use crate::options::P2pOptions;
 use crate::peer::{Peer, SharedPeer};
 use crate::repository::PeerRepository;
@@ -36,6 +42,30 @@ use crate::view::PeerEvents;
 /// The most peers the node holds. The reference has no bound: a relay took every peer a peer
 /// list named, each with a session and a socket.
 pub const MAX_PEERS: usize = 1_000;
+/// How long a warning of a seed and its reason is not repeated.
+const SEED_WARNING_PAUSE: Duration = Duration::from_secs(600);
+/// The most warnings of one seed in that time, whatever its reasons.
+const SEED_WARNINGS: usize = 4;
+
+/// The limit on the warnings of the seeds that became no peer: each reason of a seed once in ten
+/// minutes, and at most four reasons of a seed in that time, so that a host that fails in another
+/// way each time cannot fill the log. It keeps an entry for each seed it is asked about.
+#[derive(Debug, Default)]
+pub struct SeedWarnings(Mutex<HashMap<IpAddr, Vec<(String, Instant)>>>);
+
+impl SeedWarnings {
+    /// Whether to warn of `seed` for `reason` now; a warning that is due counts as written.
+    pub fn due(&self, seed: IpAddr, reason: &str) -> bool {
+        let mut seeds = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let told = seeds.entry(seed).or_default();
+        told.retain(|(_, at)| at.elapsed() < SEED_WARNING_PAUSE);
+        let due = told.len() < SEED_WARNINGS && told.iter().all(|(known, _)| known != reason);
+        if due {
+            told.push((reason.to_owned(), Instant::now()));
+        }
+        due
+    }
+}
 
 /// How a candidate is accepted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -84,6 +114,8 @@ pub struct PeerProcessor<C, R> {
     sentry: SentryPolicy,
     /// The sanction of a peer whose chain conflicts with local finality, when the node has one.
     conflicts: Option<Arc<ConflictSanctions>>,
+    /// The warnings of the seeds that became no peer.
+    warnings: SeedWarnings,
 }
 
 impl<C, R> PeerProcessor<C, R>
@@ -100,6 +132,7 @@ where
             discovery_ids: None,
             sentry,
             conflicts: None,
+            warnings: SeedWarnings::default(),
         }
     }
 
@@ -121,14 +154,39 @@ where
     /// The ping of acceptance: a full ping with `verifyTimeout`, as a race against a timer of the
     /// same length; whether it succeeded in time. A ping that loses the race runs on in the
     /// background, as the reference's does, and may still change the peer and the attestations.
-    async fn ping(&self, peer: &SharedPeer, options: AcceptOptions) -> bool {
+    /// The error is the ping's own, or none for a ping that did not end in time.
+    async fn ping(
+        &self,
+        peer: &SharedPeer,
+        options: AcceptOptions,
+    ) -> Result<(), Option<PingError>> {
         let (client, mut peer) = (Arc::clone(&self.parts.client), peer.clone());
         // The callback belongs to this ping alone, even when the repository holds the peer.
         peer.callback = !options.dialled;
         let timeout = self.parts.options.verify_timeout;
         let ping =
             tokio::spawn(async move { client.ping(&peer, timeout, true, false, false).await });
-        matches!(tokio::time::timeout(timeout, ping).await, Ok(Ok(Ok(_))))
+        match tokio::time::timeout(timeout, ping).await {
+            Ok(Ok(pinged)) => pinged.map(|_| ()).map_err(Some),
+            _ => Err(None),
+        }
+    }
+
+    /// Warn that `peer`, a seed of the configuration, became no peer, and why, as [`SeedWarnings`]
+    /// allows. A peer found by discovery and a seed that a list on the network added are not
+    /// named: many of those are gone, and nothing is wrong with this node.
+    fn warn_of_seed(&self, peer: &SharedPeer, error: Option<&PingError>) {
+        let mut seeds = self.parts.options.seeds.iter();
+        if !seeds.any(|seed| seed_ip(seed) == Some(peer.ip())) {
+            return;
+        }
+        let why = why_no_peer(peer, error);
+        if self.warnings.due(peer.ip(), &why) {
+            heartwood_kernel::warning!(
+                "The seed {} did not become a peer: {why} :bangbang:",
+                peer.address()
+            );
+        }
     }
 
     /// `acceptNewPeer`: a known peer is pinged again; a
@@ -139,7 +197,7 @@ where
             if options.dialled {
                 known.with(|known| known.dialled = true);
             }
-            self.ping(&known, options).await;
+            let _ = self.ping(&known, options).await;
             return;
         }
         let peer = SharedPeer::new(Peer {
@@ -152,7 +210,7 @@ where
         // an acceptance that ran to its end is a known peer's.
         if !parts.repository.try_set_pending(peer.clone()) {
             if let Some(known) = parts.repository.get(ip) {
-                self.ping(&known, options).await;
+                let _ = self.ping(&known, options).await;
             }
             return;
         }
@@ -163,8 +221,11 @@ where
             ids.learn(ip, id);
         }
         let pinged = self.ping(&peer, options).await;
+        if let (Err(error), true) = (&pinged, options.seed) {
+            self.warn_of_seed(&peer, error.as_ref());
+        }
         // The caps again, with the peers accepted meanwhile.
-        let accepted = pinged
+        let accepted = pinged.is_ok()
             && match self.room(ip, &parts.repository.peers(), options) {
                 Room::Free => true,
                 Room::Replace(older) => {
@@ -184,7 +245,10 @@ where
             }
             parts.events.emit(Event::PeerAdded);
         } else {
-            parts.client.disconnect(ip);
+            match &pinged {
+                Err(Some(failure)) => parts.client.disconnect_failed(ip, failure),
+                _ => parts.client.disconnect(ip),
+            }
             parts.repository.keep_violations(&peer);
         }
         parts.repository.forget_pending(ip);
@@ -239,6 +303,25 @@ where
             Some((_, ips)) => ips.last().copied().map_or(Room::None, Room::Replace),
             None => Room::None,
         }
+    }
+}
+
+/// Why the candidate `peer` became no peer after its ping failed with `error` (none for a ping that
+/// did not end in time): of a request that failed, the refused hello or the connection's failure.
+fn why_no_peer(peer: &SharedPeer, error: Option<&PingError>) -> String {
+    let (refused, failure) = peer.with(|peer| (peer.hello_refused, peer.failure.clone()));
+    match error {
+        None | Some(PingError::PingTimeout { .. }) => "it was not checked in time".to_owned(),
+        Some(PingError::StatusResponse(_) | PingError::Unanswered(..)) => match refused {
+            Some(note) if note.by_peer => format!("it refused this node's hello: {}", note.code),
+            Some(note) => format!("this node refused its hello: {}", note.code),
+            None => failure.unwrap_or_else(|| "its status answer was refused".to_owned()),
+        },
+        Some(PingError::VerificationFailed) => "its chain did not pass the check".to_owned(),
+        Some(PingError::Stopped(VerificationStopped::Later)) => {
+            "its chain could not be checked yet: a block of it is in a slot that has not started by the clock of this host, or its blocks did not come in time. Check that the clock is right".to_owned()
+        }
+        Some(PingError::Stopped(stopped)) => stopped.to_string(),
     }
 }
 

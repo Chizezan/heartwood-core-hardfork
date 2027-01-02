@@ -149,6 +149,17 @@ class SetExamples(unittest.TestCase):
         self.assertEqual(result['rounds'][0],[0,0,0,0])
         self.assertEqual(result['log'][0],['election',1,1,3,4])
 
+    def test_a_validator_found_guilty_in_its_seat_leaves_after_its_jail_too(self):
+        # Validators 2 and 3 are jailed in one round until round 3. One seat changes at a time: 3 leaves first, and
+        # when 2 is next its jail is long over. Both come back into seats that start above their evidence and keep them.
+        p=dict(PARAMS,seats=4,reach=11,round_slots=4,election_check_rounds=1,jail_election_checks=1,withheld_rounds=1)
+        result=sets.world(dict(params=p,initial_ranking=[0,1,2,3,4],rounds=[{},dict(jail=[2,3])]+[{}]*16))
+        self.assertEqual(result['log'][:2],[['jailed',1,2,3,2],['jailed',1,3,3,2]])
+        moves=[entry[-2:] if entry[0]=='election' else entry[2:4] for entry in result['log'][2:]]
+        self.assertEqual([entry[0] for entry in result['log'][2:]],['election','effect']*3)
+        self.assertEqual(moves,[[3,4],[3,4],[2,3],[2,3],[4,2],[4,2]])
+        self.assertEqual(result['final_seated'],[0,1,2,3])
+
 
 class RecoveryExamples(unittest.TestCase):
     def test_shape(self):

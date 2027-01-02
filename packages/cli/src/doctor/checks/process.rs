@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use crate::doctor::registry::CheckInput;
-use crate::doctor::report::Basis::{self, Process};
+use crate::doctor::report::Basis::{self, Log, Process};
 use crate::doctor::report::Status::{self, Fail, Pass, Warn};
 use crate::doctor::report::{Advice, Fact, Finding, keys};
 use crate::doctor::seams::Subject::{self, Host, Relay};
@@ -143,6 +143,7 @@ fn role_finding(input: In<'_>, role: Role) -> Finding {
     let (row, mut all) = (&facts.row, vec![("role", Fact::Word(role.name()))]);
     let verdict = match facts.state {
         RoleState::Errored => (Fail, "errored"),
+        RoleState::Stopped if subject == Subject::Forger => (Fail, "not-running-forger"),
         RoleState::Stopped => (Fail, "not-running"),
         RoleState::Starting | RoleState::Stopping => (Warn, "changing"),
         RoleState::Running { supervised: false } if subject == Subject::Forger => {
@@ -273,9 +274,36 @@ pub fn relay_start_errors(input: &CheckInput<'_>) -> Vec<Finding> {
         let (verdict, facts) = describe(error, (config.map(|c| c.p2p.port()), api));
         let mut found = fin(input, Relay, (Process, verdict, facts));
         let capture = view.error_capture(Role::Relay);
-        let excerpts = capture.iter().flat_map(|c| c.excerpts.iter());
-        found.untrusted = excerpts.take(EXCERPTS).cloned().collect();
+        let excerpts = capture.map_or(&[][..], |c| c.excerpts.as_slice());
+        // The newest lines: the oldest can name a fault that was repaired since.
+        let skip = excerpts.len().saturating_sub(EXCERPTS);
+        found.untrusted = excerpts.iter().skip(skip).cloned().collect();
         Ok(vec![found])
+    })
+}
+
+/// `relay.pool-busy`: the pool calls that found no room, as the relay's log counts them.
+pub fn relay_pool_busy(input: &CheckInput<'_>) -> Vec<Finding> {
+    on_relay(input, || {
+        let log = input.view.log(Role::Relay)?;
+        log.shows(Level::Warning)?;
+        let mut sums = [0_u64; 3];
+        for event in &log.events {
+            if let LineKind::PoolBusy {
+                posts,
+                requests,
+                forger,
+            } = event.kind
+            {
+                for (sum, more) in sums.iter_mut().zip([posts, requests, forger]) {
+                    *sum = sum.saturating_add(more);
+                }
+            }
+        }
+        let [posts, requests, forger] = sums;
+        let verdict = either(sums == [0; 3], (Pass, "none"), (Warn, "busy"));
+        let facts = ints![posts, requests, forger];
+        Ok(vec![fin(input, Relay, (Log, verdict, facts))])
     })
 }
 

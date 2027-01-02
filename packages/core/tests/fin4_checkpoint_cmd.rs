@@ -229,6 +229,47 @@ fn checkpoint_and_snapshot_discover_only_a_single_complete_network() {
 }
 
 #[test]
+fn show_that_cannot_answer_exits_with_1_and_verify_that_cannot_check_with_2() {
+    use std::fs;
+
+    let scratch = Scratch::new("checkpoint-exit");
+    let home = &scratch.dir;
+    fs::create_dir_all(home).unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_heartwood"))
+            .args(args)
+            .current_dir(home)
+            .env_clear()
+            .env("HOME", home)
+            .env("TMPDIR", home)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), said)
+    };
+    // No network is named.
+    let (code, said) = run(&["checkpoint", "show"]);
+    assert!(said.contains("no network"), "{said}");
+    assert_eq!(code, Some(1), "show: {said}");
+    let (code, said) = run(&["checkpoint", "verify"]);
+    assert!(said.contains("no network"), "{said}");
+    assert_eq!(code, Some(2), "verify: {said}");
+    // A checkpoint file that is refused.
+    let publish = run(&["config", "publish", "--network", "devnet"]);
+    assert_eq!(publish.0, Some(0), "{}", publish.1);
+    let crypto = home.join(".config/heartwood/devnet/crypto");
+    fs::create_dir_all(&crypto).unwrap();
+    fs::write(crypto.join("checkpoint.json"), r#"{"height": 1}"#).unwrap();
+    for (verb, status) in [("show", 1), ("verify", 2)] {
+        let (code, said) = run(&["checkpoint", verb, "--network", "devnet"]);
+        assert!(said.contains("checkpoint.json"), "{verb}: {said}");
+        assert_eq!(code, Some(status), "{verb}: {said}");
+    }
+    // A flag it does not know stays a usage error.
+    assert_eq!(run(&["checkpoint", "show", "--nonsense"]).0, Some(2));
+}
+
+#[test]
 fn the_command_line_names_show_and_verify() {
     let line = |text: &str| parse(text.split_whitespace().map(OsString::from).collect());
     assert_eq!(

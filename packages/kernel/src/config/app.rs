@@ -158,7 +158,7 @@ pub fn parse(text: &str, role: Role) -> Result<AppConfig, AppConfigError> {
         path: PathBuf::from("app.json"),
         detail,
     };
-    let json: Value = serde_json::from_str(text).map_err(|error| shape(error.to_string()))?;
+    let json = heartwood_crypto::utils::json::parse(text).map_err(shape)?;
     let mut chosen = Vec::new();
     for profile in [Role::Core, Role::Relay, Role::Forger].map(Role::profile) {
         let entries = json
@@ -397,6 +397,23 @@ mod tests {
         .unwrap();
         file["forger"] = json!({"plugins": [{"package": "heartwood-logger"}]});
         assert!(parse(&file.to_string(), Role::Relay).is_ok());
+    }
+
+    #[test]
+    fn a_name_given_twice_refuses_the_file_with_the_name() {
+        let plain = with_relay(json!({"plugins": [{"package": "heartwood-p2p"}]}));
+        assert!(parse(&plain, Role::Relay).is_ok());
+        let relay = plain.replacen('{', r#"{"relay":{"plugins":[]},"#, 1);
+        let package = plain.replacen(
+            r#"{"package""#,
+            r#"{"package":"heartwood-api","package""#,
+            1,
+        );
+        for (text, name) in [(relay, "relay"), (package, "package")] {
+            let error = parse(&text, Role::Relay).expect_err(name).to_string();
+            let said = format!("the name {name:?} is given twice in one object");
+            assert_eq!(error, format!("app.json is not a valid app.json: {said}"));
+        }
     }
 
     #[test]

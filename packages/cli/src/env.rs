@@ -9,10 +9,12 @@
 //!   JavaScript object's keys (the array indexes first, in numeric order, then the others in the
 //!   order they came), and nothing else: comments and blank lines are dropped, and the text has
 //!   no final line break. A key the node's load refuses or skips, a variable the node sets itself
-//!   before it reads the file ([`heartwood_kernel::config::not_read_from_file`]), and a file that
-//!   already holds a key its start refuses, are refused
+//!   before it reads the file ([`heartwood_kernel::config::not_read_from_file`]), a name with the
+//!   node's prefix that it does not know ([`heartwood_kernel::config::unread_in_file`]), and a file
+//!   that already holds a key its start refuses, are refused
 //!   ([`heartwood_kernel::config::env::check_file_key`]). The file is replaced through a temporary file and a rename in its
-//!   directory, held without following a link, with the mode the file had. A link in the file's
+//!   directory, held without following a link, with the mode the file had, under a lock from the
+//!   read to the rename, so that two commands at once lose neither's change. A link in the file's
 //!   place is refused on a read and replaced, never written through, on a write.
 //! - The reference's argument parser reads a flag's value that looks like a number as a number,
 //!   and its text is then the number's ([`flag_text`]): `--value 0x10` sets `16`. A `--key` that
@@ -29,6 +31,7 @@ use heartwood_kernel::config::env;
 use nix::fcntl::OFlag;
 use thiserror::Error;
 
+use crate::config::{ConfigError, lock_env};
 use crate::errors::ProcessError;
 use crate::seams::Instance;
 use crate::supervisor::RunDir;
@@ -80,6 +83,18 @@ pub enum EnvError {
     /// A key that the node's load of the file refuses or does not read.
     #[error("{0}")]
     NotRead(String),
+    /// Another command holds the file's lock and did not end in time.
+    #[error("{0}")]
+    Busy(String),
+}
+
+impl From<ConfigError> for EnvError {
+    fn from(error: ConfigError) -> EnvError {
+        match error {
+            ConfigError::Io { path, message } => EnvError::Io { path, message },
+            other => EnvError::Busy(other.to_string()),
+        }
+    }
 }
 
 impl From<ProcessError> for EnvError {
@@ -229,6 +244,17 @@ pub fn list(instance: &Instance) -> Result<Vec<(String, String)>, EnvError> {
     Ok(load(instance)?.vars)
 }
 
+/// The characters that end a line of the file.
+const BREAKS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+
+/// Refuse a key that no line of the file can hold.
+fn check_key(key: &str) -> Result<(), EnvError> {
+    match key.contains(BREAKS) || key.contains(['=', ':', '#']) {
+        true => Err(EnvError::Unwritable("key")),
+        false => Ok(()),
+    }
+}
+
 /// Set `key` to `value` in `instance`'s environment file, rewriting it as `envfile` does.
 pub fn set(instance: &Instance, key: &str, value: &str) -> Result<(), EnvError> {
     for (name, text) in [("key", key), ("value", value)] {
@@ -242,16 +268,17 @@ pub fn set(instance: &Instance, key: &str, value: &str) -> Result<(), EnvError> 
         let why = "no part of a key may be __proto__, prototype or constructor";
         return not_read(format!("{key} is skipped by the node: {why}"));
     }
-    if let Some(how) = heartwood_kernel::config::not_read_from_file(key) {
-        return not_read(format!("{key} is not read from .env: {how}"));
+    if let Some((name, how)) = heartwood_kernel::config::unread_in_file(key) {
+        return not_read(format!("{name} is not read from .env{how}"));
     }
-    let breaks = ['\n', '\r', '\u{2028}', '\u{2029}'];
-    if key.contains(breaks) || key.contains(['=', ':', '#']) {
-        return Err(EnvError::Unwritable("key"));
-    }
-    if value.contains(breaks) {
+    check_key(key)?;
+    if value.contains(BREAKS) {
         return Err(EnvError::Unwritable("value"));
     }
+    // Read again under the lock, as a command that held it may have written; the first look finds a
+    // missing file or a link before a lock is made beside it.
+    load(instance)?;
+    let _lock = lock_env(&instance.paths.config)?;
     let mut file = load(instance)?;
     assign(&mut file.vars, key, value);
     // The node's start refuses the whole file for an old name or a dotted key, wherever it is.
@@ -297,12 +324,13 @@ pub type Action = Box<dyn FnOnce(&Instance) -> Result<String, EnvError>>;
 
 /// What `env get --key key` prints: the variable's value and a line break, and a variable that
 /// is empty is none. The reference validates `--key` as text before it reads the file: a key
-/// that is empty, or that its argument parser reads as a number ([`flag_text`]), is refused.
+/// that is empty, or that its argument parser reads as a number ([`flag_text`]), is refused, and so
+/// is one that no line of the file can hold, as `env set` refuses it.
 pub fn get_text(instance: &Instance, key: &str) -> Result<String, EnvError> {
     match (key.is_empty(), flag_number(key)) {
         (true, _) => return Err(EnvError::Empty("key")),
         (_, Some(_)) => return Err(EnvError::NotText("key")),
-        _ => {}
+        _ => check_key(key)?,
     }
     match get(instance, key)?.filter(|value| !value.is_empty()) {
         Some(value) => Ok(value + "\n"),

@@ -3,7 +3,8 @@
 //! second; getStatus and getCommonBlocks 9 per second; getUnconfirmedTransactions 2 per second;
 //! postTransactions `rateLimitPostTransactions` per second (25). The forger's addresses are exempt:
 //! the plugin chain does not ask for them. A request over a limit is answered 429 "Rate limit
-//! exceeded". An IPv6 source is its /64.
+//! exceeded", unless the node kept its socket waiting (see [`super::plugins`]). An IPv6 source is
+//! its /64.
 
 use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};

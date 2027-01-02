@@ -394,6 +394,16 @@ impl TestChain {
         self
     }
 
+    /// The validators of `order` (by index) are seated, each with its first consensus key.
+    pub fn seating_these(mut self, order: &[u8]) -> TestChain {
+        self.seated = order.iter().map(|index| address(*index)).collect();
+        for index in order {
+            let first = || vec![(1, public_key(seed(*index, 0)))];
+            self.keys.entry(address(*index)).or_insert_with(first);
+        }
+        self
+    }
+
     /// Only validators 0 to `count - 1` are seated.
     pub fn seating(mut self, count: u8) -> TestChain {
         self.seated.truncate(usize::from(count));
@@ -540,6 +550,8 @@ pub struct Behaviour {
     /// It answers the common-block probes and then does not answer a segment request: the
     /// transport ends the request, with no blocks, at the time it was given.
     pub stall_fetch: bool,
+    /// It does the same with a segment request after this height or a higher one.
+    pub stall_fetch_after: Option<u32>,
 }
 
 /// A peer that serves a chain through the verifier's link and records what it was asked.
@@ -621,7 +633,8 @@ impl VerifierLink for ServedPeer {
         self.fetches.lock().unwrap().push((from, limit));
         let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
-        if self.behaviour.stall_fetch {
+        let stalls = (self.behaviour.stall_fetch_after).is_some_and(|height| from >= height);
+        if self.behaviour.stall_fetch || stalls {
             sleep(timeout).await;
             self.running.fetch_sub(1, Ordering::SeqCst);
             return Vec::new();

@@ -218,7 +218,7 @@ fn a_restart_whose_stored_block_differs_stops_and_names_the_height() {
     );
     assert_eq!(
         refused.to_string(),
-        "the stored chain differs from the release checkpoint at height 8: the start stops. Roll back below height 8 (`heartwood snapshot rollback --height 8`) or resync: move <data>/database aside and start again"
+        "the stored chain differs from the release checkpoint at height 8: the start stops. Stop the node, move <data>/database aside, delete <data>/finality-anchor.json and <data>/finality-anchor.owed if they are there, and nothing else (the forger's signing record stays), then start the node again: it syncs the chain again from its peers. A rollback (`heartwood snapshot rollback --height 8`) lands on the last block of the round before that height: it is enough only where that block is on the checkpoint's chain, and it is refused where the finality anchor is above that block"
     );
     assert_eq!(
         heartwood_blockchain::checkpoint::differs(8, &y_id, &x_id),
@@ -228,6 +228,115 @@ fn a_restart_whose_stored_block_differs_stops_and_names_the_height() {
             hex::encode(x_id.as_bytes())
         )
     );
+}
+
+/// Both messages of a chain that is not the checkpoint's name every file that holds the node to it:
+/// the store and the finality anchor with its marker, and say that the signing record stays.
+#[test]
+fn both_messages_of_a_chain_that_is_not_the_checkpoint_s_name_the_whole_way_back() {
+    let differs = StartError::CheckpointMismatch {
+        height: 8,
+        stored: String::new(),
+        expected: String::new(),
+    };
+    let unreachable = heartwood_blockchain::NodeFatal::CheckpointUnreachable {
+        height: 8,
+        floor: 7,
+    };
+    for text in [differs.to_string(), unreachable.to_string()] {
+        let steps = [
+            "top the node, ",
+            "move <data>/database aside",
+            "delete <data>/finality-anchor.json and <data>/finality-anchor.owed",
+            "nothing else",
+            "the forger's signing record stays",
+            "start the node again",
+        ];
+        let at = steps.map(|step| text.find(step).unwrap_or_else(|| panic!("{step}: {text}")));
+        assert!(at.is_sorted(), "{text}");
+    }
+    // A rollback cannot leave the finalized block that keeps a chain from the checkpoint.
+    assert!(!unreachable.to_string().contains("snapshot rollback"));
+}
+
+/// The way back that the messages name, step by step on a relay that finalized a block of another
+/// branch: the store moved aside alone leaves it at the anchor, with the anchor deleted too it
+/// reaches the checkpoint's chain.
+#[test]
+fn a_store_moved_aside_reaches_the_checkpoint_s_chain_only_without_the_old_anchor() {
+    let scratch = Scratch::new("checkpoint-way-back");
+    let (net, common, x, y, _) = forked(5);
+    stored(&net, &scratch, &[common.clone(), y.clone()].concat(), 11);
+    let file = finality_anchor::path_in(&scratch.dir);
+    let of_y = AnchorRecord {
+        chain_id: net.chain_scope.chain.chain_id,
+        genesis_hash: net.pinned.genesis_hash,
+        height: 7,
+        block_id: id_of(&y[0]),
+    };
+    finality_anchor::write(&file, &of_y).expect("written");
+    let heard = Arc::new(Heard::default());
+    let release = checkpoint(8, id_of(&x[1]));
+    let with = || With {
+        checkpoint: Some(release),
+        anchor: true,
+        heard: Some(Arc::clone(&heard)),
+        ..With::default()
+    };
+    let refused = start(&net, &scratch, with()).expect_err("the start stops");
+    assert!(matches!(
+        refused,
+        StartError::CheckpointMismatch { height: 8, .. }
+    ));
+    let aside = |name: &str| {
+        std::fs::rename(scratch.dir.join("database"), scratch.dir.join(name)).expect("moved")
+    };
+
+    aside("first");
+    let node = start(&net, &scratch, with()).expect("the node starts");
+    feed(&node, &common, 6);
+    queue(&node, &x);
+    wait_refusal(&heard);
+    assert_eq!(node.handle().status().expect("a status").height, 6);
+    node.stop().expect("a clean stop");
+
+    aside("second");
+    std::fs::remove_file(&file).expect("the anchor goes");
+    let node = start(&net, &scratch, with()).expect("the node starts");
+    feed(&node, &[common, x].concat(), 11);
+    node.stop().expect("a clean stop");
+}
+
+/// Where the message says that a rollback is enough: it lands on a block of both chains, and no
+/// anchor is above it. A checkpoint one block higher lands on a block of the left branch.
+#[test]
+fn a_rollback_is_enough_where_it_lands_on_a_block_of_the_checkpoint_s_chain() {
+    let scratch = Scratch::new("checkpoint-rollback-way");
+    let (net, common, x, y, _) = forked(5);
+    stored(&net, &scratch, &[common, y].concat(), 11);
+    let mut store = scratch.open();
+    let plan_at = |store: &heartwood_blockchain::ChainStore, height| {
+        rollback::plan_on(store.database(), (Some(height), None), 11, &net.milestones)
+            .expect("a plan")
+    };
+    assert_eq!(plan_at(&store, 8).target, 7);
+    let plan = plan_at(&store, 7);
+    assert!(plan.target <= 6, "{plan:?}");
+    rollback::roll_back(&mut store, &plan).expect("the rollback");
+    drop(store);
+    let node = start(
+        &net,
+        &scratch,
+        With {
+            checkpoint: Some(checkpoint(7, id_of(&x[0]))),
+            ..With::default()
+        },
+    )
+    .expect("the node starts");
+    let (again, _, _) = prefix(&net, 1..6);
+    let from = usize::try_from(plan.target - 1).expect("a count");
+    feed(&node, &[again[from..].to_vec(), x].concat(), 11);
+    node.stop().expect("a clean stop");
 }
 
 #[test]

@@ -4,18 +4,21 @@
 //! (the forger's routes, the attestation routes among them). Each decodes its request with the
 //! route's codec and encodes its answer with it.
 
+pub mod arrivals;
 pub mod blocks;
 pub mod internal;
 pub mod peer;
 pub mod transactions;
 
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use futures_util::future::BoxFuture;
 use heartwood_kernel::{Clock, warning};
 use heartwood_p2p_wire::RouteId;
+use tokio::sync::Semaphore;
 
+use self::arrivals::Arrivals;
 use super::ServerOptions;
 use super::seams::{RouteHandlers, ServerRefusal, ServerRequest};
 use crate::attestation_links::AttestationLinks;
@@ -48,7 +51,11 @@ pub struct ControllerParts {
 
 /// The controllers, as the server's route handlers.
 pub struct Controllers {
-    parts: ControllerParts,
+    parts: Arc<ControllerParts>,
+    /// The places of the getBlocks that are answered at once.
+    block_reads: Arc<Semaphore>,
+    /// When the last new blocks of peers came.
+    arrivals: Mutex<Arrivals>,
     conflicts: Option<Arc<ConflictSanctions>>,
 }
 
@@ -60,7 +67,9 @@ impl Controllers {
             warning!("{text}");
         }
         Controllers {
-            parts,
+            parts: Arc::new(parts),
+            block_reads: Arc::new(Semaphore::new(blocks::BLOCK_READS)),
+            arrivals: Mutex::default(),
             conflicts: None,
         }
     }
@@ -126,8 +135,8 @@ impl RouteHandlers for Controllers {
                 RouteId::GetPeers => peer::get_peers(p, r).await,
                 RouteId::GetCommonBlocks => peer::get_common_blocks(p, r).await,
                 RouteId::GetStatus => peer::get_status(p, r).await,
-                RouteId::GetBlocks => blocks::get_blocks(p, r).await,
-                RouteId::PostBlock => blocks::post_block(p, r).await,
+                RouteId::GetBlocks => blocks::get_blocks(p, &self.block_reads, r).await,
+                RouteId::PostBlock => blocks::post_block(p, &self.arrivals, r).await,
                 RouteId::GetUnconfirmedTransactions => transactions::get_unconfirmed(p, r).await,
                 RouteId::PostTransactions => transactions::post_transactions(p, r).await,
                 RouteId::EmitEvent => internal::emit_event(p, r).await,

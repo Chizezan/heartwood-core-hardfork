@@ -109,16 +109,11 @@ def witness_stage(st, tx, params):
     signatures_check(auth, tx.witness, tx_signing_message(tx, params), carried)
 
 
-def introduces_key(st, tx):
-    """The transaction carries the account key of an account that has none."""
-    return _auth_of(st, tx)[0] == "none" and tx.witness[0].key
-
-
 def base_stage(st, tx, ctx, params, root_moved):
     """Stage 4. The roles of a carried key, the fee against the floor, the nonce, then the ROOT balance, which
     covers the fee and every ROOT unit the operation moves. The fee and the ROOT amount are summed in checked 128-bit
     arithmetic, as the identity layer does: a sum that does not fit is `amount_overflow`, before the balance is read."""
-    if introduces_key(st, tx):
+    if tx.witness[0].key:                        # whether or not the account has a record already
         check_key_introduction(st, tx.witness[0].key)
     units, floor = fee_floor(tx, params)
     if tx.fee < floor:

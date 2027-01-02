@@ -26,7 +26,7 @@ mod common;
 mod lifted_chain;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,10 +37,19 @@ use heartwood_crypto::blocks::{
     BlockHeader, BlockId, BodySummary, decode_block, header_id, validator_set_hash,
 };
 use heartwood_finality::HeaderVotes;
-use heartwood_forger::forger_service::{AttemptEnd, SignFailure};
+use heartwood_forger::errors::RelayError;
+use heartwood_forger::forger_service::{
+    AttemptEnd, FirstStart, ForgerParts, ForgerService, NeverSigned, SignFailure,
+};
 use heartwood_forger::restart::{self, Skip};
-use heartwood_forger::seams::Signed;
+use heartwood_forger::seams::{
+    Deadline, ForgerEvent, ForgingTransactions, RelayLink, ShutdownSignal, Signed,
+};
 use heartwood_forger::signing_record_by_validator::SigningRecordByValidator;
+use heartwood_kernel::Clock;
+use heartwood_p2p_wire::codecs::peer::StatusReply;
+use heartwood_p2p_wire::internal::finality_view::FinalityView;
+use heartwood_p2p_wire::internal::{CurrentRound, LastBlockData, NetworkState, ValidatorWallet};
 use heartwood_primitives::mldsa::MlDsaSeed;
 use heartwood_primitives::{Address, AnySecretKey, Hrp, KeyId};
 use lifted_chain::{
@@ -441,6 +450,284 @@ async fn a_view_below_the_prevoted_height_on_record_is_refused_before_signing() 
     *world.relay.view.expected.lock().unwrap() = None;
     let height = world.forged(&service, 8).await;
     assert!(world.relay.header(height).max_height_prevoted >= recorded);
+}
+
+/// Tokio's paused time as a wall clock that starts 100 ms into slot 1.
+struct LoopClock(Instant);
+
+impl Clock for LoopClock {
+    fn now_ms(&self) -> i64 {
+        8_100 + i64::try_from(self.0.elapsed().as_millis()).expect("a time")
+    }
+}
+
+/// What is wrong with the answers of the first of two relays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    /// It gives no finality view.
+    NoView,
+    /// Its view is of the block before its tip.
+    ViewOfTheBlockBefore,
+    /// Its view says a prevoted height above the block's.
+    ViewTooHigh,
+    /// Its view says a prevoted height below the one on record.
+    ViewBelowTheRecord,
+    /// Its round names a seat of the forging order, not the slot's, without its key.
+    SeatWithoutKey,
+    /// Its round names the slot's forger without its key.
+    ForgerWithoutKey,
+    /// Its round names a key for the slot's forger that this forger does not hold.
+    ForgerWithAnotherKey,
+    /// Its round names a tip far above what the forger's clock allows.
+    TipAboveTheClock,
+}
+
+/// A forger's two relays in front of one chain, as the client holds them: a selection takes the
+/// first that is not passed over, else the first, and a pass-over lasts 30 s. From slot 9 on the
+/// first relay answers with its fault.
+struct FaultyFirst {
+    live: Arc<LiftedRelay>,
+    clock: Arc<LoopClock>,
+    fault: Option<Fault>,
+    using: AtomicUsize,
+    demoted: Mutex<[Option<Instant>; 2]>,
+    passed_over: AtomicUsize,
+}
+
+/// The first slot of a [`FaultyFirst`] in which its first relay answers with the fault.
+const FAULTY_FROM: u32 = 9;
+
+impl FaultyFirst {
+    /// The live relay at the time now, its view as the relay in use gives it, and the fault of
+    /// the relay in use.
+    fn now(&self) -> (&LiftedRelay, Option<Fault>) {
+        self.live.clock.set_ms(self.clock.now_ms());
+        let wrong = self.using.load(Ordering::SeqCst) == 0 && self.live.clock_slot() >= FAULTY_FROM;
+        let fault = self.fault.filter(|_| wrong);
+        let (view, tip) = (&self.live.view, self.live.tip_height());
+        let off = fault == Some(Fault::NoView);
+        view.off.store(off, Ordering::SeqCst);
+        *view.tip_height.lock().unwrap() =
+            (fault == Some(Fault::ViewOfTheBlockBefore)).then(|| tip - 1);
+        *view.expected.lock().unwrap() = match fault {
+            Some(Fault::ViewTooHigh) => Some(tip + 1),
+            Some(Fault::ViewBelowTheRecord) => Some(0),
+            _ => None,
+        };
+        (&self.live, fault)
+    }
+}
+
+impl RelayLink for FaultyFirst {
+    async fn get_round(&self) -> Result<CurrentRound, RelayError> {
+        let now = Instant::now();
+        let ready = (*self.demoted.lock().unwrap())
+            .iter()
+            .position(|until| until.is_none_or(|until| now >= until));
+        self.using.store(ready.unwrap_or(0), Ordering::SeqCst);
+        let (live, fault) = self.now();
+        let mut round = live.get_round().await?;
+        let named = |wallet: &ValidatorWallet, key: Option<KeyId>| {
+            let address = wallet.address(Hrp::Tice).expect("an address");
+            let (public, name) = (&wallet.public_key, &wallet.name);
+            ValidatorWallet::of_validator(public, name, &address, Hrp::Tice, key.as_ref())
+        };
+        let own = usize::try_from(live.clock_slot()).unwrap() % round.validators.len();
+        let seat = match fault {
+            Some(Fault::SeatWithoutKey) => (own + 1) % round.validators.len(),
+            _ => own,
+        };
+        match fault {
+            Some(Fault::SeatWithoutKey | Fault::ForgerWithoutKey) => {
+                round.validators[seat] = named(&round.validators[seat], None);
+            }
+            Some(Fault::ForgerWithAnotherKey) => {
+                round.validators[seat] = named(&round.validators[seat], Some(KeyId([7; 32])));
+            }
+            Some(Fault::TipAboveTheClock) => {
+                let mut fields = round.last_block.fields.clone();
+                fields.insert("height".to_owned(), 1_000_000.into());
+                round.last_block = LastBlockData::new(fields).expect("a tip");
+            }
+            _ => {}
+        }
+        Ok(round)
+    }
+
+    async fn get_slot_number(
+        &self,
+        timestamp: Option<i64>,
+        deadline: Deadline,
+    ) -> Result<i64, RelayError> {
+        self.now().0.get_slot_number(timestamp, deadline).await
+    }
+
+    async fn get_network_state(
+        &self,
+        log: bool,
+        deadline: Deadline,
+    ) -> Result<NetworkState, RelayError> {
+        self.now().0.get_network_state(log, deadline).await
+    }
+
+    async fn get_status(&self, deadline: Deadline) -> Result<StatusReply, RelayError> {
+        self.now().0.get_status(deadline).await
+    }
+
+    async fn get_transactions(
+        &self,
+        deadline: Deadline,
+    ) -> Result<Option<ForgingTransactions>, RelayError> {
+        self.now().0.get_transactions(deadline).await
+    }
+
+    async fn broadcast_block(&self, bytes: &[u8], deadline: Deadline) {
+        self.now().0.broadcast_block(bytes, deadline).await;
+    }
+
+    async fn get_own_latest(&self, who: &Address, deadline: Deadline) -> Result<u32, RelayError> {
+        self.now().0.get_own_latest(who, deadline).await
+    }
+
+    async fn finality_view(
+        &self,
+        validators: &[Address],
+        deadline: Deadline,
+    ) -> Result<FinalityView, RelayError> {
+        self.now().0.finality_view(validators, deadline).await
+    }
+
+    async fn sync_with_network(&self) -> Result<(), RelayError> {
+        Ok(())
+    }
+
+    async fn emit_event(&self, _event: ForgerEvent) {}
+
+    fn pass_over(&self) {
+        self.passed_over.fetch_add(1, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(30);
+        self.demoted.lock().unwrap()[self.using.load(Ordering::SeqCst)] = Some(until);
+    }
+
+    fn relays(&self) -> usize {
+        2
+    }
+
+    fn dispose(&self) {}
+}
+
+/// The slots of a run beside a [`FaultyFirst`]: 1 to this one, every one of them the forger's.
+const FAULTY_SLOTS: u32 = 24;
+
+/// The slot loop beside a [`FaultyFirst`] with `fault`, holding every validator (none of which
+/// has signed yet, as the operator says when `stated`): the blocks the chain took, each in a slot
+/// of its own, and how often a relay was passed over.
+async fn beside_a_faulty_first_relay(
+    fault: Option<Fault>,
+    stated: bool,
+    name: &str,
+) -> (usize, usize) {
+    // From the lift a seat without its key stops the set hash before the key is looked at.
+    let world = World::new(fault != Some(Fault::ForgerWithoutKey));
+    let clock = Arc::new(LoopClock(Instant::now()));
+    let link = Arc::new(FaultyFirst {
+        live: world.relay.clone(),
+        clock: clock.clone(),
+        fault,
+        using: AtomicUsize::new(0),
+        demoted: Mutex::default(),
+        passed_over: AtomicUsize::new(0),
+    });
+    let dir = Scratch::new(name);
+    let parts = ForgerParts {
+        link: link.clone(),
+        chain: chain_of(&world.net),
+        validators: hold_all(&world.net, None),
+        milestones: Arc::new(world.net.milestones.clone()),
+        record: None,
+        clock,
+        epoch_ms: 0,
+        delay: Duration::ZERO,
+    };
+    let first_start = FirstStart {
+        rebuild: false,
+        never_signed: match stated {
+            true => NeverSigned::All,
+            false => NeverSigned::Nobody,
+        },
+    };
+    let service = ForgerService::open_with(parts, &dir.dir, first_start).expect("a service");
+    service.boot().await;
+    let (trigger, shutdown) = ShutdownSignal::new();
+    {
+        let run = service.run(shutdown);
+        tokio::pin!(run);
+        tokio::select! {
+            () = &mut run => panic!("the loop ended by itself"),
+            () = tokio::time::sleep(Duration::from_secs(u64::from(FAULTY_SLOTS) * 8) - Duration::from_millis(200)) => {}
+        }
+        trigger.trigger();
+        run.await;
+    }
+    let mut slots = std::collections::BTreeSet::new();
+    for bytes in world.relay.posted() {
+        let block = decode_block(&bytes, |_, _| true, true).expect("a block");
+        let slot = block.header.timestamp / lifted_chain::BLOCK_TIME;
+        assert!(
+            slots.insert(slot),
+            "{fault:?}: a second block in slot {slot}"
+        );
+    }
+    world.accepted(slots.len());
+    (slots.len(), link.passed_over.load(Ordering::SeqCst))
+}
+
+/// A refusal that comes from what the relay answered counts toward passing the relay over, as an
+/// attempt out of sync does: after two in a row the second relay is asked, in the same slot, and
+/// every slot has its one block.
+#[tokio::test(start_paused = true)]
+async fn a_relay_whose_answers_cannot_be_signed_on_is_passed_over_in_the_same_slot() {
+    let mut lost = Vec::new();
+    for fault in [
+        Fault::NoView,
+        Fault::ViewOfTheBlockBefore,
+        Fault::ViewTooHigh,
+        Fault::ViewBelowTheRecord,
+        Fault::SeatWithoutKey,
+        Fault::ForgerWithoutKey,
+    ] {
+        let name = format!("faulty-first-{fault:?}");
+        let (blocks, passed_over) = beside_a_faulty_first_relay(Some(fault), true, &name).await;
+        eprintln!(
+            "faulty first relay: {fault:?}: {blocks} of {FAULTY_SLOTS} slots, passed over {passed_over}"
+        );
+        if blocks != FAULTY_SLOTS as usize || passed_over == 0 {
+            lost.push((fault, blocks, passed_over));
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "blocks of {FAULTY_SLOTS} slots and pass-overs: {lost:?}"
+    );
+}
+
+/// A refusal of the forger's own clock, record or keys passes no relay over: another relay does
+/// not change it. A relay without a fault is never passed over either.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_of_the_forgers_own_clock_record_or_keys_passes_no_relay_over() {
+    let all = FAULTY_SLOTS as usize;
+    let before = FAULTY_FROM as usize - 1;
+    for (fault, stated, blocks) in [
+        (None, true, all),
+        (Some(Fault::ForgerWithAnotherKey), true, before),
+        (Some(Fault::TipAboveTheClock), true, before),
+        // No validator has a record, and the operator does not say that it never signed.
+        (None, false, 0),
+    ] {
+        let name = format!("own-refusal-{fault:?}-{stated}");
+        let ran = beside_a_faulty_first_relay(fault, stated, &name).await;
+        assert_eq!(ran, (blocks, 0), "{fault:?}, stated: {stated}");
+    }
 }
 
 /// A block recorded with the fields (signed through the production path, the relay keeping it

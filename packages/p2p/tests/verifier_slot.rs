@@ -102,6 +102,58 @@ async fn a_witness_by_another_seated_validators_key_in_that_round_is_refused_and
     assert_eq!(peer.snapshot().violations.len(), 1);
 }
 
+/// Whether a verification of `theirs` against `ours` checked the peer's tip; the peer verifies and
+/// is not scored. `fetched` are the requests for blocks it makes.
+async fn tip_checked(
+    ours: &[Arc<heartwood_p2p::chain::ChainBlock>],
+    theirs: &[Arc<heartwood_p2p::chain::ChainBlock>],
+    behaviour: Behaviour,
+    fetched: &[(u32, u32)],
+) -> bool {
+    let served = ServedPeer::new(theirs.to_vec(), behaviour);
+    let (peer, verifier) = (peer(), verifier(TestChain::new(ours.to_vec())));
+    let outcome = verify(&verifier, &served, &peer, theirs).await;
+    assert!(peer.snapshot().violations.is_empty());
+    assert_eq!(served.fetched(), fetched);
+    match outcome {
+        Outcome::Verified(verification) => verification.tip_checked,
+        other => panic!("expected a verified peer, got {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_tip_of_a_fork_is_checked_in_the_segments_reply_or_fetched_at_its_height() {
+    start();
+    let ours = chain(40, 0);
+    let honest = Behaviour::default();
+    // Common block 20: heights 21 to 24 end round 5, and the reply holds heights 20 to 28.
+    let near = fork(&ours, 20, 26, 3, |_| None);
+    assert!(tip_checked(&ours, &near, honest, &[(19, 7)]).await);
+    let far = fork(&ours, 20, 45, 3, |_| None);
+    assert!(tip_checked(&ours, &far, honest, &[(19, 9), (43, 2)]).await);
+    // The peer does not answer the request for its tip: the tip is not checked, and the peer
+    // verifies as before.
+    let silent = Behaviour {
+        stall_fetch_after: Some(40),
+        ..honest
+    };
+    assert!(!tip_checked(&ours, &far, silent, &[(19, 9), (43, 2)]).await);
+    // The tip in the reply names another parent than the block before it.
+    let mut broken = fork(&ours, 20, 25, 3, |_| None);
+    broken.push(Arc::new(signed_block(
+        &identity(),
+        26,
+        [9; 32],
+        producer_of(26),
+        seed(producer_of(26), 0),
+        3,
+    )));
+    assert!(!tip_checked(&ours, &broken, honest, &[(19, 7)]).await);
+    // A peer that is ahead on our chain names no tip to choose: its tip is not asked for.
+    let ahead = extend(ours.clone(), 60, 0, |_| None);
+    assert!(!tip_checked(&ours[..23], &ahead, honest, &[(22, 9)]).await);
+}
+
 /// The blocks of `ours` up to `up_to`, then a fork to `tip` whose block at height `h` is in slot
 /// `h + gap` (the slots between stayed empty), made by the validator `producer` names for that
 /// slot with the seed it returns.
@@ -210,6 +262,34 @@ async fn a_first_block_signed_by_another_seated_validators_key_is_refused_and_sc
         peer(),
         verifier(TestChain::new(ours).with_round_after(&ROUND_2)),
     );
+    assert_eq!(
+        verify(&verifier, &served, &peer, &theirs).await,
+        Outcome::Refused(Refusal::Segment)
+    );
+    assert_eq!(peer.snapshot().violations.len(), 1);
+}
+
+#[tokio::test]
+async fn a_first_block_in_a_round_before_the_common_blocks_is_refused_and_scored() {
+    start();
+    // Slots 5 to 11 stayed empty on our chain: the common block, height 4, is in slot 12, round 3.
+    // The block the peer serves after it is in slot 5, round 2, by a validator that holds no seat.
+    let ours = fork_over_gap(&chain(3, 0), (3, 6, 8), |slot| {
+        let validator = u8::try_from(slot % SEATS).unwrap();
+        (validator, seed(validator, 0))
+    });
+    let mut theirs = ours[..4].to_vec();
+    let previous = *theirs[3].id.as_bytes();
+    theirs.push(Arc::new(signed_block(
+        &identity(),
+        5,
+        previous,
+        9,
+        seed(9, 0),
+        0,
+    )));
+    let served = ServedPeer::new(theirs.clone(), Behaviour::default());
+    let (peer, verifier) = (peer(), verifier(TestChain::new(ours)));
     assert_eq!(
         verify(&verifier, &served, &peer, &theirs).await,
         Outcome::Refused(Refusal::Segment)

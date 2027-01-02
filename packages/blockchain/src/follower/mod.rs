@@ -31,22 +31,29 @@
 //! height. No peer count decides a rollback: a claim is a reason to fetch, never a reason to
 //! revert. A candidate that could not be fetched, did not link, was refused or did not win is not
 //! chosen again for [`crate::fork_choice::ABANDON_FOR`] (unless its peer names another tip); when
-//! its peer served no page of the branch, only that peer's claim of the tip is set aside. One
+//! its peer did not serve the tip, only that peer's claim of the tip is set aside. One
 //! whose branch the node could not judge yet ([`crate::fork_choice::SwitchOutcome::NotYet`]) is no
 //! failed candidate: it is chosen again once its block's slot has started, or after a short wait.
+//! Its peer is not reported to the network side, and yet the branch counts against it in the next
+//! paragraph: it is left alone for the time the branch took, and it comes after the others.
 //!
 //! A claim is a reason to fetch and no more. A peer whose branches do not hold the tips it names is
 //! kept from taking the follower's time: after such a branch none of its claims is chosen for
-//! [`crate::fork_choice::ASIDE_TIMES`] times the time it took, a branch ends at the
+//! [`crate::fork_choice::ASIDE_TIMES`] times the time it took after its last page judged valid and
+//! once the time before and a wait for a page (once all of it when a block could not be judged
+//! yet), so that one peer has about half of the follower's time at most, a branch ends at the
 //! first page the peer cut short below the tip ([`Page::Last`]), a peer with no page left is not
 //! waited for ([`Page::Wait`]: its claims are left alone until then, and a branch it has served
 //! pages of goes on then), and the blocks the node commits while a page is awaited are announced.
+//! The bound of the time is one for each peer; among several, a peer whose last branch failed comes
+//! after the others (`turns`).
 
 mod actions;
 pub mod machine;
 pub mod pacing;
 mod probe;
 mod transactions;
+mod turns;
 mod upkeep;
 
 use std::collections::VecDeque;
@@ -70,6 +77,7 @@ use crate::processor::IncomingBlock;
 use crate::queue::QueueLimits;
 use machine::State;
 use pacing::{Pace, Pacing};
+use turns::Failed;
 use upkeep::PeerGate;
 
 /// The wire's byte limit of a getBlocks reply: the message limit less the margin the reply keeps
@@ -581,20 +589,24 @@ pub struct Follower<N, H> {
     last_downloaded: Option<Link>,
     /// The downloads in a row that gave nothing to follow.
     empties: u32,
-    /// The claim the node chose, to fetch, and the time its branch took so far.
-    candidate: Option<(TipClaim, Duration)>,
+    /// The claim the node chose, to fetch, the time its branch took so far, and the part of it up
+    /// to the last page judged valid, with the waits for a page.
+    candidate: Option<(TipClaim, Duration, Duration)>,
     /// The tip and the claims of the last look for a candidate.
     last_look: Option<(BlockId, Vec<TipClaim>)>,
-    /// The candidates not chosen again for a while, by tip id and, for a peer that served no page
-    /// of the branch, by that peer only: until when, and the waits in a row for a branch the node
+    /// The candidates not chosen again for a while, by tip id and, for a peer that did not serve
+    /// the tip, by that peer only: until when, and the waits in a row for a branch the node
     /// could not judge yet (0 for a candidate that failed).
     abandoned: VecDeque<(BlockId, Option<IpAddr>, tokio::time::Instant, u32)>,
     /// The peers no claim of which is chosen for a while, and until when: they served no tip they
     /// named, or have no page left.
     aside: Vec<(IpAddr, tokio::time::Instant)>,
+    /// The peers whose last branch failed: their claims come after the other peers'.
+    failed: Failed,
     /// A branch that waits for its peer to have a page again: the claim, after which height it
-    /// goes on, the time it took so far, and until when it waits.
-    parked: Option<(TipClaim, Duration, tokio::time::Instant)>,
+    /// goes on, the time it took so far, the part of it up to the last page judged valid (with
+    /// the waits for a page), and until when it waits.
+    parked: Option<(TipClaim, Duration, Duration, tokio::time::Instant)>,
     /// The ids of the blocks handed or announced, newest last: the node's peers have these
     /// already.
     handed: VecDeque<BlockId>,
@@ -673,6 +685,7 @@ impl<N: Network, H: Handoff> Follower<N, H> {
             last_look: None,
             abandoned: VecDeque::new(),
             aside: Vec::new(),
+            failed: Failed::default(),
             parked: None,
             handed: VecDeque::new(),
             downloaded: 0,

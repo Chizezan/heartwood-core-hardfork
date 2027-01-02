@@ -14,8 +14,8 @@ use std::future::{Future, poll_fn};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -59,7 +59,7 @@ pub struct ConnectOptions {
 }
 
 impl Default for ConnectOptions {
-    /// The connector's options: 5 s, one reconnect and the default receive limit.
+    /// The options of the reference's connector: 5 s, one reconnect and the default receive limit.
     fn default() -> ConnectOptions {
         ConnectOptions {
             timeout: Duration::from_secs(5),
@@ -82,6 +82,15 @@ pub struct Session {
     commands: mpsc::UnboundedSender<Command>,
     /// Whether the WebSocket is open, as the session's task last set it.
     ready: Arc<AtomicBool>,
+    /// Whether the session has ended for good, as the session's task last set it.
+    #[cfg(feature = "node")]
+    ended: Arc<AtomicBool>,
+    /// Whether the first attempt to connect has ended, well or not.
+    #[cfg(feature = "node")]
+    tried: Arc<AtomicBool>,
+    /// What the first dial that failed failed with.
+    #[cfg(feature = "node")]
+    failure: Arc<OnceLock<String>>,
     #[cfg(feature = "node")]
     hello: Option<Arc<HelloExchange>>,
 }
@@ -122,9 +131,15 @@ impl Session {
         let (commands, receiver) = mpsc::unbounded_channel();
         let (caller, answer) = oneshot::channel();
         let ready = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(false));
+        let tried = Arc::new(AtomicBool::new(false));
+        let failure = Arc::new(OnceLock::new());
         let hello = hello.map(Arc::new);
         let mut actor = Actor {
             ready: Readiness(ready.clone()),
+            ended: ended.clone(),
+            tried: tried.clone(),
+            failure: failure.clone(),
             hello: hello.clone(),
             max_payload: options.max_payload,
             address,
@@ -153,6 +168,12 @@ impl Session {
                 commands,
                 ready,
                 #[cfg(feature = "node")]
+                ended,
+                #[cfg(feature = "node")]
+                tried,
+                #[cfg(feature = "node")]
+                failure,
+                #[cfg(feature = "node")]
                 hello,
             },
             connected,
@@ -163,6 +184,26 @@ impl Session {
     #[cfg(feature = "node")]
     pub(crate) fn current(&self) -> bool {
         self.hello.as_ref().is_none_or(|hello| (hello.current)())
+    }
+
+    /// Whether the session has ended for good: its connection failed or closed and it makes no
+    /// other. One that still connects, or waits to reconnect, has not ended.
+    #[cfg(feature = "node")]
+    pub(crate) fn ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
+    /// Whether the session still makes its first connection: a request on it fails at once, unsent.
+    #[cfg(feature = "node")]
+    pub(crate) fn opening(&self) -> bool {
+        !self.tried.load(Ordering::Acquire)
+    }
+
+    /// What the first dial that failed failed with, as the TCP connection, the TLS handshake or the
+    /// WebSocket upgrade told it: the text beside the reference's, which its error keeps.
+    #[cfg(feature = "node")]
+    pub(crate) fn failure(&self) -> Option<String> {
+        self.failure.get().cloned()
     }
 
     /// Whether the session's WebSocket is open: the reference's `_isReady`, whose socket's
@@ -182,6 +223,19 @@ impl Session {
         &self,
         route: RouteId,
         payload: Vec<u8>,
+        timeout: Duration,
+        max_payload: usize,
+    ) -> Result<Vec<u8>, SessionError> {
+        let payload = Arc::new(payload);
+        (self.request_shared(route, payload, timeout, max_payload)).await
+    }
+
+    /// [`Session::request`] with a payload that other sessions may send too: none makes a copy of
+    /// it whole.
+    pub async fn request_shared(
+        &self,
+        route: RouteId,
+        payload: Arc<Vec<u8>>,
         timeout: Duration,
         max_payload: usize,
     ) -> Result<Vec<u8>, SessionError> {
@@ -218,7 +272,7 @@ type Reply<T> = oneshot::Sender<Result<T, SessionError>>;
 #[derive(Debug)]
 struct Request {
     route: RouteId,
-    payload: Vec<u8>,
+    payload: Arc<Vec<u8>>,
     timeout: Duration,
     max_payload: usize,
     reply: Reply<Vec<u8>>,
@@ -290,6 +344,9 @@ impl Drop for Readiness {
 
 struct Actor {
     ready: Readiness,
+    ended: Arc<AtomicBool>,
+    tried: Arc<AtomicBool>,
+    failure: Arc<OnceLock<String>>,
     /// What the first frame carries and how the reply is judged, if the session has a hello.
     hello: Option<Arc<HelloExchange>>,
     /// The receive limit a received message restores.
@@ -356,6 +413,8 @@ impl Actor {
                 Event::Received(received) => self.received(received),
             }
             self.ready.set(matches!(self.link, Link::Open(..)));
+            let ended = matches!(self.link, Link::Idle);
+            self.ended.store(ended, Ordering::Release);
         }
     }
 
@@ -396,7 +455,11 @@ impl Actor {
         };
         let id = self.track(Some(request.reply), limit);
         self.relimit();
-        self.write(&Message::request(id, request.route, request.payload));
+        // The payload is the end of a nes frame: it follows the frame written without one.
+        let head = Message::request(id, request.route, Vec::new()).encode();
+        if let (Link::Open(_, writer, _), Ok(head)) = (&self.link, head) {
+            writer.message(head, request.payload);
+        }
     }
 
     fn terminate(&mut self, error: Option<SessionError>) {
@@ -412,6 +475,9 @@ impl Actor {
     }
 
     fn opened(&mut self, opened: io::Result<(Reader, Writer)>) {
+        if let Err(error) = &opened {
+            let _ = self.failure.set(error.to_string());
+        }
         match opened {
             Ok((reader, writer)) => {
                 self.link = Link::Open(reader, writer, self.max_payload);
@@ -690,6 +756,7 @@ impl Actor {
     /// later error goes to the error hook, and then a reconnect follows if one is left.
     fn finalise(&mut self, error: Option<SessionError>) {
         if let Some(caller) = self.caller.take() {
+            self.tried.store(true, Ordering::Release);
             let _ = caller.send(error.map_or(Ok(()), Err));
         } else if let Some(error) = error {
             (self.on_error)(error);

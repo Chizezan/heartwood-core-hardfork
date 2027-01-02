@@ -1,21 +1,24 @@
 //! The relay's API, read on a loopback address only.
 //!
 //! The node API (`docs/spec/api.md`) answers `POST` of one JSON object on every route under
-//! `/api`. The doctor reads six routes: `/network/list` (the network's name, which every
+//! `/api`. The doctor reads these routes: `/network/list` (the network's name, which every
 //! other request names), `/network/status` (the tip, the sync status, the chain's identity and,
 //! when the operator discloses them, the peers), `/network/options` (the node's version),
 //! `/network/configuration` (the chain's identity and the block time in force), `/block` (one
 //! block by height), `/name` (a validator address for an explicit selector) and `/validator` (a
-//! validator's status on the chain).
+//! validator's status on the chain), or `/validator/list` for more than [`MAX_ASKED_SINGLY`] of
+//! our validators.
 //!
 //! The address rule: the configured API host when it is a loopback address (a devnet node's API
 //! listens on its own `127.0.0.x`), `127.0.0.1` or `::1` when the API binds a wildcard address,
 //! and no read at all when the API is disabled or bound to a specific address that is not
-//! loopback. At most [`MAX_REQUESTS`] requests a run ([`Budget`]), each step within
+//! loopback. At most [`MAX_REQUESTS`] requests a run ([`Budget`]), and [`MAX_VALIDATOR_REQUESTS`]
+//! of their own for our validators, so that their number leaves the others' alone, each step within
 //! [`STEP_TIMEOUT`], no retry; an answer of 429 (the API's rate limit) gives `unknown` with that
 //! reason, and one of 503 (the node is starting, stopping or overloaded) the reason
 //! [`Reason::NodeUnavailable`].
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -28,8 +31,15 @@ use crate::doctor::sources::ParseError;
 use crate::doctor::view::{Budget, Reason, Source, Unknown};
 use crate::errors::HttpError;
 
-/// The most requests a run sends.
+/// The most requests a run sends, those for our validators aside.
 pub const MAX_REQUESTS: u32 = 12;
+/// The most requests a run sends for our validators: the address and the status of each of
+/// [`MAX_ASKED_SINGLY`], or that many pages of the list.
+pub const MAX_VALIDATOR_REQUESTS: u32 = 20;
+/// The most of our validators that are asked for one by one; more are looked up in the list.
+pub const MAX_ASKED_SINGLY: usize = 10;
+/// The validators asked for in one page of the list: the API's most.
+const PAGE: u32 = 100;
 /// The time each step of a request may take.
 pub const STEP_TIMEOUT: Duration = Duration::from_secs(1);
 /// The base path of the API.
@@ -223,6 +233,11 @@ pub fn fetch(
     request: &Value,
 ) -> Result<(u16, Vec<u8>), Unknown> {
     context.budget.take_request(context.clock.now_ms())?;
+    send(context, route, request)
+}
+
+/// [`fetch`] without a budget: the caller has taken the request.
+fn send(context: &ApiContext<'_>, route: &str, request: &Value) -> Result<(u16, Vec<u8>), Unknown> {
     let unknown = |reason| Unknown::new(Source::Api, reason);
     let path = format!("{BASE_PATH}{route}");
     let body = request.to_string();
@@ -248,7 +263,22 @@ pub fn fetch(
 
 /// The JSON object of a 200 answer to `POST route`.
 fn document(context: &ApiContext<'_>, route: &str, request: &Value) -> Result<Value, Unknown> {
-    let (status, body) = fetch(context, route, request)?;
+    object(fetch(context, route, request)?)
+}
+
+/// [`document`] of a request for our validators, which has a budget of its own.
+fn validator_document(
+    context: &ApiContext<'_>,
+    route: &str,
+    request: &Value,
+) -> Result<Value, Unknown> {
+    let now_ms = context.clock.now_ms();
+    context.budget.take_validator_request(now_ms)?;
+    object(send(context, route, request)?)
+}
+
+/// The JSON object of a 200 answer.
+fn object((status, body): (u16, Vec<u8>)) -> Result<Value, Unknown> {
     let unparsed = |error| Unknown::from_parse(Source::Api, error);
     match status {
         200 => root(&body).map_err(unparsed),
@@ -308,7 +338,7 @@ pub(crate) fn validator_address(
 ) -> Option<String> {
     let mut request = common(network);
     request.as_object_mut()?.insert("name".into(), json!(name));
-    let answer = document(context, "/name", &request).ok()?;
+    let answer = validator_document(context, "/name", &request).ok()?;
     let record = answer.get("name")?;
     let holder = text(record, "holder")?;
     let registered = record.get("name")? == name && record.get("validator")?.as_bool()?;
@@ -355,25 +385,63 @@ pub fn read_validator(
     if let Some(object) = request.as_object_mut() {
         object.insert("validator_identifier".into(), json!({ key: id }));
     }
-    let answer = document(context, "/validator", &request)?;
-    shaped(&answer, |answer| {
-        let record = answer.get("validator")?;
-        let status = match record.get("status")?.as_str()? {
-            "active" => ApiValidatorStatus::Active,
-            "resigned_temporary" => ApiValidatorStatus::ResignedTemporary,
-            "resigned_permanent" => ApiValidatorStatus::ResignedPermanent,
-            _ => return None,
-        };
-        let resignation = record.get("resignation");
-        let reason = resignation.and_then(|r| r.get("reason")?.as_str());
-        let resigned_at = resignation.and_then(|r| number(r, "height"));
-        Some(ApiValidator {
-            status,
-            inactivity: reason == Some("inactivity") && resigned_at.is_some(),
-            resigned_at,
-            earliest_revoke: resignation.and_then(|r| number(r, "earliest_revoke_height")),
-        })
+    let answer = validator_document(context, "/validator", &request)?;
+    shaped(&answer, |answer| validator(answer.get("validator")?))
+}
+
+/// The status of one `Validator` of the API.
+fn validator(record: &Value) -> Option<ApiValidator> {
+    let status = match record.get("status")?.as_str()? {
+        "active" => ApiValidatorStatus::Active,
+        "resigned_temporary" => ApiValidatorStatus::ResignedTemporary,
+        "resigned_permanent" => ApiValidatorStatus::ResignedPermanent,
+        _ => return None,
+    };
+    let resignation = record.get("resignation");
+    let reason = resignation.and_then(|r| r.get("reason")?.as_str());
+    let resigned_at = resignation.and_then(|r| number(r, "height"));
+    Some(ApiValidator {
+        status,
+        inactivity: reason == Some("inactivity") && resigned_at.is_some(),
+        resigned_at,
+        earliest_revoke: resignation.and_then(|r| number(r, "earliest_revoke_height")),
     })
+}
+
+/// `POST /api/validator/list`, page by page until each of `ids` (addresses or registered names) is
+/// found, the list ends or a page cannot be read: the address and the status of those found, by
+/// the id asked for.
+pub(crate) fn list_validators(
+    context: &ApiContext<'_>,
+    network: &ApiNetwork,
+    ids: &[String],
+) -> BTreeMap<String, (String, ApiValidator)> {
+    let mut found = BTreeMap::new();
+    let mut offset = Some(0);
+    while let Some(from) = offset.filter(|_| ids.iter().any(|id| !found.contains_key(id))) {
+        let mut request = common(network);
+        if let Some(object) = request.as_object_mut() {
+            object.insert("offset".into(), json!(from));
+            object.insert("limit".into(), json!(PAGE));
+        }
+        let Ok(answer) = validator_document(context, "/validator/list", &request) else {
+            break;
+        };
+        let records = answer.get("validators").and_then(Value::as_array);
+        for record in records.into_iter().flatten() {
+            let (Some(address), Some(read)) = (text(record, "address"), validator(record)) else {
+                continue;
+            };
+            let name = text(record, "name");
+            for id in ids {
+                if *id == address || Some(id) == name.as_ref() {
+                    found.insert(id.clone(), (address.clone(), read));
+                }
+            }
+        }
+        offset = number(&answer, "next_offset").filter(|next| *next > from);
+    }
+    found
 }
 
 /// A missing field is allowed. A present field must parse, including an explicit null.

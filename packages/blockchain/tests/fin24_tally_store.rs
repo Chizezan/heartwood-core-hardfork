@@ -276,6 +276,7 @@ fn the_committed_view_holds_the_finality_facts_of_the_tally() {
         Some(TipFinality {
             finalized_height: tally.finalized_height(),
             expected_max_height_prevoted: tally.expected_max_height_prevoted(),
+            anchor: tally.anchor(),
         })
     );
     assert!(tally.finalized_height() > 1);
@@ -442,6 +443,7 @@ fn removals_deeper_than_the_journal_read_the_lifted_undo_records_from_the_store(
             Some(TipFinality {
                 finalized_height: tally.finalized_height(),
                 expected_max_height_prevoted: tally.expected_max_height_prevoted(),
+                anchor: tally.anchor(),
             }),
             "the finality facts at {height}"
         );

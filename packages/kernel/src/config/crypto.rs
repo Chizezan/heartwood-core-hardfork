@@ -216,10 +216,8 @@ pub fn parse_checkpoint(text: Option<&str>) -> Result<Option<Checkpoint>, Crypto
 
 /// The JSON of `file`, whose text is `text`.
 fn json(file: &'static str, text: &str) -> Result<Value, CryptoFilesError> {
-    serde_json::from_str(text).map_err(|error| CryptoFilesError::Json {
-        file,
-        detail: error.to_string(),
-    })
+    heartwood_crypto::utils::json::parse(text)
+        .map_err(|detail| CryptoFilesError::Json { file, detail })
 }
 
 /// Check the four files' `texts` and load them: every file present, each one JSON, the strict

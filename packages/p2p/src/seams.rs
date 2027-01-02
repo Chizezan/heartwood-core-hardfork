@@ -17,7 +17,7 @@
 use std::cmp::Ordering;
 use std::future::Future;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use heartwood_crypto::Params;
@@ -104,14 +104,41 @@ pub trait PeerTransport: Send + Sync {
         max_payload: usize,
     ) -> impl Future<Output = Result<Vec<u8>, SessionError>> + Send;
 
+    /// [`PeerTransport::emit`], and the number of the session the request was on: none when it was
+    /// on none, or when the transport numbers none. Requests to other peers may share the payload.
+    fn emit_on(
+        &self,
+        peer: &SharedPeer,
+        route: RouteId,
+        payload: Arc<Vec<u8>>,
+        timeout: Duration,
+        max_payload: usize,
+    ) -> impl Future<Output = (Option<u64>, Result<Vec<u8>, SessionError>)> + Send {
+        let payload = Arc::unwrap_or_clone(payload);
+        let answer = self.emit(peer, route, payload, timeout, max_payload);
+        async { (None, answer.await) }
+    }
+
     /// Terminate and forget the session to `ip`, if there is one.
     fn disconnect(&self, ip: IpAddr);
+
+    /// Terminate and forget the session to `ip` that [`PeerTransport::emit_on`] numbered `session`,
+    /// for an error of a request on it: one made since then stays. A transport that numbers none
+    /// ends whatever session there is.
+    fn end_session(&self, ip: IpAddr, _session: Option<u64>) {
+        self.disconnect(ip);
+    }
 
     /// Record `name`, the JavaScript class of the last error, for `ip`.
     fn set_error(&self, ip: IpAddr, name: &'static str);
 
     /// Forget the last error of `ip`.
     fn forget_error(&self, ip: IpAddr);
+
+    /// Whether a request to `ip` would have to wait now before it can open a session.
+    fn pauses(&self, _ip: IpAddr) -> bool {
+        false
+    }
 }
 
 /// The requests to peers, as the reference's peer communicator makes them. A failure is counted
@@ -168,6 +195,17 @@ pub trait PeerClient: Send + Sync {
     /// postBlock; a height in the reply becomes the peer's height.
     fn post_block(&self, peer: &SharedPeer, block: &ChainBlock) -> impl Future<Output = ()> + Send;
 
+    /// [`PeerClient::post_block`] of a block that is posted to other peers too: the first to need
+    /// the encoded request puts it in `request`, and all send that one.
+    fn post_shared_block(
+        &self,
+        peer: &SharedPeer,
+        block: &ChainBlock,
+        _request: &OnceLock<Arc<Vec<u8>>>,
+    ) -> impl Future<Output = ()> + Send {
+        self.post_block(peer, block)
+    }
+
     /// Queue a postTransactions of `transactions` on the peer's own queue, whose requests are
     /// spaced by the postTransactions rate limit.
     fn post_transactions(&self, peer: &SharedPeer, transactions: Arc<Vec<Vec<u8>>>);
@@ -175,12 +213,29 @@ pub trait PeerClient: Send + Sync {
     /// Whether a request on `route` to `ip` would wait for the outgoing rate limiter now.
     fn would_throttle(&self, ip: IpAddr, route: RouteId) -> bool;
 
+    /// Whether a request to `ip` would wait now for the pause between two sessions to it.
+    fn pauses(&self, _ip: IpAddr) -> bool {
+        false
+    }
+
     /// Terminate and forget the session to `ip` (the connector's disconnect).
     fn disconnect(&self, ip: IpAddr);
+
+    /// [`PeerClient::disconnect`] for the `failure` of a ping: one whose request got no answer
+    /// ([`PingError::Unanswered`]) ends the session the request was on and none made since.
+    fn disconnect_failed(&self, ip: IpAddr, _failure: &PingError) {
+        self.disconnect(ip);
+    }
 
     /// The reference's `peer.disconnect` event: terminate the session to `ip`, forget the peer and
     /// its postTransactions queue.
     fn remove_peer(&self, ip: IpAddr);
+
+    /// [`PeerClient::remove_peer`] for the `failure` of a ping, which ends the session that
+    /// [`PeerClient::disconnect_failed`] ends.
+    fn remove_failed(&self, ip: IpAddr, _failure: &PingError) {
+        self.remove_peer(ip);
+    }
 }
 
 /// The two requests the verifier makes, through the communicator.

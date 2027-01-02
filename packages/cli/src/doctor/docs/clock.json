@@ -46,7 +46,7 @@
         "warn": "The median is 100 to 499 ms early, or 2 s or more late.",
         "fail": "The median is 500 ms or more early.",
         "unknown": "Fewer than 10 blocks with a receipt line and a known slot, or a source could not be read.",
-        "skipped": "The relay does not run on this host."
+        "skipped": "The relay does not run on this host. In this release the check is always skipped: the node does not give the doctor the relay's store, and the check comes with a later release. Until then see clock.sync."
       },
       "advice": {
         "in-step": "Blocks reach this relay a median {median_ms} ms after their slot begins (over {blocks} blocks).",
@@ -69,15 +69,17 @@
         "the forger's log"
       ],
       "rules": {
-        "pass": "No block was discarded for its slot, no slot far from the clock was refused, and the relay's round was never more than one slot from the forger's clock.",
-        "warn": "One or two such events in the window.",
-        "fail": "Three or more, or any refusal of a slot more than one away from the forger's clock, or a relay's round more than one slot from it.",
-        "unknown": "The log could not be read, or its level hides the lines needed, or the role writes no line for these symptoms (the relay of this release logs no discarded block), so a clean log says nothing.",
+        "pass": "No block was discarded for its slot, no slot far from the clock was refused, the relay's round was never more than one slot from the forger's clock, and the relay never warned that its clock and the chain are apart.",
+        "warn": "One or two blocks discarded for their slot in the window, or a warning of the relay that the new blocks of its peers come half a block time or more from the start of their slots.",
+        "fail": "Three or more discarded blocks, or any refusal of a slot more than one away from the forger's clock, or a relay's round more than one slot from it.",
+        "unknown": "The log could not be read, or its level hides the lines needed, or a relay's clean log shows fewer than 5 new blocks, which is too few for the relay to judge its clock.",
         "skipped": "The role does not run on this host."
       },
       "advice": {
         "clean": "No sign of a wrong clock in the log.",
         "discarded": "The relay discarded {count} blocks as coming from a future slot, or as received or processed too late. That usually means this clock is off: behind when blocks seem to come from a future slot, ahead when they seem late. See clock.sync. More: https://docs.iceroot.com/validators/doctor/#clock-symptoms",
+        "apart": "The relay warned {count} times that its clock and the chain are apart: the new blocks of its peers come half a block time or more from the start of their slots. This host's clock may be wrong, or those of the hosts that forge. A validator whose clock is wrong loses its blocks. See clock.sync. More: https://docs.iceroot.com/validators/doctor/#clock-symptoms",
+        "too-few": "The relay's log shows only {count} new blocks in the window; the relay judges its clock by the last 5 of its peers. Try a longer --window.",
         "round-off": "The relay's round was for a slot more than one away from the forger's clock {count} times. One of the two clocks is off: see clock.sync on this host and on the relay's. More: https://docs.iceroot.com/validators/doctor/#clock-symptoms",
         "refused": "A slot more than one away from this clock was refused {count} times. Fix the clock first: see clock.sync. More: https://docs.iceroot.com/validators/doctor/#clock-symptoms"
       },

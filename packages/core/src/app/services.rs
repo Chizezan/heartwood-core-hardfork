@@ -249,6 +249,73 @@ fn warn_not_handed(error: &NodeError, now_ms: i64) {
     }
 }
 
+/// How often the calls the pool had no room for are logged: one line a minute at most, whoever
+/// makes them and however many there are.
+const POOL_BUSY_EVERY_MS: i64 = 60_000;
+
+/// A pool call that found no room, by who made it.
+#[derive(Debug, Clone, Copy)]
+enum PoolCaller {
+    /// A peer's post.
+    Post,
+    /// A peer's request.
+    Request,
+    /// The forger's request.
+    Forger,
+}
+
+/// The pool calls that found no room since the last line about them.
+#[derive(Debug)]
+struct PoolBusy {
+    /// When the last line was due, on the monotonic clock; negative before the first.
+    last_ms: std::sync::atomic::AtomicI64,
+    /// By [`PoolCaller`], in its order.
+    calls: [std::sync::atomic::AtomicU64; 3],
+}
+
+impl PoolBusy {
+    const fn new() -> PoolBusy {
+        PoolBusy {
+            last_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
+            calls: [const { std::sync::atomic::AtomicU64::new(0) }; 3],
+        }
+    }
+
+    /// Count a call at `now_ms`; the counts of a line, when one is due, which start again at 0.
+    fn count(&self, caller: PoolCaller, now_ms: i64) -> Option<[u64; 3]> {
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let [posts, requests, forger] = &self.calls;
+        let of_caller = match caller {
+            PoolCaller::Post => posts,
+            PoolCaller::Request => requests,
+            PoolCaller::Forger => forger,
+        };
+        of_caller.fetch_add(1, relaxed);
+        let before = self.last_ms.load(relaxed);
+        let due = now_ms.saturating_sub(before) >= POOL_BUSY_EVERY_MS
+            && (self
+                .last_ms
+                .compare_exchange(before, now_ms, relaxed, relaxed))
+            .is_ok();
+        due.then(|| [posts, requests, forger].map(|calls| calls.swap(0, relaxed)))
+    }
+}
+
+/// The calls of this process's relay.
+static POOL_BUSY: PoolBusy = PoolBusy::new();
+
+/// Count a pool call of `caller` that ended with `result`, when the pool had no room for it.
+fn note_pool_busy<T>(result: &Result<T, NodeUnavailable>, caller: PoolCaller, now_ms: i64) {
+    if !matches!(result, Err(NodeUnavailable::Busy)) {
+        return;
+    }
+    if let Some([posts, requests, forger]) = POOL_BUSY.count(caller, now_ms) {
+        heartwood_kernel::warning!(
+            "The pool had no room for {posts} post(s) and {requests} request(s) of peers and {forger} request(s) of the forger since the last such line"
+        );
+    }
+}
+
 /// Whether a warning last given at `last` is due again at `now_ms`: it is, once in
 /// [`BUSY_WARNING_EVERY_MS`], and the caller that finds it due takes the turn.
 fn warning_due(last: &std::sync::atomic::AtomicI64, now_ms: i64) -> bool {
@@ -435,7 +502,10 @@ fn log_unplanned(
 }
 
 fn unavailable<T>(result: Result<T, NodeError>) -> Result<T, NodeUnavailable> {
-    result.map_err(|_| NodeUnavailable)
+    result.map_err(|error| match error {
+        NodeError::Busy(_) => NodeUnavailable::Busy,
+        _ => NodeUnavailable::Stopped,
+    })
 }
 
 impl RelayServices {
@@ -455,13 +525,20 @@ impl RelayServices {
                 .into_iter()
                 .map(|bytes| Entry { bytes })
                 .collect();
-            // A peer's posts are the pool's per peer; the node's own API and CLI are its own.
+            // A peer's posts are the pool's per peer; a post of no peer is the node's own.
             let source = from.map_or(PoolSource::Local, PoolSource::Peer);
-            let result = unavailable(
-                self.node
-                    .post_transactions_as(source, entries.clone())
-                    .await,
-            )?;
+            let result = (self.node)
+                .post_transactions_as(source, entries.clone())
+                .await;
+            let result = unavailable(match result {
+                // A node with no pool (an indexer's) takes none of a peer's transactions.
+                Err(NodeError::PoolDisabled) if from.is_some() => Ok(BatchResult::default()),
+                result => result,
+            });
+            if from.is_some() {
+                note_pool_busy(&result, PoolCaller::Post, self.clock.monotonic_ms());
+            }
+            let result = result?;
             self.announce.record(from, &entries, &result);
             let failures = (result.refused.iter())
                 .filter(|refused| refused.refusal.attributable)
@@ -725,7 +802,19 @@ impl NodeServices for RelayServices {
     ) -> BoxFuture<'_, Result<Collation, NodeUnavailable>> {
         Box::pin(async move {
             let exclude = exclude.into_iter().map(|id| id.0).collect();
-            let transactions = unavailable(self.node.collate(validate, exclude).await)?;
+            let transactions = unavailable(match self.node.collate(validate, exclude).await {
+                // A node with no pool holds nothing for a peer. The forger's request fails: an
+                // empty list would become an empty block.
+                Err(NodeError::PoolDisabled) if !validate => Ok(Vec::new()),
+                transactions => transactions,
+            });
+            let caller = if validate {
+                PoolCaller::Forger
+            } else {
+                PoolCaller::Request
+            };
+            note_pool_busy(&transactions, caller, self.clock.monotonic_ms());
+            let transactions = transactions?;
             // Whatever the node thread gives, a reply never holds more than a block can.
             let (now, epoch) = (
                 self.clock.now_ms(),
@@ -995,8 +1084,13 @@ where
             .collect()
     }
 
+    /// None while the peer was identified by another key than the last one proven at its address
+    /// (another node behind the same address, or a changed key): the entry would name the
+    /// address of one node with the id of another.
     fn node_id_of(&self, ip: IpAddr) -> Option<[u8; 32]> {
-        proven_node_id(self.keys.as_ref(), ip)
+        let proven = proven_node_id(self.keys.as_ref(), ip)?;
+        let identified = self.repository.node_id_of(ip);
+        identified.is_none_or(|id| id.0 == proven).then_some(proven)
     }
 
     fn remove_validators(&self, validators: &[Address]) {
@@ -1046,6 +1140,18 @@ mod tests {
         below_anchor: Option<u32>,
         /// Refuse every block handed over, as a full queue does.
         refuse_blocks: std::sync::atomic::AtomicBool,
+        /// Why every pool call fails, when it does.
+        no_work: Mutex<Option<NodeError>>,
+    }
+
+    impl FakeNode {
+        fn worked<T>(&self, result: T) -> BoxFuture<'_, Result<T, NodeError>>
+        where
+            T: Send + 'static,
+        {
+            let failed = self.no_work.lock().unwrap().clone();
+            Box::pin(async { failed.map_or(Ok(result), Err) })
+        }
     }
 
     impl NodeCalls for FakeNode {
@@ -1069,7 +1175,7 @@ mod tests {
             &self,
             _entries: Vec<Entry>,
         ) -> BoxFuture<'_, Result<BatchResult, NodeError>> {
-            Box::pin(async { Ok(self.batch.lock().unwrap().clone()) })
+            self.worked(self.batch.lock().unwrap().clone())
         }
 
         fn post_transactions_as(
@@ -1078,7 +1184,7 @@ mod tests {
             _entries: Vec<Entry>,
         ) -> BoxFuture<'_, Result<BatchResult, NodeError>> {
             self.sources.lock().unwrap().push(source);
-            Box::pin(async { Ok(self.batch.lock().unwrap().clone()) })
+            self.worked(self.batch.lock().unwrap().clone())
         }
 
         fn collate(
@@ -1087,12 +1193,27 @@ mod tests {
             exclude: Vec<[u8; 32]>,
         ) -> BoxFuture<'_, Result<Vec<Vec<u8>>, NodeError>> {
             self.collated.lock().unwrap().push((validate, exclude));
-            Box::pin(async { Ok(self.pool.lock().unwrap().clone()) })
+            self.worked(self.pool.lock().unwrap().clone())
         }
 
         fn below_anchor(&self) -> Option<u32> {
             self.below_anchor
         }
+    }
+
+    /// The first call is a line at once, a flood after it is one line a minute with every call in
+    /// it, and none is counted twice.
+    #[test]
+    fn pool_calls_with_no_room_are_one_line_a_minute_with_all_of_them_in_it() {
+        let busy = PoolBusy::new();
+        assert_eq!(busy.count(PoolCaller::Post, 5), Some([1, 0, 0]));
+        for n in 0..1_000 {
+            assert_eq!(busy.count(PoolCaller::Request, 6 + n), None);
+        }
+        assert_eq!(busy.count(PoolCaller::Forger, 60_004), None);
+        assert_eq!(busy.count(PoolCaller::Post, 60_005), Some([1, 1_000, 1]));
+        assert_eq!(busy.count(PoolCaller::Request, 60_006), None);
+        assert_eq!(busy.count(PoolCaller::Request, 200_000), Some([0, 2, 0]));
     }
 
     fn services(node: &Node, calls: &Arc<FakeNode>) -> RelayServices {
@@ -1118,6 +1239,36 @@ mod tests {
 
     fn ip(n: u8) -> IpAddr {
         format!("203.0.113.{n}").parse().unwrap()
+    }
+
+    /// An indexer's node keeps no pool. Its peers are told that it takes and holds nothing; its
+    /// forger is not, since an empty list would become an empty block. A stopped node is no
+    /// answer to anyone.
+    #[tokio::test]
+    async fn a_node_with_no_pool_answers_its_peers_that_it_holds_nothing_and_its_forger_not() {
+        let node = node("no-pool");
+        let calls = Arc::new(FakeNode::default());
+        let services = services(&node, &calls);
+        let post = || services.post_transactions_from(ip(1), vec![vec![1]]);
+        let ask = |validate| services.collate(validate, Vec::new());
+        let stopped = Err(NodeUnavailable::Stopped);
+
+        *calls.no_work.lock().unwrap() = Some(NodeError::PoolDisabled);
+        let posted = post().await.expect("a post is answered");
+        assert_eq!((posted.accepted.len(), posted.failures.len()), (0, 0));
+        assert_eq!(services.announce.offered(), 0);
+        let listed = ask(false).await.expect("a request is answered");
+        assert_eq!((listed.pool_size, listed.transactions.len()), (0, 0));
+        assert_eq!(ask(true).await.map(drop), stopped);
+        let own = services.post_transactions_charged(vec![vec![1]]).await;
+        assert_eq!(own.map(drop), stopped, "the node's own post");
+
+        *calls.no_work.lock().unwrap() =
+            Some(NodeError::Stopped(heartwood_blockchain::NodeStopped));
+        assert_eq!(post().await.map(drop), stopped);
+        for validate in [false, true] {
+            assert_eq!(ask(validate).await.map(drop), stopped, "{validate}");
+        }
     }
 
     #[test]
@@ -2010,6 +2161,12 @@ mod tests {
         assert_eq!(side.peers().len(), 2);
         assert_eq!(side.node_id_of(known), Some([7; 32]));
         assert_eq!(side.node_id_of(ip(2)), None);
+        // The peer was identified by another key than the one the last handshake with its address
+        // proved: it has no id to be listed by until it is identified again.
+        repository.identify(known, NodeId([5; 32]));
+        assert_eq!(side.node_id_of(known), None);
+        repository.identify(known, NodeId([7; 32]));
+        assert_eq!(side.node_id_of(known), Some([7; 32]));
     }
 
     #[test]
@@ -2166,6 +2323,7 @@ mod tests {
         let facts = TipFinality {
             finalized_height: 1,
             expected_max_height_prevoted: 1,
+            anchor: 1,
         };
         committed.finality = Some(facts);
         (committed.set_sequence, committed.next_set_sequence) = (round, next);

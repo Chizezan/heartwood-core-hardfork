@@ -1,0 +1,5 @@
+- "cannot use the database <file>: ...: check the owner and the permissions ...": the node's user may not
+        assert!(text.contains("the owner and the permissions"), "{text}");
+/// written over and no link followed. The copy is its owner's alone, and read-only when the unit
+    #[error("cannot use the database {}: {detail}: the node reads and writes this file and the files {} and {} beside it, and makes those two where they are missing: check the owner and the permissions of each of them and of their directory", path.display(), beside(path, "-wal"), beside(path, "-shm"))]
+    assert!(text.contains("the owner and the permissions"), "{text}");

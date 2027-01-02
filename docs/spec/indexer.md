@@ -94,9 +94,9 @@ same requests and responses: `/network/list`, `/network/status`, `/network/optio
 |---|---|
 | `/network/status` | The tip is the indexed tip. `metadata.software_version` and optional `metadata.release` describe the indexer itself (section 2.16). `sync_status.target_index` is the relay's recently verified tip in this run. `metadata` gains `indexed_lag` (the relay's tip minus the indexed tip, a number). `sync_status.synced` is `true` only in the state `following` of `/indexer/status` (the follower calls itself synced and the indexed tip is not below the relay's); `stage` is `syncing` only while the indexer is catching up and `idle` otherwise (halted, wrong chain); `target_index` and `indexed_lag` are absent whenever section 2.16 omits `relay` |
 | `/network/options` | `historical_balance_lookup` is `true`; `version.middleware_version` is the indexer's own version. Where a feature of the asset release is in force at the indexed tip, `allow.errors` lists `lock_not_found` after `round_not_found`, as the relay's does |
-| `/network/configuration` | Read at the indexed tip. Where a feature of the asset release is in force there (judged from the values for the next block, as the relay judges them), the answer has the `seedbed` member of `api.md` section 4.4 |
+| `/network/configuration` | Read at the indexed tip. Where a feature of the asset release is in force there for the next block, the answer has the `seedbed` member of `api.md` section 4.4. On a network that counts its rounds by height the relay judges it the same way. The indexer has no clock: on a network that counts them by slot it takes the values of the indexed tip's round, so an entry shows with the block that opens the round, while the relay judges by the slot of its clock |
 | `/account/balance`, `/account/all-balances` | A `block_identifier` names any block from the genesis block to the indexed tip; the balance is the sum of the account's operations in currency `x` in blocks 1 to that block (check C3 of `api.md`). The lock entries of `/account/all-balances` (`api.md` 4.11) are the locks open after that block, from the index's lock tables, with `claimable_now` judged for the block after it, as if it were the tip. The nonce at that block is the newest of the nonce of the last transaction the account sent and the nonce a swap of its offer (the offer's nonce plus one, for the maker) or a claim of its name (the authorization's nonce plus one, for the holder) set, in block order; the account exists when it holds a balance above zero or its nonce is above zero. A block above the indexed tip is `indexer_behind` |
-| `/network/fees` | Read at the indexed tip |
+| `/network/fees` | Read at the indexed tip, with the same values for the next block as `/network/configuration` |
 | `/network/status`, `/block` | `finalized_height` and `finalized` are those of the indexer's own tally at the indexed tip; in a search read at an earlier block (`max_block`), `finalized` is that of the tally after that block, as its confirmations are |
 
 The routes of `api.md` that read the pool or the live state (`/mempool`, `/mempool/transaction`,
@@ -126,7 +126,8 @@ protocol value under the plain name with the suffix `_seconds`.
 
 ### Heavy reads
 
-Every request to `/name/list`, `/validator/snapshot`, `/validator/sharing`, `/validator/funding`,
+Every request to `/name/list`, `/validator/snapshot`, `/validator/sharing`,
+`/validator/sharing/voters`, `/validator/funding`,
 `/validator/reliability`, `/validator/declarations`, `/account/keys` or `/asset/holders` is a heavy
 read. The last is heavy whatever page it asks for, because a block below the indexed tip is read by
 scanning the whole history of the asset; `/account/keys` replays every key event of the account, and
@@ -811,7 +812,7 @@ Request: `network_identifier`. Response:
 |---|---|
 | `chain_id`, `genesis_hash`, `ceremony_id` | The chain the indexer is bound to |
 | `indexed_block_identifier`, `indexed_timestamp` | The indexed tip |
-| `state` | `following`, `catching_up`, `chain_mismatch` (the index file belongs to another chain; the start refuses such a file, so a running indexer does not serve this state) or `halted` (a block was refused by the state rules) |
+| `state` | `following`, `catching_up`, `chain_mismatch` (the index file belongs to another chain; the start refuses such a file, so a running indexer does not serve this state) or `halted` (the indexer stopped following for a reason that a new start finds again, such as a block that the state rules refuse; its history is still served). A disk error, a full disk or a locked index file is no such state: the process ends, to be started again |
 | `relay` | `{ "tip_index": number, "synced": boolean }` from the configured relay in this run, absent until a fresh response and when stale |
 | `events` | `{ "oldest_id": number, "newest_id": number }`: the retained range of the event stream, absent while empty |
 | `software_version` | The indexer's software version |
@@ -850,7 +851,7 @@ Errors: none beyond the common ones.
   "state": "following",
   "relay": { "tip_index": 2, "synced": true },
   "events": { "oldest_id": 1, "newest_id": 3 },
-  "software_version": "0.2.3"
+  "software_version": "0.2.4"
 }
 ```
 
@@ -908,6 +909,10 @@ Served where a time-lock or hash-lock feature is in force. Request: optional `as
 and `next_offset`. This is where closed locks are listed by filter. Errors: `asset_not_found` for an `asset_id`
 that is not registered, `indexer_behind`.
 
+`state` is that of the indexed tip, so `max_block` does not hold a list filtered by `state` still: a lock that closes
+between two pages leaves the list of open locks, and the next page starts one row too late. To read all open locks over
+several pages, send `max_block` and no `state`, and keep the rows whose `state` is `open`.
+
 ### 2.22 `/swap/list`
 
 Served where `seedbed.swaps` is in force. Request: optional `offer_id` (64 hexadecimal digits), `maker`, `taker`
@@ -941,6 +946,39 @@ fields (see [the name registry](names.md#7-the-name-record-and-the-registry)).
 
 Use the relay's `/name` for the live record of one name, including its claim count and last claim
 height.
+
+### 2.24 `/validator/sharing/voters`
+
+The voters of one interval of the reward-sharing measurement (section 6). Request:
+
+| Field | Value |
+|---|---|
+| `validator_identifier` | The validator |
+| `block_identifier` | Optional: the measurement as of that block (section 1) |
+| `start_seconds` | Optional: the start of an ended interval, as `/validator/sharing` answers it. Without it, the newest interval that has ended |
+| `only_owed` | Optional boolean: only the voters with a shortfall above 0 |
+| `min_shortfall` | Optional decimal string, base units: only the voters with at least this shortfall |
+| `after` | Optional address: only the voters behind it, for the next page |
+| `limit` | 1 to 100, 100 when absent |
+
+Response: the stamp and
+
+| Field | Value |
+|---|---|
+| `interval` | The interval as in section 2.11, without `voter`. Its `expected`, `credited` and `shortfall` are the sums over all its voters. Absent when no interval has ended |
+| `voters` | The page: `{ "address", "expected", "credited", "shortfall" }` of each voter, ordered by the bytes of the address |
+| `voter_count` | The number of all voters of the interval |
+| `total_count` | The number of voters the request asks for, on all pages |
+| `below_min` | Only with `min_shortfall`: `{ "voters", "shortfall" }`, the number of voters with a shortfall above 0 and below the minimum, and the sum of their shortfalls |
+| `next_after` | The address to send as `after` for the next page; absent on the last one |
+
+A voter is an account with an expected share (section 6.4), also one that has moved its vote since.
+The order is that of the address bytes, not of the address text. For the later pages of a list name
+`start_seconds`, so that all pages are of one interval. The lines of a `closed` interval no longer
+change. In a `settling` one a payment between two pages can change `credited` and `shortfall`.
+
+Errors: `validator_not_found`, `indexer_behind`, and `invalid_request` with `bad_number` for a
+`start_seconds` at which no ended interval starts.
 
 ## 3. The received table
 
@@ -1077,7 +1115,9 @@ the first, then `block.reverted`. In a reorganisation the reverted blocks, newes
 followed by the replacing blocks, oldest first. The block-level transaction of `api.md` has no
 event. `block.finalized`, with the data `{ "network_identifier", "block_identifier" }`, is sent on a network that enforces
 finality, once for each block that becomes final, in height order, after the applied events of the block whose
-application made it final; it is never reverted (no block at or below the finalized height is reverted). The genesis
+application made it final. While an indexer runs, no block at or below the finalized height is reverted. An indexer that
+starts with an index ahead of its node's store (the process was killed while it took in blocks, or the store was deleted or
+put back from an older copy) reverts the blocks above the store, finalized ones too, and applies them again. The genesis
 block's follows its own applied events; a height is announced once per index file, even when a switch makes the tally
 reach it again. A network that only lifts the finality fields sends none.
 
@@ -1251,7 +1291,8 @@ A **round snapshot** has a time: the timestamp of the block after which the snap
 last block of the previous round; the genesis block, timestamp 0, for round 1). Let `R` be the
 number of snapshots whose time lies in `[s, s + D)`. At snapshot `r`, let `W_r` be the validator's
 vote weight (the sum of the weights of the accounts that carry weight for it, `votes.md`; 0 if the
-validator was not ranked) and `w_{A,r}` the part of that weight that comes from voter `A`: the split
+validator was neither ranked nor seated in the round that takes the snapshot; where finality is enforced, one that has
+resigned keeps its seat, and its rewards, until an election check gives the seat away) and `w_{A,r}` the part of that weight that comes from voter `A`: the split
 of `A`'s liquid balance over its vote (`votes.md`), or 0 if `A` does not carry weight in that round.
 
 ```text
@@ -1262,6 +1303,8 @@ If `R` is 0, no voter has an expected share. The sum of the voters' expected sha
 it is never above `owed_k`. An account carries weight for a validator at a snapshot when its share toward
 the validator is above 0, and those accounts are the voters that the measurements count. PROVISIONAL
 (voter-weight): the reference's reading; an account whose share is 0 has no expected share in any case.
+An index holds these weights for a validator that has resigned and still holds a seat only for the rounds
+that opened after its upgrade to 0.2.4; for older rounds `W_r` is 0 unless the index is built anew.
 
 ### 6.5 Receipts, credit and shortfall
 
@@ -1300,7 +1343,8 @@ validator's figures depend on another's. PROVISIONAL (shared-payout): independen
 validator.
 
 The **owed-against-received line** of a voter for an interval is the pair `(expected_A,
-credit_A)`; `/validator/sharing` with a `voter` returns it.
+credit_A)`; `/validator/sharing` with a `voter` returns it, and `/validator/sharing/voters` returns
+that of every voter.
 
 ### 6.6 Worked examples
 
@@ -1380,6 +1424,31 @@ billion; it is the measured payout that the vote modes use in place of the decla
 shape is PROVISIONAL (api-shape). The field is also absent when its value is above
 9,007,199,254,740,991, the largest whole number a JSON reader keeps exactly (a validator whose weight is a few
 base units that is paid a whole ROOT): PROVISIONAL (per-weight-range).
+
+### 6.8 Paying the voters
+
+This section is advice for whoever sends the payments; it changes no figure above.
+
+A relay counts how many balances the recipients of a `TRANSFER` hold, whatever asset the transfer moves, and refuses it
+with `too_many_balance_rows` when they are more than 4,096 together with the payer's own (`assets.md` section 13). ROOT
+is one balance and every other asset is one more. Anyone can send an asset to a voter, so a group that passed last time
+can be refused today.
+
+- Before each payout, read the balances of every voter and of the payout address with `/account/balance` (`api.md`
+  section 4.10). Add up the entries in `balances` of all recipients of one transfer, and of the payout address itself:
+  the sum may be at most 4,096. Form the groups by that sum, not only by the 256 recipients a transfer can have, and
+  leave some room below the limit.
+- When a group is refused, split it and send the parts. A refused transfer has used no nonce: the next one takes that
+  nonce, so groups signed in advance have to be signed again. One refused group must not stop the groups after it.
+- A voter who is over the limit alone cannot be paid by a transfer for the time being. Leave that voter out, pay the
+  others, and tell the voter: burning or sending away some assets makes the account payable again.
+- Count a payment only when it is in a block. A relay counts again when it builds a block, and a transfer that no longer
+  passes is taken out together with the later transactions of the same payer. Ask the indexer with the id that the
+  submission returned, for example `POST /search/transactions` with
+  `{ "network_identifier": ..., "transaction_identifier": { "hash": "<id>" } }` (section 2.1): a `total_count` of 1
+  says that the transfer is in a block, and its entry names the block. Send again what is missing before the receipt
+  window ends (section 6.5), with the nonce it had: a transfer that is not in a block may still be waiting, and of two
+  with one nonce only one can take effect, so nobody is paid twice.
 
 ## 7. Self-funded vote share
 
@@ -1472,7 +1541,7 @@ The portal replaces its own collector with these reads. Every answer carries the
 | Slots missed in a window | `/validator/reliability` (`missed`) |
 | Seated share, rank range, vote weight over time | `/validator/rounds` |
 | Terms on chain with change height and effective time | `/validator/terms` |
-| Per-interval owed, received and shortfall, and the count of intervals that show a shortfall | `/validator/sharing` (`expected` is what is owed to voters, `credited` what they received, `summary.intervals_with_shortfall`) |
+| Per-interval owed, received and shortfall, and the count of intervals that show a shortfall | `/validator/sharing` (`expected` is what is owed to voters, `credited` what they received, `summary.intervals_with_shortfall`); the voters one by one: `/validator/sharing/voters` |
 | Self-funded vote share | `/validator/funding` |
 | Identity declarations and their changes | `/validator/declarations` |
 | An account's key history, for checking a signed link after a rotation | `/account/keys` |

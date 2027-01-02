@@ -62,7 +62,7 @@
         "the socket table"
       ],
       "rules": {
-        "pass": "No link failure in the window: waiting for a responsive host, a relay's error, a relay that did not respond, no open socket, a session error, a failed sync check, broadcast or emit. Waiting for the relay to become ready counts only while the relay is not syncing; the harmless \"unable to find any local hosts\" line never counts.",
+        "pass": "No link failure in the window: waiting for a responsive host, a relay that could not be linked or that refused the link of a validator, a failed call for the attestation, a relay's error, a relay that did not respond, no open socket, a session error, a failed sync check, broadcast or emit. Waiting for the relay to become ready counts only while the relay is not syncing; the harmless \"unable to find any local hosts\" line never counts.",
         "warn": "Any such failure in the window.",
         "fail": "A failure in the last 5 minutes while the forger holds no connection now; or a failed broadcast of a block it forged at its slot.",
         "unknown": "The forger's log cannot be read, its file level hides info lines, or it shows no failure while the forger does not run.",
@@ -70,7 +70,7 @@
       },
       "advice": {
         "none": "No link failure in the window.",
-        "failures": "The forger logged {count} link failures in the window, the last at {time}. Check the link to the relay (forger.link) and the relay's log at that time.",
+        "failures": "The forger logged {count} link failures in the window, the last at {time}. The forger's log (`heartwood forger log`) names the relay and the reason. Check the link to the relay (forger.link) and the relay's log at that time.",
         "down": "The forger logged {count} link failures, the last at {time}, and holds no connection to a relay now. Check `heartwood relay status` and the relay's log.",
         "broadcast": "The forger could not deliver its block at {time}. Check the link to the relay (forger.link) and the relay's log at that time."
       },
@@ -104,19 +104,21 @@
       "sources": [
         "the signing record",
         "the node's files",
-        "the forger's log"
+        "the forger's log",
+        "the relay's API"
       ],
       "rules": {
         "pass": "The record files and directories are private, with this chain's id and genesis hash in every file, or the older by-key layout has no record.",
-        "warn": "There are no per-validator records, a validator address named with --validator has no record, or a recorded slot is ahead of the current slot by this host's clock.",
+        "warn": "There are no per-validator records, a validator named with --validator has no record, or a recorded slot is ahead of the current slot by this host's clock.",
         "fail": "Another chain's id or genesis hash (the forger will not start); a mode or directory mode open to group or others; a file that does not parse, or a key file under another key's name.",
-        "unknown": "The record's metadata or the forger's configuration cannot be read.",
+        "unknown": "The record's metadata or the forger's configuration cannot be read, or a registered name given with --validator cannot be looked up at the local relay.",
         "skipped": "No forger runs on this host."
       },
       "advice": {
         "pass": "The signing record {path} is private and belongs to this chain.",
         "absent": "The forger has not signed a block yet, so it has no signing record.",
         "validator-missing": "No validator signing record was found at {path}. Check the data directory. `confirm-record` requires an existing record. Proceed only if there are no earlier records, a synced relay shows no block, this validator has never signed on this chain (including unpublished blocks) and no other forger holds its key. If any check fails or you are unsure, stop and follow the signing record recovery procedure. For a first start, use `--never-signed ADDRESS`. If already set, wait for the first signature. Otherwise stop the forger and add the flag to your `heartwood service install --role forger`, `heartwood forger run` or `heartwood core run` command. Reload systemd and restart the unit if applicable. Remove the flag after the first signature. See https://docs.iceroot.com/validators/start/#6-start-one-forger",
+        "name-unresolved": "The local relay could not match the registered name {validator} to a validator address, so the record of this validator was not looked for. Use --validator with the address in the forger's Loaded or forged block line.",
         "wide-mode-validators": "The validator signing records at {path} are open to other users on this host (files' mode {mode}, directories' mode {dirMode}). Run `chmod 700` on {path} and its parent, and `chmod 600` on each record file.",
         "wide-mode": "The signing record {path} (files' mode {mode}, directories' mode {dirMode}) is open to other users on this host. Run `chmod 700` on its directory and on the key files' directory beside it, and `chmod 600` on {path} and on each key file.",
         "wide-mode-keys": "The signing record's key files beside {path}, which does not exist (files' mode {mode}, directories' mode {dirMode}), are open to other users on this host. Run `chmod 700` on the directory of {path} and on the key files' directory beside it, and `chmod 600` on each key file.",

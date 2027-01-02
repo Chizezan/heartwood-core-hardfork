@@ -209,11 +209,16 @@ struct FailingDisk {
 }
 
 impl Source for FailingDisk {
-    fn open(&mut self, name: &str) -> Result<(Box<dyn Read>, Option<u64>), UpdateError> {
+    fn open(
+        &mut self,
+        name: &str,
+        limit: u64,
+    ) -> Result<(Box<dyn Read>, Option<u64>), UpdateError> {
         if name.ends_with(".tar.gz") {
+            assert_eq!(limit, archive::ARCHIVE_MAX);
             fs::set_permissions(&self.tag_dir, fs::Permissions::from_mode(0o500)).unwrap();
         }
-        self.inner.open(name)
+        self.inner.open(name, limit)
     }
 }
 
@@ -252,7 +257,11 @@ fn small_files_have_caps() {
 struct CutShort;
 
 impl heartwood_update::staging::Source for CutShort {
-    fn open(&mut self, _name: &str) -> Result<(Box<dyn Read>, Option<u64>), UpdateError> {
+    fn open(
+        &mut self,
+        _name: &str,
+        _limit: u64,
+    ) -> Result<(Box<dyn Read>, Option<u64>), UpdateError> {
         Ok((Box::new(&b"ab"[..]), Some(5)))
     }
 }

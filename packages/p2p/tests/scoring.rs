@@ -195,6 +195,27 @@ async fn only_what_no_honest_peer_does_is_a_violation() {
     assert!(fixture.repository.has(bad.ip()));
 }
 
+#[test]
+fn the_failures_without_a_line_are_counted_since_the_last_line_however_old_it_is() {
+    use heartwood_p2p::scoring::{Scoring, Source};
+    let (warnings, _guard) = Warnings::collect();
+    let scoring = Scoring::default();
+    let source = Source::address("192.0.2.1".parse().unwrap());
+    let fail = |now_ms| scoring.transactions_failed_from(&source, &["No".to_owned()], now_ms);
+    for now_ms in [0, 100, 200] {
+        fail(now_ms);
+    }
+    let first = warnings.take("192.0.2.1");
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(!first[0].contains("more failures"), "{first:?}");
+    // The next failure comes a minute later: the two before it are no news of the last second.
+    fail(60_000);
+    let next = warnings.take("192.0.2.1");
+    assert_eq!(next.len(), 1, "{next:?}");
+    let counted = "2 more failures from it since its last such line";
+    assert!(next[0].contains(counted), "{next:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_new_peer_found_violating_is_not_accepted_again_within_the_window() {
     let fixture = Fixture::new();

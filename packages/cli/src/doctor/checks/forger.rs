@@ -102,6 +102,7 @@ pub fn link_history(input: &CheckInput<'_>) -> Vec<Finding> {
                 K::WaitingForHost | K::NoOpenSocket | K::RelayRequestFailed => true,
                 K::HostsDidNotRespond | K::SessionError | K::SyncCheckFailed => true,
                 K::BroadcastFailed | K::EmitFailed => true,
+                K::RelayNotLinked | K::LinkRefused { .. } | K::AttestationCallFailed => true,
                 K::WaitingForRelayReady => ready,
                 _ => false,
             })
@@ -148,16 +149,26 @@ pub fn signing_record(input: &CheckInput<'_>) -> Vec<Finding> {
             .is_ok_and(|facts| facts.records_by_validator());
         let mut missing = Vec::new();
         let (file, keys) = if by_validator {
-            let addresses: BTreeSet<_> = input
-                .options
-                .validators
-                .iter()
-                .filter_map(|text| {
-                    [Hrp::Ice, Hrp::Tice]
-                        .into_iter()
-                        .find_map(|hrp| Address::parse(text, hrp).ok())
-                })
-                .collect();
+            let given = &input.options.validators;
+            view.look_up_validators(given);
+            let parse = |text: &str| {
+                [Hrp::Ice, Hrp::Tice]
+                    .into_iter()
+                    .find_map(|hrp| Address::parse(text, hrp).ok())
+            };
+            let mut addresses = BTreeSet::new();
+            for text in given.iter().collect::<BTreeSet<_>>() {
+                let named = || parse(&view.validator_address(text)?);
+                match parse(text).or_else(named) {
+                    Some(address) => _ = addresses.insert(address),
+                    None => missing.push(out.to(
+                        crate::doctor::report::Status::Unknown,
+                        System,
+                        "name-unresolved",
+                        vec![slots::named_as(text)],
+                    )),
+                }
+            }
             for address in addresses {
                 let record = NodeFile::ValidatorSigningRecord(address);
                 if view.file(record)?.is_none()
@@ -184,13 +195,16 @@ pub fn signing_record(input: &CheckInput<'_>) -> Vec<Finding> {
                 view.forger_config()?;
                 return out.one(Pass, System, "absent", Vec::new());
             }
-            if !missing.is_empty() {
-                return Ok(missing.clone());
+            let mut found = missing.clone();
+            // A name that was not looked up says nothing of the records.
+            if missing.iter().any(|finding| finding.status == Warn) {
+                return Ok(found);
             }
             let dir = NodeFile::SigningRecordValidators
                 .path(view.scope())
                 .map(|path| ("path", Fact::Path(path)));
-            out.one(Warn, System, "validator-missing", dir.into_iter().collect())
+            found.push(out.to(Warn, System, "validator-missing", dir.into_iter().collect()));
+            Ok(found)
         };
         let Some(found) = file.as_ref().or(keys.as_ref()) else {
             return absent();

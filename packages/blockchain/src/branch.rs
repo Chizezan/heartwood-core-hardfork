@@ -28,6 +28,7 @@ use heartwood_finality::demotion::{HeldBlock, HeldLeaf, Noted};
 use heartwood_finality::fork_choice::{Preference, TipView, prefer_in};
 use heartwood_pool::Entry;
 use heartwood_state::State;
+use heartwood_state::persist::decode_block_undo_at;
 
 use crate::checkpoint;
 use crate::errors::{NodeError, NodeFatal, StoreError};
@@ -494,10 +495,16 @@ impl<R: ChainRules, P: BlockProcess> Runtime<R, P> {
                     Vec::new(),
                     done.validators_changed,
                     Vec::new(),
-                    &mut |at| {
-                        let row = chunk.producer_at(at).map_err(|error| error.to_string())?;
-                        Ok(row.map(|row| row.id))
-                    },
+                    (
+                        &mut |at| {
+                            let row = chunk.producer_at(at).map_err(|error| error.to_string())?;
+                            Ok(row.map(|row| row.id))
+                        },
+                        &|at, round| {
+                            let row = chunk.undo_at(at).ok()??;
+                            decode_block_undo_at(&row.record, at, &forms, round).ok()
+                        },
+                    ),
                 );
                 view = Some(at_common.map_err(store_fatal)?);
                 observer.reverted(state);

@@ -406,7 +406,18 @@ impl Settled {
 
     /// The voter lines held, for the bound of a memory of measurements.
     pub fn lines(&self) -> usize {
-        let lines = self.measured.iter().map(|item| {
+        self.lines_beside(&Settled::default())
+    }
+
+    /// The voter lines held beside those of `newer`, a measurement that goes on from this one: an
+    /// interval both hold is there once.
+    pub fn lines_beside(&self, newer: &Settled) -> usize {
+        let shared = |at: usize, item: &Arc<Measured>| {
+            newer.measured.get(at).is_some_and(|n| Arc::ptr_eq(n, item))
+        };
+        let own = self.measured.iter().enumerate();
+        let own = own.filter(|&(at, item)| !shared(at, item));
+        let lines = own.map(|(_, item)| {
             let held = item.expected.len().saturating_add(item.credited.len());
             held.saturating_add(1)
         });
@@ -749,9 +760,21 @@ pub fn payouts(closed: &[&Measured]) -> Result<Option<Payouts>, Overflow> {
 
 #[cfg(test)]
 #[allow(clippy::arithmetic_side_effects, clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::terms::Declaration;
+
+    /// A measurement that holds `lines` voter lines and no interval.
+    pub(crate) fn settled_of(lines: u8) -> Settled {
+        let weights = Weights {
+            current: (0..lines).map(|voter| (who(voter), 1)).collect(),
+            ..Weights::default()
+        };
+        Settled {
+            weights: Arc::new(weights),
+            ..Settled::default()
+        }
+    }
 
     fn who(byte: u8) -> [u8; 32] {
         [byte; 32]

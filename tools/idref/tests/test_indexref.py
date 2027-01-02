@@ -16,6 +16,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 
+from idref import apicorpus as AC  # noqa: E402
 from idref import apiref as R  # noqa: E402
 from idref import indexcorpus as C  # noqa: E402
 from idref import indexref as I  # noqa: E402
@@ -110,6 +111,19 @@ class Reference(unittest.TestCase):
         # only the rounds at whose snapshot the validator was active have an entry
         self.assertEqual(rounds, [n for n in sorted(w.model.snapshots, reverse=True)
                                   if addr in w.model.snapshots[n].entries])
+
+    def test_a_round_by_slot_names_the_block_before_the_one_that_opened_it(self):
+        w = R.load_world("slots", AC.FIN_DIR)
+        seen = {}
+        for addr in sorted(w.state.validators):
+            status, body = ask(w, "/validator/rounds", validator_identifier={"address": R.addr_text(addr)})
+            self.assertEqual(status, 200)
+            for entry in body["rounds"]:
+                self.assertEqual(entry["ranking_rank"], entry["rank"])
+                self.assertEqual("consensus_key_id" in entry, entry["within_cutoff"])
+                seen[entry["round"]] = entry["snapshot_block_identifier"]["index"]
+        # The blocks of the heights 53 and 100 open the rounds 2 and 4; round 3 has no block and no entry.
+        self.assertEqual(seen, {1: 1, 2: 52, 4: 99})
 
     def test_the_received_table_of_a_producer_ends_with_the_reward_of_each_block(self):
         w = self.tour

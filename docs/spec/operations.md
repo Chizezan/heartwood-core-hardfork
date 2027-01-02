@@ -120,9 +120,11 @@ code is reported, so it is fixed here.
   an earlier stage. A proof, once verified, is not a valid proof for any other role, account or nonce.
 - **Pool admission, witness first.** A pool checks the witness of stage 2 against the sender's
   confirmed record before it builds the sender's view of pending transactions, whenever the sender
-  has a record and no key-changing transaction pending: the block's order, so a transaction with a
-  witness that does not hold is refused `bad_signature` (or `witness_members`) whatever else is wrong with
-  it, and costs one verification and no view; the refusal is held against whoever sent it where the nonce is
+  has a record and no key-changing transaction pending. Only checks that need no signature and no such view come
+  before it (a transaction that does not decode or is in the pool already, the pause list, the fee floor, the
+  balance rows it touches, a claim or a reservation that conflicts with one in the pool). A transaction that passes
+  them with a witness that does not hold is refused `bad_signature` (or `witness_members`) whatever a later check
+  would say, and costs one verification and no view; the refusal is held against whoever sent it where the nonce is
   the sender's next (a transaction of an older nonce may have been valid under keys that have since changed). Where the check does not apply (a
   sender without a record, whose key the transaction carries, or one with a key change pending) the
   witness is verified last, on the view, as before. A pool also bounds the refusals no one is blamed
@@ -138,9 +140,15 @@ code is reported, so it is fixed here.
   sender's next (a limit for all sources and a smaller one for each peer; beyond it such a transaction
   is refused `bad_nonce` unverified, the answer a used or skipped nonce has in any case), and for each
   peer it stops verifying evidence once that peer's verifications of the block have failed a bounded
-  number of times (`view_unavailable`, until the next block), and for each peer it builds only a bounded
+  number of times (`view_unavailable`, until the next block), as it does with a peer's swaps once their
+  offer witnesses have failed a bounded number of times at the tip, and for each peer it builds only a bounded
   number of views per tip for transactions whose witness it did not verify first, where the sender has
-  transactions held (`view_unavailable`, until the next block). The witness order, the budgets and their
+  transactions held (`view_unavailable`, until the next block). What is submitted through the node's API is
+  bounded in the same way for each client, in counts apart from the peers'; of the views, only those of refused
+  transactions count. A client is the address the API's request limit counts, so all users behind one proxy
+  that `trustedProxies` does not name are one client and share its budgets. A pool may keep a bounded number of the refusals
+  that stand for the tip and give them again without a check; it keeps them for the exact bytes, the witness
+  included, since transactions with different witnesses share an id. The witness order, the budgets and their
   sizes are rules of the pool, not of a block: a block is judged by the stages above in their order.
 
 ## 4. Effects common to every operation

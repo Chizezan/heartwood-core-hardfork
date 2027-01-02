@@ -13,7 +13,8 @@
 //! 4. Before anything stops: each role to restart must run this file and pass its start checks,
 //!    the new binary must parse its command line (`internal parse-argv`, which also refuses a
 //!    start whose `app.json` the new binary would refuse for a package listed twice in a profile
-//!    or for its peer-to-peer options, such as an address range in `whitelist`, so that the update
+//!    or for its peer-to-peer options, such as an address range in `whitelist`, or whose files it
+//!    is the first to refuse, such as one that gives a name twice, so that the update
 //!    of a role that runs with such a file stops here), the version floor in
 //!    force must admit the new version, and a store or index schema change needs `--yes`. An
 //!    indexer whose index the binary to be run does not read, or whose index cannot be read, is
@@ -34,15 +35,17 @@ use std::process::{Command, ExitCode};
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use heartwood_cli::instance::NETWORK_HELP;
+use heartwood_cli::instance::{NETWORK_HELP, flag_option, flag_words, token_option};
 use heartwood_cli::lifecycle::{self, Known, Lifecycle, parse_duration};
+use heartwood_cli::process::StopMarks;
 use heartwood_cli::recovery::Confirm;
 use heartwood_cli::seams::{Instance, Role};
 use heartwood_cli::update_run::{self, Mark, Restart, UpdateOps};
+use heartwood_cli::{errln, outln};
 use heartwood_crypto::managers::config::SEALING_HEIGHT;
 use heartwood_database::{Reader, Settings};
 use heartwood_kernel::{Clock, SystemClock};
-use heartwood_update::channel::Channel;
+use heartwood_update::channel::{Channel, parse_utc};
 use heartwood_update::decide::{self, Installed, Step};
 use heartwood_update::record::{InstalledRecord, SEEN_NAME, SeenChannels};
 use heartwood_update::staging::{self, DirSource, Source, StagedRelease};
@@ -50,6 +53,14 @@ use heartwood_update::swap::{self, InstallRequest, KeepOld};
 use heartwood_update::{ReleaseTag, TrustedKeys, UpdateError, facts, hex, sha256_file};
 
 use super::all::{Ops, PassphraseFlags};
+
+/// Said where the record of the newest channel file accepted could not be read.
+const NOT_COMPARED: &str =
+    "the date of the channel file could not be compared with the newest one accepted here";
+
+/// How long an install waits for another run that holds that record, before it goes on without
+/// writing it.
+const RECORD_WAIT: Duration = Duration::from_secs(1);
 
 /// The flags of `heartwood update`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
@@ -112,6 +123,9 @@ pub struct Update {
     /// Print nothing but errors and questions.
     #[arg(long, short)]
     pub quiet: bool,
+    /// Exit with 10 when --check finds a newer release and with 11 when a release was installed; 0 then means there was nothing to do.
+    #[arg(long, conflicts_with = "rollback")]
+    pub exit_code: bool,
     /// Test builds only: trust this ML-DSA-65 key (DER SubjectPublicKeyInfo) instead of the pinned
     /// release keys.
     #[cfg(feature = "test-program")]
@@ -126,7 +140,8 @@ pub enum Internal {
     OfferRollback(super::snapshot::RollbackFlags),
     /// Exit 0 when this binary parses the command line after `--` (the program first), 2 when not,
     /// or when it is a role's start or run whose `app.json` lists a package twice in a profile or
-    /// holds peer-to-peer options that a relay or core refuses (this binary would not start it).
+    /// holds peer-to-peer options that a relay or core refuses, or whose files hold what this
+    /// release is the first to refuse (this binary would not start it).
     ParseArgv {
         /// The command line.
         #[arg(last = true, num_args = 0.., allow_hyphen_values = true)]
@@ -144,15 +159,15 @@ pub fn run_internal(command: Internal) -> ExitCode {
         Internal::OfferRollback(_) => return ExitCode::FAILURE,
     };
     match super::parse(argv) {
-        Ok(command) => match app_refusal(&command) {
+        Ok(command) => match app_refusal(&command).or_else(|| new_refusal(&command)) {
             None => ExitCode::SUCCESS,
             Some(why) => {
-                eprintln!("{why}");
+                errln!("{why}");
                 ExitCode::from(2)
             }
         },
         Err(error) => {
-            eprintln!("{}", error.render().to_string().trim_end());
+            errln!("{}", error.render().to_string().trim_end());
             ExitCode::from(2)
         }
     }
@@ -180,7 +195,7 @@ fn started(command: &super::Command) -> Option<(Role, heartwood_cli::instance::I
 
 /// For `internal parse-argv`: the refusal of a role's start `command` whose `app.json` lists a
 /// package twice in a profile, which this binary refuses to start since 0.2.3 (the relay read
-/// the last entry, the forger the first), or whose peer-to-peer options a relay or core refuses,
+/// the last entry, the forger the first), or whose peer-to-peer options its relay part refuses,
 /// such as an address range in `whitelist` or `blacklist`, which 0.2.1 started with. An earlier
 /// binary that updates to this one asks before anything stops, so a role that runs with such a
 /// file is left running and the text says what to change. The options are read without the
@@ -202,7 +217,7 @@ fn app_refusal(command: &super::Command) -> Option<String> {
     };
     let why = match app::load(&instance.paths.config, profile) {
         Err(twice @ app::AppConfigError::Twice { .. }) => twice.to_string(),
-        Ok(app) if matches!(role, Role::Relay | Role::Core) => {
+        Ok(app) if role != Role::Forger => {
             let named = |p: &&app::PluginEntry| Package::named(&p.package) == Some(Package::P2p);
             let entry = app.plugins.iter().find(named)?;
             let refused = crate::options::p2p(&entry.options, &Env::default()).err()?;
@@ -217,11 +232,113 @@ fn app_refusal(command: &super::Command) -> Option<String> {
     ))
 }
 
+/// What the refusals of a start say that 0.2.3 did not have, or had only once the role was up: a
+/// name given twice (the node key's file says it in its own words), a validator listed twice, an
+/// indexer's relay that is no single address, a block time that changes.
+const NEW_REFUSALS: [&str; 5] = [
+    "is given twice in one object",
+    "is malformed: it gives ",
+    "validators.json lists the validator ",
+    " in peers.json is no single address",
+    "block_time_changed",
+];
+
+/// For `internal parse-argv`: why the files of a role's start `command` stop that start on this
+/// release and did not on the one before ([`NEW_REFUSALS`]). The start's own readers say it, so
+/// that nothing is refused here that the start takes. Every other refusal is left to the start:
+/// this process may be another user's, with other variables.
+fn new_refusal(command: &super::Command) -> Option<String> {
+    let (role, flags) = started(command)?;
+    let why = check_files(role, flags).err()?;
+    let new = NEW_REFUSALS.iter().any(|said| why.contains(said));
+    new.then(|| {
+        format!(
+            "{why}: correct the file, then run the update again: this release does not start the {} with it; nothing was stopped",
+            role.name()
+        )
+    })
+}
+
+/// Read the files that a start of `role` with `flags` reads, as that start does. A key file's text
+/// is wiped by its reader; no sealed key is opened.
+fn check_files(role: Role, flags: heartwood_cli::instance::InstanceFlags) -> Result<(), String> {
+    use crate::app::{hardening::harden_process_for, indexer, network, relay::process_context};
+    use crate::config::{ForgerConfig, RelayConfig};
+    use heartwood_kernel::config::Role as Profile;
+    let (process, home, cwd) = process_context()?;
+    let (token, network) = (flags.token, flags.network);
+    let forger_keys = |forger: &ForgerConfig| {
+        let base = &forger.base;
+        harden_process_for(&base.network)?;
+        heartwood_cli::config_forger::describe_for_start(
+            &base.paths.config,
+            &base.network,
+            &base.token,
+        )
+        .map(drop)
+        .map_err(|error| error.to_string())
+    };
+    let profile = match role {
+        Role::Forger => {
+            let run = super::forger::ForgerRun {
+                token,
+                network,
+                ..Default::default()
+            };
+            return forger_keys(&ForgerConfig::load(&run, &process, &home, &cwd)?);
+        }
+        Role::Relay => Profile::Relay,
+        Role::Core => Profile::Core,
+        Role::Indexer => Profile::Indexer,
+    };
+    let run = super::relay::RelayRun {
+        token,
+        network,
+        ..Default::default()
+    };
+    let config = RelayConfig::load_as(profile, &run, &process, &home, &cwd).map_err(message)?;
+    if role == Role::Indexer {
+        indexer::check_one_relay(&config).map_err(message)?;
+    }
+    if let Some(forger) = config.forger().filter(|_| role == Role::Core) {
+        forger_keys(&forger)?;
+    }
+    let dir = &config.paths.config;
+    harden_process_for(&config.network)?;
+    let refused_on = (!heartwood_cli::config_forger::plaintext_allowed(&config.network))
+        .then_some(&*config.network);
+    heartwood_p2p::identity::load_stored(dir, refused_on).map_err(message)?;
+    network::hosted_validators(dir, config.crypto.network.hrp).map(drop)
+}
+
+/// How a run of `update` that did not fail ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Done {
+    /// The newest release, or the one asked for, is installed: nothing to install.
+    Nothing,
+    /// `--check` found a newer release.
+    Available,
+    /// A release was installed, or the previous binary put back.
+    Installed,
+}
+
 /// Run `update`.
 pub fn run(update: Update) -> ExitCode {
     let quiet = update.quiet || update.json;
-    let mut say = |line: String| super::say(quiet, line);
-    crate::exit(Run::new(update).and_then(|run| run.go(&mut say)))
+    let told = update.exit_code;
+    // The line of `--check` is its answer; the others tell of what was done.
+    let answers = update.check && !quiet;
+    let mut say = |line: String| match answers {
+        true => outln!("{line}"),
+        false => super::say(quiet, line),
+    };
+    match Run::new(update).and_then(|run| run.go(&mut say)) {
+        // Only with `--exit-code`: a script or a timer that takes every other status for a failure
+        // runs on as before.
+        Ok(Done::Available) if told => ExitCode::from(10),
+        Ok(Done::Installed) if told => ExitCode::from(11),
+        done => crate::exit(done.map(drop)),
+    }
 }
 
 fn message(e: impl std::fmt::Display) -> String {
@@ -237,6 +354,7 @@ fn now() -> u64 {
 struct Run {
     update: Update,
     known: Vec<Known>,
+    marks: StopMarks,
     network: String,
     profiles: Vec<Instance>,
     data_root: PathBuf,
@@ -249,6 +367,8 @@ impl Run {
         let instances = lifecycle::instances(&update.tokens, update.network.as_deref());
         let instances = instances.map_err(message)?;
         let network = instances.first().ok_or("no instance")?.network.clone();
+        // Read before the running state: a stop typed from here on is seen by the restart.
+        let marks = StopMarks::read(&instances);
         let known = lifecycle::known_of(&instances).map_err(message)?;
         // Relay, core and indexer share a chain store within a profile. Check the path once
         // even when the profile is stopped and has no supervisor history.
@@ -269,6 +389,7 @@ impl Run {
         Ok(Run {
             update,
             known,
+            marks,
             network,
             profiles: relays.collect(),
             data_root: target.with_added_extension("d"),
@@ -296,7 +417,7 @@ impl Run {
         Ok(Box::new(source))
     }
 
-    fn go(self, say: &mut dyn FnMut(String)) -> Result<(), String> {
+    fn go(self, say: &mut dyn FnMut(String)) -> Result<Done, String> {
         if self.update.check {
             return self.check(say);
         }
@@ -309,10 +430,14 @@ impl Run {
             }
         }
         let _lock = heartwood_update::lock::acquire(&self.update_dir()).map_err(message)?;
+        // What an update broken off left, also before a run that installs nothing, and before a
+        // rollback looks at `heartwood.prev`, which may have been set aside.
+        swap::sweep(&self.target, &self.update_dir());
+        staging::sweep(&self.data_root);
         if self.update.rollback {
-            return self.rollback(say);
+            return self.rollback(say).map(|()| Done::Installed);
         }
-        let channel = self.channel()?;
+        let (channel, note) = self.channel()?;
         let request = decide::Request {
             to: self.update.to.clone(),
             yes: self.yes(),
@@ -333,8 +458,8 @@ impl Run {
                     self.name_stopped(&[], &[], say);
                 }
                 self.print_json(&format!(r#"{{"installed":"{tag}","up_to_date":true}}"#));
-                say(behind.unwrap_or_else(|| format!("up to date: {tag}")));
-                return Ok(());
+                say(behind.unwrap_or_else(|| format!("up to date: {tag}")) + &note);
+                return Ok(Done::Nothing);
             }
             Step::Install { from, to, .. } => (from, to),
         };
@@ -351,23 +476,27 @@ impl Run {
         drop(source);
         let done = self.install(&staged, from.as_ref(), say);
         let _ = staged.staging.remove();
-        done
+        done.map(|()| Done::Installed)
     }
 
     /// The network's channel file, checked, and refused when it was issued before the newest one
-    /// accepted here (`channel-seen.json`), which a newer one replaces. A record that is missing,
-    /// damaged or cannot be read is a warning and is written anew; `--check` writes it only where an
-    /// update has made the private directories. Writing it never stops the run.
-    fn channel(&self) -> Result<Channel, String> {
+    /// accepted here (`channel-seen.json`), which a newer one replaces. A record that is there but
+    /// cannot be read is a warning ([`NOT_COMPARED`]), and the note given beside the channel says so
+    /// in the result's line; one that is damaged or missing is written anew. `--check` writes it only
+    /// where an update has made the private directories, and not at all while another run holds it or
+    /// when run by another user than the binary's. A file dated ahead is taken, and its date noted
+    /// only once it has come: noted before, it would have the file in force today refused. Writing
+    /// the record never stops the run.
+    fn channel(&self) -> Result<(Channel, String), String> {
         let mut source = self.source("channel")?;
         let channel = Channel::fetch(source.as_mut(), &self.keys, &self.network, now());
         let channel = channel.map_err(|e| format!("could not check for updates: {e}"))?;
         let dir = self.update_dir();
         let file = dir.join(SEEN_NAME).display().to_string();
-        let mut seen = SeenChannels::read(&dir).unwrap_or_else(|e| {
-            eprintln!("warning: {file} cannot be read ({e}): it is written anew");
-            SeenChannels::default()
-        });
+        let (mut seen, unread) = match SeenChannels::read(&dir) {
+            Ok(seen) => (seen, None),
+            Err(e) => (SeenChannels::default(), Some(e)),
+        };
         let changed = match seen.admit(&channel) {
             Err(e @ UpdateError::ChannelOlder { .. }) => {
                 return Err(format!(
@@ -378,35 +507,61 @@ impl Run {
         };
         let private = || {
             let mine = |uid| [&self.data_root, &dir].iter().all(|p| private_dir(p, uid));
-            self.target.metadata().is_ok_and(|meta| mine(meta.uid()))
+            let owner = self.target.metadata().map(|meta| meta.uid());
+            owner.is_ok_and(|owner| may_note(user_id(), owner) && mine(owner))
         };
-        if changed
-            && (!self.update.check || private())
-            && let Err(e) = seen.write(&dir)
-        {
-            eprintln!("warning: {e}: the newest channel file accepted is not remembered");
-        }
-        Ok(channel)
+        let check = self.update.check;
+        let wait = if check { Duration::ZERO } else { RECORD_WAIT };
+        let come = parse_utc(&channel.issued).is_some_and(|issued| issued <= now());
+        let written = changed
+            && come
+            && (!check || private())
+            && match SeenChannels::note(&dir, &channel, wait) {
+                Ok(written) if written || check => written,
+                held => {
+                    let why =
+                        held.map_or_else(message, |_| format!("{file}: another run holds it"));
+                    errln!("warning: {why}: the newest channel file accepted is not remembered");
+                    false
+                }
+            };
+        let Some(e) = unread else {
+            return Ok((channel, String::new()));
+        };
+        let anew = if written {
+            "; the record is written anew"
+        } else {
+            ""
+        };
+        errln!("warning: {file} cannot be read ({e}): {NOT_COMPARED}{anew}");
+        Ok((channel, format!(" ({NOT_COMPARED})")))
     }
 
     /// `--check`: the newest release against the installed one.
-    fn check(&self, say: &mut dyn FnMut(String)) -> Result<(), String> {
-        let channel = self.channel()?;
+    fn check(&self, say: &mut dyn FnMut(String)) -> Result<Done, String> {
+        let (channel, note) = self.channel()?;
         let channel = channel.current().map_err(message)?;
-        let installed = crate::RELEASE.unwrap_or("none");
-        let (newer, line) = check_line(installed, &channel.newest);
+        let installed = match installed() {
+            Installed::Stamped(tag) => tag.to_string(),
+            Installed::Unstamped => "none".to_owned(),
+        };
+        let (newer, line) = check_line(&installed, &channel.newest);
         let (newest, lowest) = (&channel.newest, &channel.lowest_supported);
         self.print_json(&format!(
             r#"{{"network":"{}","installed":"{installed}","newest":"{newest}","lowest_supported":"{lowest}","update_available":{newer}}}"#,
             self.network
         ));
-        say(line);
-        Ok(())
+        say(line + &note);
+        Ok(if newer {
+            Done::Available
+        } else {
+            Done::Nothing
+        })
     }
 
     fn print_json(&self, text: &str) {
         if self.update.json {
-            super::say(false, text.to_owned());
+            outln!("{text}");
         }
     }
 
@@ -622,6 +777,8 @@ impl Run {
         let ops = Ops {
             passphrases: self.update.passphrases.clone(),
             quiet: self.update.quiet || self.update.json,
+            marks: self.marks.clone(),
+            ..Ops::default()
         };
         for k in &chosen {
             let i = &k.instance;
@@ -688,8 +845,9 @@ impl Run {
                 && SEALING_HEIGHT.is_none()
             {
                 let status = Command::new(new)
-                    .args(["internal", "offer-rollback", "--token", &profile.token])
-                    .args(["--network", &profile.network])
+                    .args(["internal", "offer-rollback"])
+                    .args(flag_words("--token", &profile.token))
+                    .args(flag_words("--network", &profile.network))
                     .status()
                     .map_err(message)?;
                 // Older releases do not recognize the optional command (usage error).
@@ -726,10 +884,7 @@ impl Run {
                     .line(&i.name()));
             }
             // A forger left stopped after all is named with the command that starts it.
-            let start = |i: &Instance| {
-                let unit = heartwood_cli::systemctl::unit_of(i).ok().flatten();
-                update_run::forger_start_command(i, unit.as_ref(), ops.file(i))
-            };
+            let start = |i: &Instance| ops.forger_start_command(i);
             return lifecycle::execute_checked(&plan, &ops, timeout, say)
                 .map_err(|mut e| {
                     let left = |i: &&Instance| {
@@ -792,8 +947,9 @@ impl Run {
                     tokens.push(&i.token);
                 }
             }
-            let tokens: String = tokens.iter().map(|t| format!(" --token {t}")).collect();
-            let all = format!("heartwood start all{tokens} --network {network}");
+            let tokens: String = tokens.iter().map(|t| token_option(t)).collect();
+            let all = flag_option("--network", network);
+            let all = format!("heartwood start all{tokens} {all}");
             say(format!(
                 "start what is stopped with `{all}`, and a forger or a core with `{all} --forger` only if no other machine forges with its keys"
             ));
@@ -1156,6 +1312,23 @@ fn plain_step(
     }
 }
 
+/// Whether a check run by `user` may write beside a binary of the user `owner`: only the same user
+/// may. The files of any other, root too, would be files that `owner` cannot read.
+fn may_note(user: Option<u32>, owner: u32) -> bool {
+    user == Some(owner)
+}
+
+/// The user this process runs as: the second number of `Uid:` in `/proc/self/status`.
+fn user_id() -> Option<u32> {
+    #[cfg(feature = "test-program")]
+    if let Ok(user) = std::env::var("HEARTWOOD_TEST_USER_ID") {
+        return user.parse().ok();
+    }
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let ids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+    ids.split_whitespace().nth(1)?.parse().ok()
+}
+
 /// Whether `path` is a directory of the user `uid` that no one else can write to.
 fn private_dir(path: &Path, uid: u32) -> bool {
     let meta = path.symlink_metadata();
@@ -1230,8 +1403,7 @@ impl UpdateOps for UpdateRun<'_> {
     }
 
     fn forger_start_command(&self, instance: &Instance) -> String {
-        let unit = heartwood_cli::systemctl::unit_of(instance).ok().flatten();
-        update_run::forger_start_command(instance, unit.as_ref(), self.ops.file(instance))
+        self.ops.forger_start_command(instance)
     }
 
     fn binary_rollback_safe(&self) -> bool {
@@ -1343,6 +1515,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_check_writes_only_beside_a_binary_of_the_user_it_runs_as() {
+        assert!(may_note(Some(1000), 1000) && may_note(Some(0), 0));
+        for (user, owner) in [
+            (Some(0), 1000),
+            (Some(1000), 0),
+            (Some(1001), 1000),
+            (None, 0),
+        ] {
+            assert!(!may_note(user, owner), "{user:?} {owner}");
+        }
+        let probe = std::env::temp_dir().join(format!("hw-update-user-{}", std::process::id()));
+        std::fs::write(&probe, b"").unwrap();
+        let own = std::fs::metadata(&probe).unwrap().uid();
+        std::fs::remove_file(&probe).unwrap();
+        assert_eq!(user_id(), Some(own));
+    }
+
     /// A plain update on a channel behind the installed release has nothing to do and says so as
     /// `--check` does; with `--to` the downgrade refusal stands.
     #[test]
@@ -1423,6 +1613,7 @@ mod tests {
                 let ops = Ops {
                     passphrases: update.passphrases,
                     quiet: true,
+                    ..Ops::default()
                 };
                 let argv = update_run::restart_argv(&instance, ops.file(&instance)).unwrap();
                 let expected = match role {

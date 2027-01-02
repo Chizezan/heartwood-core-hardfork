@@ -167,12 +167,12 @@ by height and to the version floor. The store records and checks each entry's fi
 as soon as its configured height is reached, even inside an open round. The alternatives, to key milestones by round
 number or to halt until a round start lands on `H`, were considered and not taken.
 
-Under rounds by slot the block time is the first milestone entry's `blockTime` for the life of the
-chain (the loader refuses a file by slot in which another entry sets one), so the slot of a block
+The block time is the first milestone entry's `blockTime` for the life of the
+chain, by slot and by height (the loader refuses a file in which another entry sets another one), so the slot of a block
 never depends on which entry is in force. A block is judged in this order: its parent and height,
 then its slot (whether it opens a round follows from the slot alone), then the values of the entry in
 force for the round it opens or belongs to; an activation `H` is read after the slot. A change of
-the block time under rounds by slot would be a designed activation of its own, not a milestone edit.
+the block time would be a designed activation of its own, not a milestone edit.
 
 For the election milestone let A be the actual opening height at or above H. Through A−1 the
 previous rules apply, including to evidence in the unfinished round. A uses the new values from
@@ -509,11 +509,22 @@ there: its replay stops, the branch is not taken and the candidate is dropped.
 
 **Candidates.** A tip that a peer names, in its status answer (`wire.md`, `p2p.peer.getStatus`: the tip header) or by
 a block it posts that can follow a block the node holds, is a candidate when it is not on the node's chain and the
-comparison above, read with the header's own `MHP` and height, would prefer it. The node then finds the common block
+comparison above, read with the header's own `MHP` and height, would prefer it. A tip named in a status answer is one
+only when the node has checked it: it is among the blocks the peer verification judged, or it is signed by a validator
+the node knows as seated. The node then finds the common block
 with that peer (`getCommonBlocks`) and fetches the branch from it (`getBlocks`), never below the local finalized
 height, at most 12 pages of a request's limit a minute from one peer, one candidate branch at a time, the best claim
 first. A peer whose branch did not bring the tip it named, or brought one the node did not judge valid, is asked for
-no other for ten times the time that branch took (an hour at most). A branch ends at the first answer that stops below
+no other for a while: once the time the branch took up to its last page the node judged valid, waits for a page
+included, and ten times the rest (an hour at most). When the node could not judge a block of the branch yet, the whole
+time counts once: that is no fault of the peer and is not reported, but the peer waits and comes later in the order
+below like one whose branch failed, since otherwise such branches could take all of the node's time. The branch is then
+fetched again once that wait is over and the block's slot has started, or, when it was not the slot, after a wait of
+1 second that doubles with each such answer in a row, up to 64 seconds.
+One peer so takes at most about half of the node's time for branches, unless one branch takes longer
+than an hour. This bound is for one address; among several, a peer whose last branch failed comes later in the order:
+its tip is chosen when no other peer names one the node would take. The peer's next good branch ends this, or, after a
+good branch of another peer, ten times the time of the failed one (an hour at most). A branch ends at the first answer that stops below
 the tip although it had room for another block. The node waits for no peer whose pages of the minute are used: a
 branch it has pages of goes on when the peer has one again. The claim is only a reason to fetch: the comparison is
 made on the validated branch, and a branch whose authenticated header fails a rule is refused as above (a claimed
@@ -1117,7 +1128,9 @@ non-seated validator in the top 53 is 50, which enters.
   forger then waits until the relay is synced and refuses if the tip moves while it reads, rebuilds
   the record from the validator's latest block on the chain, and writes the record before its first
   signature, never after. The risk this flag takes is that a block the validator signed and the
-  chain never received is not in the rebuilt record. Under this flag a validator the relay shows no
+  chain never received is not in the rebuilt record. The block is also read from one relay: a relay that
+  is behind or dishonest shows an older block, and the rebuilt record is then too low, so the operator
+  compares the height with a second relay first. Under this flag a validator the relay shows no
   block for is refused: the relay's "no block" never starts a validator. A validator that has never
   signed on this chain (the genesis start) is started with `--never-signed`, naming its address, or
   with no address for every validator the forger holds. That flag is the operator's statement that
@@ -1199,8 +1212,9 @@ says 41, and skips at height 101 when the view says 39 (PrevotedDecreased).
   and refund once active. A transaction whose type is not of an allowed kind is refused (`paused`,
   `operations.md` stage 3), so a block that carries one is invalid (`blocks.md` row 8). The pool
   applies the same filter. The pool judges a transaction with the round of the current slot by its
-  clock and the last-advance round at its tip; the forger judges again with the round of the block it
-  assembles, and leaves out what that block may not carry. A transaction admitted before a pause and
+  clock and the last-advance round at its tip, and applies the filter again when it chooses the
+  transactions of a block; the forger puts in the block what it is given. A transaction admitted
+  before a pause and
   not allowed during it waits in the pool. Later features add kinds to the list only by their own explicit
   decision. A block is judged with its own round and the last-advance round as stored after its parent,
   before its own votes are counted. A block that advances the
@@ -1216,7 +1230,8 @@ says 41, and skips at height 101 when the view says 39 (PrevotedDecreased).
 
 Each release carries `{height, blockId, finalizedHeight}` from its build time. A node syncing from
 genesis, and a node restarting after being offline, checks that its chain at `height` carries
-`blockId`; a mismatch is fatal and names the height. The checkpoint is an assertion, never a
+`blockId`; a mismatch is fatal and names the height. The message names the way back
+([operating.md](operating.md), section 21). The checkpoint is an assertion, never a
 starting state: the node still validates every block. It is the defence against histories signed
 with old keys: a node carrying a checkpoint newer than a posterior key compromise cannot be
 fooled by it, and a node without one has no such protection.

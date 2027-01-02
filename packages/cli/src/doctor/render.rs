@@ -6,7 +6,8 @@
 //! once, cleaned, redacted and capped, in the report's `untrusted`, and each finding names its
 //! excerpts by id. The text lists fails first, then warns, unknowns, passes and skips, each in
 //! the registry's order, with colour only on a terminal; `--show-addresses` changes the text
-//! only. Both are pure functions of the report.
+//! only. When an advice in the text prints a `heartwood` command, a line before the summary gives
+//! the instance's `--token` and `--network` for it. Both are pure functions of the report.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -90,7 +91,7 @@ pub fn render_text(report: &Report, colour: bool) -> String {
             other => format!(", profile {other}"),
         },
     );
-    let indent = " ".repeat(STATUS_WIDTH + ID_WIDTH + 2);
+    let (indent, mut commands) = (" ".repeat(STATUS_WIDTH + ID_WIDTH + 2), false);
     for status in Status::ALL {
         let found = report.findings.iter().zip(&excerpts.by_finding);
         for (finding, ids) in found.filter(|(f, _)| f.status == status) {
@@ -103,6 +104,7 @@ pub fn render_text(report: &Report, colour: bool) -> String {
             let id = finding.id.as_str();
             let _ = write!(out, "{on}{name:<STATUS_WIDTH$}{off} {id:<ID_WIDTH$} ");
             let text = advice(finding, &mut redactor);
+            commands |= text.contains("`heartwood ");
             let (subject, basis) = (finding.subject.name(), finding.basis.name());
             for (n, line) in text.split('\n').enumerate() {
                 match n {
@@ -128,6 +130,15 @@ pub fn render_text(report: &Report, colour: bool) -> String {
                 );
             }
         }
+    }
+    if commands {
+        let (token, network) = (clean(&report.scope.token), clean(&report.scope.network));
+        let options = crate::instance::instance_options(&token, &network);
+        let _ = writeln!(
+            out,
+            "Add `{}` to the `heartwood` commands above.",
+            options.trim_start()
+        );
     }
     let s = report.summary();
     let _ = writeln!(

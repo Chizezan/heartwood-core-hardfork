@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use common::lifted::{
     Configured, Rules, branch, changed_milestones, forge_by, forge_with, honest_chain, milestones,
-    prefix, round_for, thirteen_slots, wait_height,
+    milestones_text, prefix, round_for, thirteen_slots, wait_height,
 };
 use common::{LATE, Net, Scratch};
 use heartwood_blockchain::finality_anchor::{self, AnchorRecord};
@@ -48,7 +48,7 @@ use heartwood_crypto::blocks::{BlockId, decode_block};
 use heartwood_database::ChainRead;
 use heartwood_kernel::ManualClock;
 use heartwood_kernel::log::Level;
-use heartwood_primitives::{Address, hex};
+use heartwood_primitives::{Address, Hrp, hex};
 use heartwood_state::State;
 use heartwood_state::machine::Applied;
 
@@ -2708,6 +2708,89 @@ fn with_nothing_owed_a_commit_and_a_clean_stop_write_nothing_and_leave_no_marker
     );
 }
 
+/// A rollback at the height of the stored tip is judged as every other: while a marker of an owed
+/// write is there, and with an anchor above the block it would land on, it is refused and changes
+/// nothing; with the anchor at or below that block it is made.
+#[test]
+fn a_rollback_at_the_height_of_the_tip_is_judged_by_the_markers_and_the_anchor() {
+    let scratch = Scratch::new("anchor-rollback-at-tip");
+    let (net, blocks, record) = anchored_chain(&scratch);
+    let file = finality_anchor::path_in(&scratch.dir);
+    let before = stored(&scratch);
+    let tip = before.0;
+    let at_tip = || {
+        let mut store = scratch.open();
+        operator_rollback(&mut store, &net, &scratch.dir, (Some(i64::from(tip)), None))
+    };
+    for owed in [marker(&file), store_marker(&scratch)] {
+        std::fs::write(&owed, format!("{tip}\n")).expect("a marker");
+        assert_eq!(
+            at_tip(),
+            Err(RollbackRefusal::AnchorOwed {
+                current: tip,
+                path: owed.clone(),
+            })
+        );
+        std::fs::remove_file(&owed).expect("the marker goes");
+    }
+    // The tip, block 14, is in round 4 (heights 11 to 14): the rollback would land on block 10.
+    let inside = anchor_in(&net, &blocks, 11);
+    finality_anchor::write(&file, &inside).expect("written");
+    assert_eq!(
+        at_tip(),
+        Err(RollbackRefusal::BelowAnchor {
+            target: 10,
+            current: tip,
+            anchor: Box::new(inside),
+            path: file.clone(),
+        })
+    );
+    assert_eq!(stored(&scratch), before);
+    // The anchor the relay itself wrote lies at or below that block.
+    assert!(record.height <= 10);
+    finality_anchor::write(&file, &record).expect("written");
+    let rolled = at_tip().expect("the rollback");
+    assert_eq!((rolled.from, rolled.target), (14, 10));
+    assert_eq!(held(&net, &scratch), Some(record));
+}
+
+/// The command that a refused start prints works as printed: with a release that has an entry at
+/// the height of the stored tip, the start stops and names that height, the rollback at it is
+/// made, and the next start goes on.
+#[test]
+fn the_rollback_that_the_start_prints_for_an_entry_at_the_height_of_the_tip_is_made() {
+    let scratch = Scratch::new("anchor-printed-rollback");
+    let (net, _, record) = anchored_chain(&scratch);
+    let later = milestones_text(true, r#", {"height": 14, "validator.revokeDelay": 6}"#);
+    let release = || Milestones::load(&later, Hrp::Tice).expect("the release's milestones");
+    let refused = match start_configured(&net, &scratch, release()) {
+        Err(refused) => refused,
+        Ok(node) => panic!("started ({:?})", node.restore_path()),
+    };
+    assert_eq!(refused, StartError::Milestones { height: 14 });
+    let printed = "`heartwood snapshot rollback --network <network> --height 14`";
+    assert!(refused.to_string().contains(printed), "{refused}");
+
+    let mut store = scratch.open();
+    let request = (Some(14), None);
+    let chain = chain_of(&net);
+    let plan = rollback::plan_judged(
+        store.database(),
+        request,
+        14,
+        &release(),
+        &scratch.dir,
+        chain,
+    )
+    .expect("a plan");
+    rollback::roll_back(&mut store, &plan).expect("the rollback");
+    drop(store);
+    let node = start_configured(&net, &scratch, release()).expect("the node starts");
+    assert_eq!(node.handle().status().expect("a status").height, 10);
+    assert_eq!(node.handle().floor(), record.height);
+    node.stop().expect("a clean stop");
+}
+
 /// The operator's `snapshot rollback` of `request` on the stopped relay whose store is `store`
 /// and whose data directory is `data`, by the command's judgement ([`rollback::plan_judged`]):
 /// the first milestone entry, the plan, then the markers' judgement, then the anchor file's, then
@@ -3198,7 +3281,7 @@ fn the_indexer_catch_up_rolls_back_only_a_store_a_comparing_restore_has_read() {
     let started = at(code, "Indexing::start(&config, prepared)");
     assert!(prepared < started);
     let start = at(code, "pub async fn start(");
-    let caught = at(code, "catch_up_store(config, &index, &mut prepared);");
+    let caught = at(code, "catch_up_store(config, &index, &mut prepared)?;");
     assert!(start < caught);
     let catch_up = &code[at(code, "fn catch_up_store(")..];
     let catch_up = &catch_up[..catch_up.find("\n}\n").expect("the end of the function")];

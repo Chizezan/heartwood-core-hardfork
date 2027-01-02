@@ -143,6 +143,16 @@ impl<'a> ApiReads<'a> {
         .to_owned())
     }
 
+    /// The finalized height `node` gives at its tip; an error on a network that does not enforce
+    /// finality, whose status has none.
+    pub fn finalized_height(&self, node: u32) -> Res<u32> {
+        self.call(node, "/network/status", json!({}))?
+            .pointer("/metadata/finalized_height")
+            .and_then(Value::as_u64)
+            .and_then(|h| u32::try_from(h).ok())
+            .ok_or_else(|| "/network/status has no finalized height".to_owned())
+    }
+
     /// Read the blocks of `node` that the index has not seen.
     fn scan(&mut self, node: u32) -> Res<()> {
         let status = self.call(node, "/network/status", json!({}))?;

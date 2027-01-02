@@ -18,7 +18,15 @@ const FIRST_BLOCK: u32 = 2;
 pub fn sync_proof(input: &CheckInput<'_>) -> Vec<Finding> {
     relay(input, |view| {
         // The relay reports its sync target even when it withholds the individual peers.
-        let sync = view.api_syncing()?;
+        let (status, sync) = (view.api_status()?, view.api_syncing()?);
+        // A relay that holds below an activation is not ready, whatever its sync: the answer is the
+        // one of `sync.state`.
+        if let Some(announced) = status.activation.filter(|activation| activation.held) {
+            let (height, at) = (status.now, announced.height);
+            let (protocol, seats, of) = (announced.protocol_version, announced.seats, announced.of);
+            let facts = ints!(height, at, protocol, seats, of);
+            return Ok((Chain, (Fail, "upgrade-required"), facts));
+        }
         let (height, behind, syncing) = (sync.height, sync.blocks, sync.syncing);
         let tip = view.api_last_block()?;
         let block = view.api_block(FIRST_BLOCK)?;

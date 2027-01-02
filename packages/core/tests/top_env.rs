@@ -55,6 +55,28 @@ fn top_says_no_processes_are_running_and_fails() {
     }
 }
 
+/// A `--token` or `--network` that can name no instance is a usage error and no empty list.
+#[test]
+fn top_refuses_a_flag_that_is_no_name() {
+    let home = scratch("top-names");
+    for (flag, what) in [("--token", "token"), ("--network", "network")] {
+        for value in ["../elsewhere", ""] {
+            for json in [&[][..], &["--json"]] {
+                let line = [&["top", flag, value][..], json].concat();
+                let out = heartwood(&home, None, &line);
+                assert_eq!(out.status.code(), Some(2), "{line:?}");
+                assert_eq!(
+                    text(&out.stderr),
+                    format!(
+                        "error: the {what} {value:?} may hold letters, digits, '-' and '_' only\n"
+                    )
+                );
+                assert!(out.stdout.is_empty(), "{line:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn env_set_then_get_list_and_paths() {
     let home = scratch("env");
@@ -165,7 +187,7 @@ fn checkpoint_show_uses_the_published_profile_under_xdg_config_home() {
     let help = run(&["checkpoint", "show", "--help"]);
     assert!(text(&help.stdout).contains("config publish"));
     let missing = run(&show);
-    assert_eq!(missing.status.code(), Some(2));
+    assert_eq!(missing.status.code(), Some(1));
     assert!(text(&missing.stderr).contains(".env"));
 
     let misplaced = run(&[

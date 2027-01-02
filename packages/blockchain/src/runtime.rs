@@ -62,7 +62,7 @@ use crate::checkpoint::{self, ProbeLink, ProbeVerdict};
 use crate::commit::ChainStore;
 use crate::commit::ChunkWriter;
 use crate::committed::{Committed, recent_blocks};
-use crate::committed::{Snapshot, snapshot_table};
+use crate::committed::{Snapshot, no_undo, snapshot_table};
 use crate::demotion::{Pairs, holds_back, side_parent};
 use crate::dropped::Dropped;
 use crate::errors::{NodeError, NodeFatal, RevertRefusal, StoreError};
@@ -70,7 +70,7 @@ use crate::events::{CommitObserver, NodeEvent, NodeListener};
 use crate::evidence_observer::Observer;
 use crate::finality_anchor;
 use crate::fork_choice::{Choice, Floor, HeldTip, Reach, ReceiptFlags, TipClaim, choose, mode_at};
-use crate::fork_round::{Asker, RoundAfter, RoundAfterError, RoundsKept};
+use crate::fork_round::{Asker, RoundAfter, RoundAfterError, RoundsKept, stored_undo};
 use crate::inbox::{Next, Own, PoolFound, PoolQuery, PoolWork, Shared};
 use crate::milestones::entry_rows;
 use crate::node::Candidates;
@@ -325,7 +325,7 @@ impl<R: ChainRules, P: BlockProcess> Apply<'_, R, P> {
             // the state before the block that opened it, so the table is made from that state.
             let params = params_at_round_start(rules.milestones(), height);
             let made = if opened_before.is_some() {
-                snapshot_table(state, rules.milestones()).ok_or_else(|| {
+                snapshot_table(state, rules.milestones(), &no_undo).ok_or_else(|| {
                     "the state does not reach the block before the opener".to_owned()
                 })
             } else {
@@ -1194,15 +1194,19 @@ impl<R: ChainRules, P: BlockProcess> Runtime<R, P> {
         tables: Vec<Snapshot>,
     ) -> Result<(), NodeFatal> {
         let database = self.store.database();
+        let milestones = self.rules.milestones();
         let mut next = self
             .committed
             .advance_taken(
                 &self.state,
-                self.rules.milestones(),
+                milestones,
                 blocks,
                 validators_changed,
                 tables,
-                &mut |at| (database.block_id_at(at)).map_err(|error| error.to_string()),
+                (
+                    &mut |at| (database.block_id_at(at)).map_err(|error| error.to_string()),
+                    &|at, round| stored_undo(database, milestones, at, round),
+                ),
             )
             .map_err(|error| NodeFatal::Store(StoreError::from(error)))?;
         next.pair_news = self.pairs.news();

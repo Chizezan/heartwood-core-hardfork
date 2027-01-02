@@ -141,12 +141,8 @@ pub fn hosted_validators(
     };
     let mut hosted = Vec::with_capacity(shown.len());
     for validator in &shown {
-        let address = Address::parse(&validator.address, hrp).map_err(|_| {
-            format!(
-                "validators.json lists {:?}, which is not an address of this network",
-                validator.address
-            )
-        })?;
+        let address = Address::parse(&validator.address, hrp)
+            .map_err(|_| config_forger::not_an_address(&validator.address).to_string())?;
         if !hosted.contains(&address) {
             hosted.push(address);
         }

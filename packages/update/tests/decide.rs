@@ -206,6 +206,38 @@ fn an_unstamped_install_needs_yes_with_the_warning() {
     );
 }
 
+/// Which release an unstamped binary is, is not known, so it cannot be installed again: `--yes`
+/// confirms and does not turn the request into an install of the newest.
+#[test]
+fn an_unstamped_binary_is_not_reinstalled_with_yes_or_without() {
+    for yes in [false, true] {
+        let request = Request {
+            yes,
+            reinstall: true,
+            ..Request::default()
+        };
+        let refused = decide(&testnet(), &Installed::Unstamped, &request);
+        let words = refused.map_err(|error| error.to_string()).unwrap_err();
+        assert!(words.contains("--reinstall"), "yes {yes}: {words}");
+        assert!(words.contains("--to TAG"), "yes {yes}: {words}");
+        assert!(!words.contains("v0.1.0-testnet.10"), "yes {yes}: {words}");
+    }
+    // The release named with `--to` is installed as before.
+    let named = decide(
+        &testnet(),
+        &Installed::Unstamped,
+        &to("v0.1.0-testnet.9", true),
+    );
+    assert_eq!(
+        named,
+        Ok(Step::Install {
+            from: None,
+            to: tag("v0.1.0-testnet.9"),
+            downgrade: false
+        })
+    );
+}
+
 #[test]
 fn a_tag_of_another_track_is_refused() {
     assert!(matches!(

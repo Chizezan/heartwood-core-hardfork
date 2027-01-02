@@ -24,7 +24,7 @@ The normalised form of `network.json` has the keys `name`, `chainId`, `hrp`, `ge
 absent), `epoch`, and `token`, `slip44` and `ports` when the file has them.
 
 **Order of refusals, both files.** The text is parsed as JSON and the top level must be an object, else
-`bad_json`. For `network.json`: the keys are then examined in the order they appear in the file, the first
+`bad_json`; a name given twice in one object is `bad_json` too, and the message holds the name. For `network.json`: the keys are then examined in the order they appear in the file, the first
 old name giving `renamed_key` (`networkByte`, `wif` and `pubKeyHash` count as old names, with the hint
 that there is no network byte) and the first other key not in the table giving `unknown_key`; then a
 missing `name`, `chainId`, `hrp` or `epoch` (in that order) gives `missing_key`; then the values are
@@ -68,7 +68,7 @@ before an unknown name inside this object.
 | `feeBasisPoints` | consensus | 0 to 10,000; 9,000 |
 | `dynamicFees.minFee` | consensus | The base rate (`fees.md`): an amount above 0 (`bad_value` for 0) |
 | `dynamicFees.witnessAllowance` | consensus | `{ "ml-dsa-65": n }`, 0 to 32,768 |
-| `dynamicFees.addonBytes` | consensus | An object over the keys `transfer`, `secondKeyRegister`, `keyRotate`, `multiSignature`, `vote`, `validatorUpdate`, `validatorRegistration`, `nameRegister`, `nameClaim`, `shareDeclare`, each 0 to 2^40 (`fees.md`, section 3.2), and the thirteen names of the asset release, `assetCreate`, `assetMetadataUpdate`, `authorityPropose`, `authorityAccept`, `authorityCancel`, `authorityRenounce`, `timeLockTransfer`, `timeLockClaim`, `htlcLock`, `htlcClaim`, `htlcRefund`, `swap` and `assetExit`, each 0 to 2^40 as well (the operations behind the thirteen names are specified by that release). A name that no entry in force sets has a surcharge of 0, whatever the operation, `transfer` included; the value 85 of `fees.md` is the one the first entry of a network file sets. A `BURN` of ROOT and a `VALIDATOR_RESIGN` have no key: their floor is 0. A `BURN` of another asset (a later release) has no key either: its surcharge is 0 and its floor is the size term alone |
+| `dynamicFees.addonBytes` | consensus | An object over the keys `transfer`, `secondKeyRegister`, `keyRotate`, `multiSignature`, `vote`, `validatorUpdate`, `validatorRegistration`, `nameRegister`, `nameClaim`, `shareDeclare`, each 0 to 2^40 (`fees.md`, section 3.2), and the thirteen names of the asset release, `assetCreate`, `assetMetadataUpdate`, `authorityPropose`, `authorityAccept`, `authorityCancel`, `authorityRenounce`, `timeLockTransfer`, `timeLockClaim`, `htlcLock`, `htlcClaim`, `htlcRefund`, `swap` and `assetExit`, each 0 to 2^40 as well (the operations behind the thirteen names are specified by that release). A name that no entry in force sets has a surcharge of 0, whatever the operation, `transfer` included; the value 85 of `fees.md` is the one the first entry of a network file sets. A `BURN` of ROOT and a `VALIDATOR_RESIGN` have no key: their floor is 0. A `BURN` of another asset, where the asset layer is in force (`assets.md` section 2), has no key either: its surcharge is 0 and its floor is the size term alone |
 | `burn.minimumAmount` | consensus | An amount |
 | `validator.revokeDelay` | consensus | Blocks that must pass after a temporary resignation before it can be revoked (`operations.md`, RS-2); an integer from 1 to 2^32 − 1; 106 |
 | `vote` | consensus | `{ "minEntries", "maxEntries", "maxBasisPointsPerValidator", "maxContentBytes" }`, each 0 to 65,535, `minEntries` at most `maxEntries` |
@@ -121,7 +121,7 @@ change counting as an altered applied entry. An entry that holds only network-sc
 **Loader bounds.** A milestone whose parameters make the fee floor overflow `u128` is refused when it
 is loaded (`amount_overflow`). The check computes, for the entry's values in force from its height,
 `( A + ⌈ L / 2 ⌉ ) × minFee`, where `A` is the largest of the `addonBytes` values in force at the
-entry (merged by name, see above), the value of `timeLockTransfer` (a later release) counted
+entry (merged by name, see above), the value of `timeLockTransfer` counted
 `timeLocks.maxEntries` times because that surcharge is paid per entry of the transfer (1 while that
 feature is off), `L` is `block.maxTransactionBytes` and no allowance is subtracted; an entry that
 sets none of `minFee`, the `addonBytes` or the block limit is checked all the same, with the values it
@@ -173,11 +173,13 @@ entries: the first entry's height must be 1 (`bad_value`) and heights must be st
 that sets `finality.roundsBySlot` to `false` after an earlier entry set it to `true` is refused
 (`rounds_by_slot_reverted`). In every file, by slot or by height, the round length is the first entry's
 `activeValidators` (1 when it sets none), so an entry that sets another value is refused
-(`active_validators_changed`; `blocks.md`: no milestone changes it); likewise the block time of a chain by slot is the first
+(`active_validators_changed`; `blocks.md`: no milestone changes it); likewise the block time is, in every file, the first
 entry's `blockTime`, so an entry that sets another value is refused (`block_time_changed`; when the first
-entry sets none, an entry that sets one is refused), because a change of the block time under rounds by
-slot is a designed activation of its own and not a milestone edit. In a file with no entry that sets the
-key to `true`, a changing `blockTime` loads as before. Then the three rules of
+entry sets none, an entry that sets one is refused). A slot number is the time divided by the block time,
+so a change moves the number of every later slot, and a longer block time takes them below the slots the
+validators have signed; a change of the block time is a designed activation of its own and not a milestone
+edit. An entry that the chain has not reached loses the key; for a chain that already has blocks from such
+an entry on, no edit helps, because a store refuses an applied entry that was changed. Then the three rules of
 `finality.fieldsFrom`, in this order. The switch goes one way: an entry that sets `finality.fieldsFrom` to
 `false` after an earlier entry set it to `true` is refused (`fields_from_reverted`). In a file whose rounds
 are by slot (some entry sets `finality.roundsBySlot` to `true`) only the first entry turns the switch on:
@@ -245,7 +247,8 @@ directory.
 
 ## Package options of `app.json`
 
-`app.json` lists, for each role profile, the packages a process starts, each with an `options` object.
+`app.json` lists, for each role profile, the packages a process starts, each with an `options` object. A name
+given twice in one object of the file is refused.
 This section describes the options of five packages, `heartwood-api`, `heartwood-indexer`, `heartwood-logger`,
 `heartwood-p2p` and `heartwood-pool` (the logger and the peer-to-peer package: the options named below). Every
 option here is node-local: **none changes what makes a block or a transaction valid**, none enters a
@@ -253,17 +256,19 @@ fingerprint, and two nodes with different values still agree on every block.
 
 The `heartwood-api` and `heartwood-indexer` packages read their options from the `options` object of
 their entry in `app.json` and from nothing else: no environment variable and no command-line flag sets one of them. The environment
-reader accepts the names `HEARTWOOD_API_HOST`, `HEARTWOOD_API_PORT`, `HEARTWOOD_API_DISABLED`,
+reader names each line of `.env` under `HEARTWOOD_API_HOST`, `HEARTWOOD_API_PORT`, `HEARTWOOD_API_DISABLED`,
 `HEARTWOOD_API_TRUST_PROXY`, `HEARTWOOD_API_RATE_LIMIT_DISABLED`,
 `HEARTWOOD_API_RATE_LIMIT_WHITELIST`, `HEARTWOOD_API_RATE_LIMIT_BLACKLIST`,
-`HEARTWOOD_API_RATE_LIMIT_USER_LIMIT` and `HEARTWOOD_API_RATE_LIMIT_USER_EXPIRES` without a
+`HEARTWOOD_API_RATE_LIMIT_USER_LIMIT` or `HEARTWOOD_API_RATE_LIMIT_USER_EXPIRES` in a
 warning, and the API package does not read any of them, so setting one changes nothing (the `.env`
 that `heartwood config publish` writes does not set them). The earlier node's names of these settings
 (`CORE_API_HOST` and the rest) stop the start with the option of this table that replaces them. A key is a dotted path inside the
 object (`server.http.port` is `{ "server": { "http": { "port": n } } }`). A whole number is a JSON
 number or text that reads as one (no fraction); a boolean is `true` or `false`, or that text in any
 case. A value of the wrong type or out of its range stops the start with the
-message `the <package> option <key> is not valid: <reason>`, naming the key. An object that the
+message `the <package> option <key> is not valid: <reason>`, naming the key. While `server.http.enabled`
+of `heartwood-api` or `heartwood-indexer` is `false`, a wrong value of another option of that package's table is a
+warning at the start with this message, and the start goes on without the server. An object that the
 table gives is checked to be an object. A key at the top of the entry that the package does not know
 is a warning at the start (`is not known and is not read`); a key inside an object that the package
 does not read is ignored without a message.
@@ -294,7 +299,7 @@ The fixed bounds of the API (the 4,194,304-byte body, the page bounds, the 40 tr
 submission) are not options; they are in `api.md`, section 1. The relay's own edge has three more
 fixed bounds: one client (an IPv4 address or an IPv6 /64 prefix) holds at most 16 connections, a
 connection lives at most 600 seconds (it is closed when it is idle between two requests after
-that), and the relay holds at most 64 MiB of request bodies in memory at once. Its per-client shares
+that; an answer that waits for its client at that time goes on for 60 seconds at the most), and the relay holds at most 64 MiB of request bodies in memory at once. Its per-client shares
 of the requests in flight, of the heavy routes and of the node's submission places are in `api.md`,
 section 1.
 
@@ -354,7 +359,7 @@ not started. The base path is `/api` and is not an option (`indexer.md`, section
 | Wait for a heavy read permit | 2 seconds | When both permits of the server are taken, a heavy read waits this long for one, holding its client's request in flight and heavy read permit, then is answered `unavailable` (503) |
 | Time budget of one read | 10 seconds | A read still running after it is stopped and answered `unavailable` (503) |
 | Request read window | 60 seconds | The clock starts on the first read that supplies bytes. A later read that supplies bytes at or after the deadline fails. Starting the response write clears the clock |
-| Connection life | 600 seconds | The connection closes when idle between requests after this age. A request being served or an open event stream keeps it busy |
+| Connection life | 600 seconds | The connection closes when idle between requests after this age. A request being served or an open event stream keeps it busy. An answer that waits for its client at this age goes on for 60 seconds at the most |
 | Buffered request bodies | 64 MiB across the listener, 8 MiB per counted client | The initial reservation is the declared `Content-Length` clamped to 1 byte through 64 KiB, or 1 byte if absent. It grows as body bytes arrive. A request over budget is answered `unavailable` (503) |
 | Large answers held | 256 MiB across the listener, 32 MiB per counted client | An answer of more than 256 KiB is counted from when it is finished until the client has taken it. One over either bound is answered `unavailable` (503); a bound of which nothing is held lets one answer of any size through |
 | Answer pace | 4,096 bytes a second, judged from 60 seconds on | The average since the answer started. The connection of a client that takes an answer more slowly is closed at the next write. An event stream is not judged |

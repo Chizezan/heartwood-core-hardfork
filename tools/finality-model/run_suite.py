@@ -94,15 +94,23 @@ def one(name):
     cmd = ["nice", "-n", "19", sys.executable, os.path.join(HERE, script[0])] + args
     if script[0] not in NO_OUT:
         cmd += ["--out", out]
+        if os.path.exists(out):              # an earlier run's record never stands for this one
+            os.remove(out)
     p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=HERE,
                        env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
     if script[0] in NO_OUT:
         open(out, "w").write(p.stdout)
         res = {"outcome": "ok" if p.returncode == 0 else "FAILED"}
     else:
-        data = json.load(open(out))
+        try:
+            data = json.load(open(out))
+        except (OSError, ValueError):        # no record, or half of one
+            data = {}
         found = data.get("violation") is not None
-        if expect == "open":     # a mutation no search here has caught; documented, not a failure
+        if "violation" not in data or p.returncode != (1 if found else 0):
+            outcome = "FAILED"               # the program did not end as one that wrote this record does
+            print(name + ": " + p.stdout[-2000:], file=sys.stderr, flush=True)
+        elif expect == "open":     # a mutation no search here has caught; documented, not a failure
             outcome = "caught" if found else "not caught within the bounds (documented)"
         else:
             outcome = "ok" if (found == (expect == "violation")) else "UNEXPECTED"

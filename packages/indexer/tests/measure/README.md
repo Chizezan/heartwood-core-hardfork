@@ -11,7 +11,8 @@ reliability figures and the record of the vote library's snapshot).
 - Line 1 `{"meta": ...}`: the chain's name, what it shows, its seats and block time, the number of blocks, the tip, a
   digest of the blocks (SHA-256 of one line `height time producer payout` per block, heights 2 and up), the validators
   (label to name) and the validators the figures are reported for.
-- Line 2 `{"script": ...}`: the script. Keys: `seats`, `block_time`, `donations` (optional, `[address hex, basis
+- Line 2 `{"script": ...}`: the script. Keys: `seats`, `block_time`, `rounds_by_slot` (optional: the chain counts its
+  rounds by slot, `finality.roundsBySlot` from height 1), `donations` (optional, `[address hex, basis
   points]`), `accounts` (genesis balances by label; the rest of the supply is held by `treasury`), `events`, `down`,
   `end`, `asof`.
 - Each further line `{"asof": {"time", "height", "time_seconds", "validators": {label: figures}}}`.

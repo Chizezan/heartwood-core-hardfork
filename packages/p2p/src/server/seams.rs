@@ -4,7 +4,8 @@
 //! own task reads its socket's close through [`SocketClosed`].
 
 use std::net::IpAddr;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use futures_util::future::BoxFuture;
 use heartwood_p2p_wire::RouteId;
@@ -16,6 +17,52 @@ use crate::scoring::Crossed;
 /// A socket's session, numbered by the server from 1 in the order the sockets opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionId(pub u64);
+
+/// What the pool did with a request that asked it for work: a request the pool has no part in (the
+/// other routes, and `countOnly`) has none of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolAnswer {
+    /// The pool did the work.
+    Served,
+    /// The pool had no room for a post: the answer names no accepted transaction.
+    BusyPost,
+    /// The pool had no room for a request: the answer lists no transaction.
+    BusyRequest,
+}
+
+/// Where a handler notes the [`PoolAnswer`] of its request, for the session that counts them.
+#[derive(Debug, Clone, Default)]
+pub struct PoolNote(Arc<AtomicU8>);
+
+impl PoolNote {
+    /// Note what the pool did.
+    pub fn set(&self, answer: PoolAnswer) {
+        let code = match answer {
+            PoolAnswer::Served => 1,
+            PoolAnswer::BusyPost => 2,
+            PoolAnswer::BusyRequest => 3,
+        };
+        self.0.store(code, Ordering::Relaxed);
+    }
+
+    /// What was noted, if anything was.
+    pub fn get(&self) -> Option<PoolAnswer> {
+        match self.0.load(Ordering::Relaxed) {
+            1 => Some(PoolAnswer::Served),
+            2 => Some(PoolAnswer::BusyPost),
+            3 => Some(PoolAnswer::BusyRequest),
+            _ => None,
+        }
+    }
+}
+
+impl PartialEq for PoolNote {
+    fn eq(&self, other: &PoolNote) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl Eq for PoolNote {}
 
 /// A request that passed the plugins before the handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +78,8 @@ pub struct ServerRequest {
     pub from_forger: bool,
     /// The id of the node key the caller's TLS handshake verified; none for a `ws://` socket.
     pub node_id: Option<[u8; 32]>,
+    /// Where the pool routes note what the pool did.
+    pub pool: PoolNote,
 }
 
 /// A refused request: the status code and the message the reference's server answers. A code

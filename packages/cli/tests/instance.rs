@@ -6,7 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use heartwood_cli::InstanceError;
-use heartwood_cli::instance::{CRYPTO_FILES, InstanceFlags, config_paths, resolve};
+use heartwood_cli::instance::{CRYPTO_FILES, InstanceFlags, config_paths, resolve, token_option};
+use heartwood_cli::process::RunningForger;
 use heartwood_cli::seams::Role;
 
 /// A fresh directory for one test, under the target's temporary directory.
@@ -163,6 +164,83 @@ fn config_json_is_found_where_the_reference_looks_for_it() {
     }
 }
 
+/// The token named for the user stays the default when only `--network` is given: `config.json` of
+/// the network wins over it when it names a token itself, and a flag over both.
+#[test]
+fn the_default_token_of_config_json_holds_with_the_network_flag_too() {
+    let home = scratch("token-with-network");
+    let own = home.join(".config/heartwood");
+    write_config(&own, r#"{"token": "second", "network": "testnet"}"#);
+    let elsewhere = home.join("elsewhere");
+    write_config(&elsewhere, r#"{"token": "moved"}"#);
+    let set = env(&[("HEARTWOOD_PATH_CONFIG", elsewhere.to_str().unwrap())]);
+    let none = env(&[]);
+    let named = |env: &dyn Fn(&str) -> Option<String>, token, network| {
+        let found = resolve(Role::Relay, &flags(token, network), env, &home, &home);
+        found.map(|instance| instance.name())
+    };
+    let name = |text: &str| Ok::<_, InstanceError>(format!("{text}-relay"));
+    assert_eq!(named(&none, None, None), name("second-testnet"));
+    assert_eq!(named(&none, None, Some("devnet")), name("second-devnet"));
+    // The network's own file, without a token and then with one.
+    write_config(&own.join("devnet"), r#"{"network": "other"}"#);
+    assert_eq!(named(&none, None, Some("devnet")), name("second-devnet"));
+    write_config(&own.join("devnet"), r#"{"token": "named"}"#);
+    assert_eq!(named(&none, None, Some("devnet")), name("named-devnet"));
+    // The flags win, and a token given leads to no file but its own.
+    let both = named(&none, Some("heartwood"), Some("devnet"));
+    assert_eq!(both, name("heartwood-devnet"));
+    let refused = named(&none, Some("heartwood"), None);
+    assert_eq!(refused, name("heartwood-testnet"));
+    write_config(&home.join(".config/mine"), r#"{"network": "devnet"}"#);
+    assert_eq!(named(&none, Some("mine"), None), name("mine-devnet"));
+    // The directory of HEARTWOOD_PATH_CONFIG comes first, with the flag as without it.
+    assert_eq!(named(&set, None, Some("devnet")), name("moved-devnet"));
+    // A broken file is refused, and not passed over for another instance.
+    write_config(&own, "{ not json");
+    let refused = named(&none, None, Some("testnet"));
+    assert!(
+        matches!(&refused, Err(InstanceError::Config { path, .. }) if *path == own.join("config.json")),
+        "{refused:?}"
+    );
+}
+
+/// A command that a message prints for an instance reaches that instance, also the one of the token
+/// `heartwood` where `config.json` names another.
+#[test]
+fn a_printed_command_names_the_token_whatever_config_json_says() {
+    let home = scratch("printed-command");
+    let env = env(&[]);
+    write_config(&home.join(".config/heartwood"), r#"{"token": "second"}"#);
+    for token in ["heartwood", "second"] {
+        let given = flags(Some(token), Some("devnet"));
+        let forger = resolve(Role::Forger, &given, &env, &home, &home).unwrap();
+        let option = format!(" --token {token}");
+        assert_eq!(token_option(token), option);
+        assert_eq!(
+            RunningForger::stop_command(&forger),
+            format!("heartwood forger stop --network devnet{option}")
+        );
+    }
+}
+
+/// The same for a token or a network that begins with a dash, which a flag takes only after `=`.
+#[test]
+fn a_printed_command_gives_a_name_that_begins_with_a_dash_after_an_equals_sign() {
+    let home = scratch("printed-dash");
+    let given = flags(Some("-acme"), Some("-net"));
+    let forger = resolve(Role::Forger, &given, &env(&[]), &home, &home).unwrap();
+    assert_eq!(token_option("-acme"), " --token=-acme");
+    assert_eq!(
+        RunningForger::stop_command(&forger),
+        "heartwood forger stop --network=-net --token=-acme"
+    );
+    assert_eq!(
+        heartwood_cli::update_run::forger_start_command(&forger, None, None),
+        "heartwood forger start --token=-acme --network=-net"
+    );
+}
+
 /// The refusal of a missing network names the `config.json` that was read, the first that exists,
 /// and the last place looked at only when none does.
 #[test]
@@ -261,6 +339,57 @@ fn a_config_json_that_is_not_valid_is_refused() {
     assert_eq!(accepted.name(), "heartwood-devnet-relay");
 }
 
+/// A parser keeps the last of two values: every command without `--network` would act on another
+/// network than the one a person who reads the file from the top sees.
+#[test]
+fn a_config_json_that_gives_a_name_twice_is_refused_with_the_name() {
+    let home = scratch("twice");
+    let config = home.join("config");
+    let config_dir = config.to_str().unwrap().to_owned();
+    let env = env(&[("HEARTWOOD_PATH_CONFIG", &config_dir)]);
+    write_config(&config, r#"{"network": "testnet", "network": "devnet"}"#);
+    let refused = resolve(Role::Relay, &flags(None, None), &env, &home, &home).unwrap_err();
+    assert!(
+        matches!(&refused, InstanceError::Config { path, .. } if *path == config.join("config.json")),
+        "{refused:?}"
+    );
+    let said = r#"the name "network" is given twice in one object"#;
+    assert!(refused.to_string().contains(said), "{refused}");
+}
+
+/// Both flags answer all that `config.json` is read for, so a broken one keeps no command from its
+/// instance. With one flag or none it is still refused, with its path.
+#[test]
+fn a_broken_config_json_is_not_in_the_way_of_a_command_that_names_token_and_network() {
+    let home = scratch("invalid-both-flags");
+    let env = env(&[]);
+    let own = home.join(".config/node1/devnet");
+    let wide = home.join(".config/node1");
+    let default = home.join(".config/heartwood");
+    for dir in [&own, &wide, &default] {
+        write_config(dir, "{\"token\": ");
+    }
+    let both = flags(Some("node1"), Some("devnet"));
+    let named = resolve(Role::Relay, &both, &env, &home, &home).unwrap();
+    assert_eq!(named.name(), "node1-devnet-relay");
+    assert_eq!(named.paths.config, own);
+    write_config(&default.join("devnet"), "[]");
+    for (flags, dir) in [
+        (flags(Some("node1"), None), wide),
+        (flags(None, Some("devnet")), default.join("devnet")),
+        (flags(None, None), default),
+    ] {
+        let refused = resolve(Role::Relay, &flags, &env, &home, &home);
+        assert!(
+            matches!(&refused, Err(InstanceError::Config { path, .. }) if *path == dir.join("config.json")),
+            "{flags:?}: {refused:?}"
+        );
+    }
+    // The flags themselves are checked as before.
+    let bad = flags(Some("../node1"), Some("devnet"));
+    assert!(resolve(Role::Relay, &bad, &env, &home, &home).is_err());
+}
+
 #[test]
 fn names_that_cannot_be_part_of_a_file_name_are_refused() {
     let home = scratch("names");
@@ -293,6 +422,34 @@ fn names_that_cannot_be_part_of_a_file_name_are_refused() {
         &cwd,
     );
     assert_eq!(fine.unwrap().name(), "Node_1-a-dev-net_2-relay");
+}
+
+/// A flag is judged before any path is made of it: the `config.json` its text would lead to is
+/// not opened, whatever is there.
+#[test]
+fn a_flag_that_is_no_name_is_refused_before_a_config_json_is_read() {
+    let home = scratch("names-first");
+    let env = env(&[]);
+    write_config(&home.join("outside"), "{ not json");
+    write_config(&home.join(".config/heartwood"), "{ not json");
+    for (flags, what, value) in [
+        (flags(Some("../outside"), None), "token", "../outside"),
+        (flags(Some(""), None), "token", ""),
+        (
+            flags(None, Some("../../outside")),
+            "network",
+            "../../outside",
+        ),
+        (flags(None, Some("")), "network", ""),
+    ] {
+        let refused = resolve(Role::Relay, &flags, &env, &home, &home);
+        let value = value.to_owned();
+        assert_eq!(
+            refused,
+            Err(InstanceError::InvalidName { what, value }),
+            "{flags:?}"
+        );
+    }
 }
 
 /// One test per old directory variable: the start is refused with the new name.

@@ -10,6 +10,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Subcommand, ValueEnum};
 use heartwood_cli::key::{self, Cost, KeyError, KeyKind, PassphraseFrom};
+use heartwood_cli::{doneln, errln, outln};
 
 /// A `key` command.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -136,11 +137,15 @@ pub fn run(command: KeyCommand) -> ExitCode {
     // Before any passphrase or seed is read: no core dump, no read of the process's memory by
     // another process of the same user. Best effort.
     key::harden_process();
-    let outcome = act(command).map(|report| println!("{report}"));
+    let answers = matches!(command, KeyCommand::Inspect(_));
+    let outcome = act(command).map(|report| match answers {
+        true => outln!("{report}"),
+        false => doneln!("{report}"),
+    });
     // Said once, after the work and whatever its result: the command went on with the secret in
     // unlocked memory, overwritten when dropped.
     if let Some(note) = key::secret_memory_note() {
-        eprintln!(
+        errln!(
             "warning: a passphrase or key was held in memory with less protection than asked for ({note})"
         );
     }

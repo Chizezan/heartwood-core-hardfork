@@ -448,11 +448,12 @@ pub const POST_BATCH: usize = 40;
 
 /// The entries of `whitelist` or `blacklist` (`key`) in the text a peer's address is compared in:
 /// an address in any spelling as the address rules write it (an IPv4-mapped address as IPv4, an
-/// IPv6 address in lower case with its zeros run as `::`), and a glob the kernel can match in
-/// lower case. Any other entry (a CIDR block, a range, a name) would match no peer, and is refused.
-/// An IPv6 glob in a form no address is written in ([`unwritten_ipv6`]) is kept, matches no peer
-/// and is named in `warnings`: a node that ran with one before 0.2.3 still starts, and a whitelist
-/// that holds nothing else must not become empty, which lets every peer in.
+/// IPv6 address in lower case with its zeros run as `::` and with no brackets), and a glob the
+/// kernel can match in lower case. Any other entry (a CIDR block, a range, a name) would match no
+/// peer, and is refused. An IPv6 glob in a form no address is written in ([`unwritten_ipv6`]) and
+/// the glob of a name ([`named_host`]) are kept, match no peer and are named in `warnings`: a node
+/// that ran with one before 0.2.3 still starts, and a whitelist that holds nothing else must not
+/// become empty, which lets every peer in.
 fn address_globs(
     key: &str,
     entries: Vec<String>,
@@ -460,7 +461,11 @@ fn address_globs(
 ) -> Result<Vec<String>, OptionsError> {
     let read = |entry: String| {
         let trimmed = entry.trim();
-        let address = trimmed
+        let bare = trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(trimmed);
+        let address = bare
             .parse::<IpAddr>()
             .ok()
             .map(|address| address.to_string());
@@ -472,7 +477,7 @@ fn address_globs(
         if is_glob && heartwood_kernel::ip::is_supported_entry(&glob) {
             // The entry and the form stand in the first 160 characters, which the doctor shows,
             // and the form is no IPv6 address, which it would mask.
-            if let Some(form) = unwritten_ipv6(&glob) {
+            if let Some(form) = named_host(&glob).or_else(|| unwritten_ipv6(&glob)) {
                 warnings.push(format!(
                     "the heartwood-p2p option {key}: entry {entry:?} matches no peer: write {form}"
                 ));
@@ -486,6 +491,15 @@ fn address_globs(
         Err(invalid(key, &why))
     };
     entries.into_iter().map(read).collect()
+}
+
+/// The form to write when the glob `glob` (lower case) holds a letter no address has, as the glob
+/// of a host's name does, or `None` when it may match an address: a negated glob matches every
+/// other text, and one with a class or a zone is left alone.
+fn named_host(glob: &str) -> Option<&'static str> {
+    let open = glob.starts_with('!') || glob.contains(['[', '%']);
+    let named = glob.bytes().any(|b| matches!(b, b'g'..=b'z'));
+    (named && !open).then_some("an address, or a glob of one such as \"203.0.113.*\"")
 }
 
 /// How the groups of an IPv6 address are written in the text a peer's address is compared in.
@@ -909,6 +923,9 @@ mod tests {
                 ("::ffff:203.0.113.7", "203.0.113.7"),
                 ("2001:DB8::7", "2001:db8::7"),
                 ("2001:db8:0:0:0:0:0:7", "2001:db8::7"),
+                ("[2001:DB8::7]", "2001:db8::7"),
+                (" [2001:db8:0::7] ", "2001:db8::7"),
+                ("[::ffff:203.0.113.7]", "203.0.113.7"),
                 ("203.0.113.*", "203.0.113.*"),
                 ("2001:DB8::*", "2001:db8::*"),
             ] {
@@ -937,6 +954,8 @@ mod tests {
                 "2001:db8::1:0:*",
                 "fe80::*",
                 "::ffff:*",
+                "!*.example.com",
+                "[2]001:db8::*",
             ] {
                 assert_eq!(read(key, entry).unwrap(), [entry], "{key} {entry:?}");
                 let options = P2pOptions::from_json(&json!({ key: [entry] })).unwrap();
@@ -953,6 +972,8 @@ mod tests {
                 ("*:0DB8:*", "without leading zeros"),
                 ("::ffff:203.0.113.*", mapped),
                 ("2001:db8::203.0.113.*", mapped),
+                ("*.example.com", "an address"),
+                (".example", "an address"),
             ] {
                 // The entry stays, so a list that holds nothing else is neither empty nor `*`.
                 let kept = [entry.to_ascii_lowercase()];

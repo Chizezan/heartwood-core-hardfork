@@ -170,3 +170,18 @@ async fn before_the_lift_a_block_signed_by_the_replaced_key_rebuilds_the_record_
     a_block_signed_by_the_replaced_key_rebuilds_the_record_from_it(false, "rw-replaced-before")
         .await;
 }
+
+/// The warning before a rebuilt record names every case the record does not cover: the last block
+/// is the word of one relay.
+#[test]
+fn the_risk_text_says_that_the_block_is_read_from_one_relay() {
+    let risk = heartwood_forger::first_start::RISK;
+    for phrase in [
+        "the chain never received",
+        "a relay that is behind or dishonest shows an older block",
+        "compare the height with a second relay first",
+        "no other forger holds its key",
+    ] {
+        assert!(risk.contains(phrase), "{phrase}");
+    }
+}

@@ -38,6 +38,10 @@ const SOURCES: &[(&str, &str)] = &[
         include_str!("../../../packages/core/src/app/relay.rs"),
     ),
     (
+        "packages/core/src/app/services.rs",
+        include_str!("../../../packages/core/src/app/services.rs"),
+    ),
+    (
         "packages/core/src/config.rs",
         include_str!("../../../packages/core/src/config.rs"),
     ),
@@ -574,6 +578,10 @@ const FORGER_NOT_READ: &[&str] = &[
     "does not allow forging now",
     // The same relay passed over at the slot check, told once for each run.
     "is passed over: its network state does not allow forging",
+    // A relay whose answers used up an own slot: the line names the relay and what follows.
+    "answers too slowly",
+    // An own slot without a block: slots.* read the chain itself, and the line says why for a person.
+    "ends without a block",
     "showed its latest block at height",
     // A validator without a seat may be resigned or ranked below the seats: slots.status reads
     // which from the relay's /validator.
@@ -1005,17 +1013,17 @@ const CALLS: &[(&str, &str, Class)] = &[
     (
         "forger/src/attestation.rs",
         "Attestation: {failure}",
-        Class::Untyped,
+        Class::Carrier("AttestationCallFailed"),
     ),
     (
         "forger/src/client.rs",
         "The relay at {address} could not be linked: {failure} :bangbang:",
-        Class::Untyped,
+        Class::Carrier("RelayNotLinked"),
     ),
     (
         "forger/src/client.rs",
         "The relay at {address} was not linked: {failure} :bangbang:",
-        Class::Untyped,
+        Class::Carrier("RelayNotLinked"),
     ),
     (
         "forger/src/first_start.rs",
@@ -1040,6 +1048,11 @@ const CALLS: &[(&str, &str, Class)] = &[
     (
         "forger/src/forger_service.rs",
         "Forging failed: {failure}",
+        Class::Untyped,
+    ),
+    (
+        "forger/src/forger_service.rs",
+        "Slot {slot} of validator {name} ends without a block: {why}",
         Class::Untyped,
     ),
     (
@@ -1149,6 +1162,11 @@ const CALLS: &[(&str, &str, Class)] = &[
         "p2p/src/monitor.rs",
         "Giving up on trying to download blocks {key}: {why} :bangbang:",
         Class::Carrier("DownloadFailed"),
+    ),
+    (
+        "p2p/src/processor.rs",
+        "The seed {} did not become a peer: {why} :bangbang:",
+        Class::Untyped,
     ),
     (
         "p2p/src/server/wire.rs",

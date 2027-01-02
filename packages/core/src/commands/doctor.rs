@@ -15,7 +15,7 @@
 //! fail). `--show-addresses` changes the text only: the JSON report always redacts addresses.
 
 use std::ffi::OsString;
-use std::io::{IsTerminal, Write};
+use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -23,12 +23,12 @@ use std::time::Duration;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use heartwood_cli::doctor::redact::Redactor;
 use heartwood_cli::doctor::registry::{CheckId, ENTRIES};
-use heartwood_cli::doctor::report::{FailOn, HostIdentity, Status, exit_code};
+use heartwood_cli::doctor::report::{FailOn, HostIdentity, Id, IdKind, Status, exit_code};
 use heartwood_cli::doctor::{
     DoctorOptions, DoctorProfile, DoctorScope, HostWorld, MAX_WINDOW, MIN_WINDOW, Redaction,
     RoleSelection, docs, mcp, render,
 };
-use heartwood_cli::instance::InstanceFlags;
+use heartwood_cli::instance::{DEFAULT_TOKEN, InstanceFlags, config_paths, read_config};
 use heartwood_cli::{InstanceError, Role};
 use serde_json::json;
 
@@ -129,7 +129,7 @@ pub struct RunFlags {
     #[arg(long, value_parser = window, default_value = "60m")]
     pub window: Duration,
     /// A validator of ours (repeatable).
-    #[arg(long = "validator", value_name = "VALIDATOR")]
+    #[arg(long = "validator", value_name = "VALIDATOR", value_parser = validator)]
     pub validators: Vec<String>,
     /// Print the JSON report.
     #[arg(long)]
@@ -175,6 +175,17 @@ fn check_id(text: &str) -> Result<CheckId, String> {
         .ok_or_else(|| format!("{text:?} is not a check: see heartwood doctor checks"))
 }
 
+/// A validator's address, in capital letters too, as the forger logs it, or its registered name.
+fn validator(text: &str) -> Result<String, String> {
+    let small = text.to_ascii_lowercase();
+    let capitals = small.to_ascii_uppercase() == text;
+    match Id::new(IdKind::Address, &small) {
+        Some(_) if capitals || small == text => Ok(small),
+        _ if Id::new(IdKind::ValidatorName, text).is_some() => Ok(small),
+        _ => Err(format!("{text:?} is no validator's address or name")),
+    }
+}
+
 /// A window such as `90m` or `2h`, from 5 minutes to 24 hours.
 fn window(text: &str) -> Result<Duration, String> {
     let invalid = || format!("{text:?} is not a window from 5m to 24h, such as 60m or 2h");
@@ -212,7 +223,7 @@ pub fn run(line: DoctorLine) -> ExitCode {
     let doctor = match parse(&line.args) {
         Ok(doctor) => doctor,
         Err(error) => {
-            let _ = error.print();
+            heartwood_cli::output::keep(error.print());
             let code = if error.use_stderr() { CANNOT_RUN } else { 0 };
             return ExitCode::from(code);
         }
@@ -228,7 +239,7 @@ pub fn run(line: DoctorLine) -> ExitCode {
 /// Write `text` to standard output; a closed output (a pipe whose reader left) is not an error of
 /// the doctor's.
 fn out(text: &str) {
-    let _ = std::io::stdout().lock().write_all(text.as_bytes());
+    heartwood_cli::out!("{text}");
 }
 
 /// The message of `error` on standard error, and exit code 3.
@@ -246,6 +257,10 @@ fn scope(flags: &InstanceFlags) -> Result<DoctorScope, String> {
     let home = PathBuf::from(home.ok_or("HOME is not set")?);
     let cwd = std::env::current_dir().unwrap_or_default();
     let instance = heartwood_cli::instance::resolve(Role::Relay, flags, &env, &home, &cwd);
+    // With both flags `resolve` does not read config.json; the doctor names a broken one all the same.
+    let token = flags.token.as_deref().unwrap_or(DEFAULT_TOKEN);
+    let files = config_paths(token, flags.network.as_deref(), &env, &home, &cwd);
+    let instance = instance.and_then(|instance| read_config(&files).map(|_| instance));
     let identity = HostIdentity {
         home: Some(home),
         user: env("USER"),
@@ -365,7 +380,8 @@ fn serve(flags: &InstanceFlags) -> ExitCode {
     let world = HostWorld::new(&scope, &node);
     let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
     match mcp::serve(input, output, &world, &scope) {
-        Ok(()) => ExitCode::SUCCESS,
+        // A client that no longer reads has ended the session, as one that ends the input.
+        Ok(()) | Err(mcp::McpError::Io(ErrorKind::BrokenPipe)) => ExitCode::SUCCESS,
         Err(error) => cannot_run(error),
     }
 }
@@ -444,6 +460,47 @@ mod tests {
                     "{text}: {shown}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_validator_that_is_neither_an_address_nor_a_name_is_refused() {
+        let address = "tice1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sfws6vj";
+        let mistyped = address.replace("vj", "vq");
+        let short = address.trim_end_matches('j');
+        let mixed = address.replace("tice", "Tice");
+        let parsed = |text: &str| {
+            let words = ["--json", "--validator", text].map(OsString::from);
+            parse(&words).map(|doctor| doctor.run.validators)
+        };
+        for bad in [
+            &mistyped,
+            short,
+            &mixed,
+            "Alice",
+            "ALICE",
+            "a name",
+            "_alice",
+            "1234",
+            "a-name-of-more-than-20-letters",
+            "",
+        ] {
+            let error = parsed(bad).unwrap_err();
+            // Standard error, which `run` turns into the exit code of a doctor that did not run.
+            assert!(error.use_stderr(), "{bad}");
+            let shown = error.to_string();
+            let reason = "is no validator's address or name";
+            assert!(shown.contains(reason), "{bad}: {shown}");
+        }
+        // An address counts in capital letters too, as the lower-case text the forger logs.
+        let capitals = address.to_uppercase();
+        for (good, read) in [
+            (address, address),
+            (&capitals, address),
+            ("alice", "alice"),
+            ("genesis_9", "genesis_9"),
+        ] {
+            assert_eq!(parsed(good).unwrap(), [read]);
         }
     }
 

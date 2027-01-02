@@ -813,6 +813,115 @@ fn snapshot_and_reliability_count_actual_seats_through_a_delayed_change() {
     }
 }
 
+/// The seconds of a day, the shortest interval of reward-sharing terms.
+const DAY: u32 = 86_400;
+
+/// What the index of a chain answers of the validator `sharer`, which shares 80 % of its rewards
+/// each day and has two voters: it takes part in the first rounds of days 2 and 3, and when
+/// `resigns` says so it resigns for a time on the day before and keeps its seat.
+struct Shared {
+    /// The interval of day 2 as `/validator/sharing` shows it for the first voter.
+    interval: Value,
+    funding: Value,
+    snapshot: Value,
+    rounds: Value,
+}
+
+fn shared(name: &str, resigns: bool) -> Shared {
+    // Only a round whose number is a multiple of 1,000 checks the election: none that has a block
+    // here, so the seats stay as they are.
+    let net = Net::with_milestones(4, lifted::OTHERS, lifted::milestones_enforced(1_000));
+    let mut chain = Lifted::new(&net);
+    let sharer = &net.validators[3].account;
+    let mut node = net.genesis_state();
+    let mut indexer = Indexer::new(&net, name);
+    let named = |state: &State| {
+        let record = state.ledger().validators().get(&sharer.address);
+        record.expect("a validator").name.as_str().to_owned()
+    };
+    let register = chain.register(0, "extraseat");
+    let day = |day: u32| day * DAY / lifted::BLOCK_TIME;
+    let slots = (1..=2 * SEATS)
+        .chain(day(1)..day(1) + 2 * SEATS)
+        .chain(day(2)..day(2) + 6 * SEATS)
+        .chain(day(3)..day(3) + SEATS);
+    for slot in slots {
+        let mut txs = Vec::new();
+        if slot == 1 {
+            txs.push(register.clone());
+            txs.push(chain.vote(1, &named(&chain.state)));
+            txs.push(chain.vote(2, &named(&chain.state)));
+            txs.push(net.signed(&chain.state, sharer, &|b| {
+                b.share_declare(8_000, 1, net.others[3].address)
+                    .expect("terms")
+            }));
+        }
+        if slot == day(1) + 1 && resigns {
+            txs.push(chain.resign(&sharer.address, ResignKind::Temporary));
+        }
+        let bytes = chain.accept(slot, &txs);
+        let block = net.process(&mut node, bytes.clone(), LATE).expect("valid");
+        indexer.observer.applied(&node, &bytes, &block.applied);
+        indexer.healthy();
+        assert!(node.round().seated().contains(&sharer.address), "{slot}");
+    }
+    let hrp = heartwood_primitives::Hrp::Tice;
+    let who = json!({ "address": sharer.address.to_text(hrp) });
+    let sharing = indexer.ask(
+        "/validator/sharing",
+        &json!({ "validator_identifier": who, "voter": net.others[1].address.to_text(hrp) }),
+    );
+    let interval = (sharing["intervals"].as_array().expect("intervals").iter())
+        .find(|interval| interval["start_seconds"] == 2 * DAY)
+        .expect("the interval of day 2")
+        .clone();
+    let of = |path: &str| indexer.ask(path, &json!({ "validator_identifier": who }));
+    let page = indexer.ask("/validator/snapshot", &json!({}));
+    let snapshot = (page["validators"].as_array().expect("a page").iter())
+        .find(|row| row["address"] == who["address"])
+        .expect("registered")
+        .clone();
+    Shared {
+        interval,
+        funding: of("/validator/funding")["funding"].clone(),
+        snapshot,
+        rounds: of("/validator/rounds")["rounds"].clone(),
+    }
+}
+
+fn units(value: &Value) -> u128 {
+    value.as_str().expect("an amount").parse().expect("units")
+}
+
+#[test]
+fn the_voters_of_a_resigned_validator_are_owed_their_share_while_it_holds_its_seat() {
+    let (active, resigned) = (shared("shares", false), shared("shares-resigned", true));
+    // The validator earned the same in both chains, and its two voters are owed all of it.
+    for shared in [&active, &resigned] {
+        let interval = &shared.interval;
+        assert!(units(&interval["owed"]) > 0, "{interval}");
+        let missing = units(&interval["owed"]) - units(&interval["expected"]);
+        assert!(missing < 2, "{interval}");
+        let of_voter = units(&interval["voter"]["expected"]);
+        assert!(
+            0 < of_voter && of_voter < units(&interval["owed"]),
+            "{interval}"
+        );
+    }
+    assert_eq!(resigned.interval["snapshots"], active.interval["snapshots"]);
+    // The ranking stays the one of the active validators: the resigned one has no row of a later
+    // round, no rank and no weight there.
+    assert_eq!(resigned.snapshot["status"], "resigned_temporary");
+    assert_eq!(resigned.snapshot["seated"], true);
+    assert!(resigned.snapshot.get("rank").is_none());
+    assert_eq!(resigned.snapshot["vote_weight"], "0");
+    assert_eq!(resigned.snapshot["voters"], 0);
+    assert_eq!(resigned.funding["vote_weight"], "0");
+    assert_ne!(active.funding["vote_weight"], "0");
+    let rows = |shared: &Shared| shared.rounds.as_array().expect("rounds").len();
+    assert!(rows(&resigned) < rows(&active));
+}
+
 #[test]
 fn the_follower_reverts_and_replays_an_automatic_resignation_without_a_transaction() {
     let entry = heartwood_crypto::managers::config::election_milestone(3);

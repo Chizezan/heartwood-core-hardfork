@@ -398,7 +398,7 @@ consensus rule.
 A node does not hold such a block without limit: a block whose slot starts more than 120 seconds after the
 node's own clock is dropped, not held, so that a peer cannot keep a node waiting on a block that is far ahead;
 the node fetches the block again when its slot is near. The 120 seconds are a node-local setting and not a
-consensus rule. After such a drop the node waits before it asks for that height again: 1 second, then 2, 4 and 8 seconds for each further drop at the same tip, never more than four block times, and it blames no peer for it. PROVISIONAL (held-ahead-bound): the figure is a first choice, not a measurement.
+consensus rule. After such a drop the node waits before it asks for that height again: 1 second, then 2, 4 and 8 seconds for each further drop at the same tip, never more than four block times, and it blames no peer for it. A branch of another tip that holds a block the node cannot judge yet is fetched again by the rule of `../finality.md` section 7 (Candidates). PROVISIONAL (held-ahead-bound): the figure is a first choice, not a measurement.
 
 **Decoding refusals** of a block (row 0), before any rule: `header_version_unlisted`, `truncated`,
 `trailing_bytes`, `reserved_field_nonzero`, `bad_scheme`, `bad_signature_length`, `bad_block_witness`, and the stage 1

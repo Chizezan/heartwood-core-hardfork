@@ -1,5 +1,5 @@
 //! `config publish`: an instance's configuration files from the built-in template (for any network
-//! name; an existing directory refused without `--force`), and the writer of the key files that
+//! name; refused without `--force` where one of them is), and the writer of the key files that
 //! the other configuration commands share (0600, four-space indentation and a final newline,
 //! through a synced temporary file and a rename).
 //!
@@ -14,6 +14,7 @@ use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use heartwood_crypto::utils::js;
 use nix::fcntl::OFlag;
@@ -21,6 +22,7 @@ use serde_json::json;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use crate::config_forger::{Lock, lock_within};
 use crate::seams::Instance;
 
 /// The template's files and their modes. The `.env` and `app.json` are the template with their
@@ -83,7 +85,7 @@ impl fmt::Display for Published {
 /// A configuration command failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ConfigError {
-    /// The configuration directory holds files and `--force` was not given.
+    /// The configuration directory holds a file that `publish` writes and `--force` was not given.
     #[error("Please use the --force flag if you wish to overwrite the existing configuration")]
     Exists {
         /// The directory.
@@ -106,6 +108,12 @@ pub enum ConfigError {
     /// The code for this command is written by a later group of the milestone.
     #[error("not yet built: {0}")]
     NotYetBuilt(&'static str),
+}
+
+/// The lock of the `.env` in the configuration directory `dir`, which `env set` holds from its read
+/// to its rename and `publish --force` while it writes: a command waits for the other for some seconds.
+pub(crate) fn lock_env(dir: &Path) -> Result<Lock, ConfigError> {
+    lock_within(&dir.join(".env"), Duration::from_secs(5))
 }
 
 /// `error` as a failure of the file at `path`.
@@ -171,11 +179,11 @@ pub fn can_write_in(dir: &Path) -> bool {
     access(dir, AccessFlags::W_OK | AccessFlags::X_OK).is_ok()
 }
 
-/// Write `instance`'s configuration files from the template; with `force`, over an existing
-/// directory's.
+/// Write `instance`'s configuration files from the template, beside the keys and crypto files that
+/// are there; with `force`, over an existing directory's.
 pub fn publish(instance: &Instance, force: bool) -> Result<Published, ConfigError> {
     let dir = &instance.paths.config;
-    if !force && fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()) {
+    if !force && heartwood_kernel::config::env::published(dir) {
         return Err(ConfigError::Exists { dir: dir.clone() });
     }
     fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
@@ -190,6 +198,17 @@ pub fn publish(instance: &Instance, force: bool) -> Result<Published, ConfigErro
             _ => (name, text, mode),
         })
         .chain([("config.json", config.as_str(), 0o644)]);
+    // Every place is looked at before the first is written, so that a refusal changes none.
+    for name in heartwood_kernel::config::env::PUBLISHED {
+        let place = dir.join(name);
+        match fs::symlink_metadata(&place) {
+            Ok(meta) if meta.is_symlink() => return Err(io(&place, "is a symbolic link")),
+            Ok(meta) if !meta.is_file() => return Err(io(&place, "is not a regular file")),
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(io(&place, error)),
+            _ => {}
+        }
+    }
+    let _lock = force.then(|| lock_env(dir)).transpose()?;
     let mut written = Vec::new();
     for (name, text, mode) in files {
         write_atomic(&dir.join(name), text.as_bytes(), mode)?;
@@ -240,6 +259,68 @@ fn read_text(file: File) -> std::io::Result<Zeroizing<String>> {
     match u64::try_from(text.len()) {
         Ok(len) if len <= KEY_FILE_LIMIT => Ok(text),
         _ => Err(std::io::Error::other("too large")),
+    }
+}
+
+/// Refuse `file`, a key file a command is told to use, when it is one of the files that the
+/// configuration commands write in `config_dir`: a command would put its own text over the key.
+/// The files are compared (device and inode, a link followed), so that a link or a second name of
+/// one is refused too, and in that directory the names, without regard to case, for one that is
+/// not there yet.
+pub fn refuse_written_file(config_dir: &Path, file: &Path) -> Result<(), ConfigError> {
+    let id = |path: &Path| {
+        fs::metadata(path)
+            .ok()
+            .map(|facts| (facts.dev(), facts.ino()))
+    };
+    let same = |a: &Path, b: &Path| a == b || id(a).is_some_and(|found| id(b) == Some(found));
+    let parent = file.parent().unwrap_or(Path::new(""));
+    let beside = match parent.as_os_str().is_empty() {
+        true => same(Path::new("."), config_dir),
+        false => same(parent, config_dir),
+    };
+    let name = file.file_name().unwrap_or_default();
+    let keys = [crate::config_forger::FILE_NAME, crate::node_key::FILE_NAME];
+    for written in heartwood_kernel::config::env::PUBLISHED.iter().chain(&keys) {
+        let named = beside && name.eq_ignore_ascii_case(written);
+        let place = config_dir.join(written);
+        if named || same(file, &place) {
+            let rename = if named { file } else { &place };
+            return Err(ConfigError::Keys(format!(
+                "the key file {} is the file {written} of the configuration directory, which the configuration commands write themselves: the key would be lost, so nothing was written. Rename {} (to my.key, for example) and give the command the new name",
+                file.display(),
+                rename.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse to put another text in the place of `file`, one of the files that name a node's keys, when
+/// an encrypted key file is there (a link followed): it may be the only copy of its key. It is told
+/// by its header and its length, whoever can reach it, and not opened. Anything else there, also a
+/// file that cannot be read, is left to the write.
+pub(crate) fn refuse_to_replace_key(file: &Path) -> Result<(), ConfigError> {
+    use heartwood_keystore::{Keystore, format::FILE_LEN};
+    let read = || -> std::io::Result<Vec<u8>> {
+        // A pipe is not waited on, and what is no file is not read.
+        let open = OpenOptions::new()
+            .read(true)
+            .custom_flags(OFlag::O_NONBLOCK.bits())
+            .open(file)?;
+        let mut bytes = Vec::new();
+        if open.metadata()?.is_file() {
+            let limit = u64::try_from(FILE_LEN).unwrap_or(u64::MAX);
+            open.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    };
+    match read().is_ok_and(|bytes| Keystore::decode(&bytes).is_ok()) {
+        true => Err(ConfigError::Keys(format!(
+            "{} is an encrypted key file and may be the only copy of its key: it is not replaced, and nothing was written. Move it away first, under another name that you keep, then run the command again",
+            file.display()
+        ))),
+        false => Ok(()),
     }
 }
 

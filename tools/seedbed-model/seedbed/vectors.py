@@ -59,7 +59,9 @@ def rules_and_swap():
     VA.appended_activation(rules)       # appended later still: a replay under a round schedule (its setup is an earlier one)
     VA.appended_activation_file(rules)  # after it: the same replay under a complete milestone file
     VA.appended_activation_default_count(rules)   # after it: from the genesis block, with no validator count named
+    VA.appended_repeated_first(rules)   # after it: its setup is an earlier one
     VA.bounds_swap(swap.recs)
+    VA.appended_addresses(swap.recs)    # after them
     return rules, swap
 
 

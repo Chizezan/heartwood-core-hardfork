@@ -26,7 +26,7 @@ use chain_support::*;
 use heartwood_p2p::P2pOptions;
 use heartwood_p2p::hidden::HiddenPeers;
 use heartwood_p2p::node_services::PeerSide;
-use heartwood_p2p::server::seams::{RouteHandlers, ServerRequest, SessionId};
+use heartwood_p2p::server::seams::{PoolNote, RouteHandlers, ServerRequest, SessionId};
 use heartwood_p2p_wire::RouteId;
 use heartwood_p2p_wire::messages::Proto;
 use heartwood_p2p_wire::messages::blocks::PostBlockResponse;
@@ -94,6 +94,7 @@ async fn post(
         session: SessionId(1),
         from_forger: false,
         node_id: None,
+        pool: PoolNote::default(),
     };
     let answer = (controllers.handle(RouteId::PostBlock, request).await).expect("an answer");
     let answer = PostBlockResponse::decode(&answer).unwrap();

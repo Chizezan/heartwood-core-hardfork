@@ -368,7 +368,7 @@ fn start() -> Fixture {
 fn the_files_are_the_manifest_s() {
     let manifest = json("manifest.json");
     assert_eq!(manifest["format"], "heartwood-vectors/2");
-    assert_eq!(manifest["total_records"], 894);
+    assert_eq!(manifest["total_records"], 895);
     assert_eq!(manifest["left_out"]["records"], 46);
     assert_eq!(manifest["twin_of"]["directory"], "vectors/ac");
     let mut named = vec![
@@ -485,7 +485,7 @@ fn every_accepted_transaction_verifies() {
     let fixture = start();
     let mut all = records("ac-rules.jsonl");
     all.extend(records("ac-swap.jsonl"));
-    assert_eq!(all.len(), 894);
+    assert_eq!(all.len(), 895);
     let mut applied = Counts::default();
     let mut replayed = Counts::default();
     let (mut apply, mut replay, mut replay_transactions) = (0, 0, 0);
@@ -530,10 +530,10 @@ fn every_accepted_transaction_verifies() {
             other => panic!("{id}: operation {other}"),
         }
     }
-    assert_eq!((apply, replay, replay_transactions), (876, 18, 84));
+    assert_eq!((apply, replay, replay_transactions), (876, 19, 87));
     assert_eq!((applied.transactions, applied.signatures), (297, 330));
     assert_eq!((applied.offers, applied.offer_signatures), (44, 56));
-    assert_eq!((replayed.transactions, replayed.signatures), (66, 66));
+    assert_eq!((replayed.transactions, replayed.signatures), (67, 67));
     assert_eq!((replayed.offers, replayed.offer_signatures), (7, 7));
     assert!(applied.carried_keys > 0 && replayed.carried_keys > 0);
 }

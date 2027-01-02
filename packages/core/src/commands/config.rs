@@ -13,6 +13,7 @@ use clap::{Args, Subcommand};
 use heartwood_cli::Role;
 use heartwood_cli::config::ConfigError;
 use heartwood_cli::instance::InstanceFlags;
+use heartwood_cli::{done, doneln, outln};
 use zeroize::{Zeroize, Zeroizing};
 
 /// A `config` command.
@@ -103,7 +104,7 @@ pub fn run(command: ConfigCommand) -> ExitCode {
     use heartwood_cli::config as c;
     match command {
         ConfigCommand::Publish(p) => super::on_instance(Role::Relay, &p.instance, |i| {
-            c::publish(i, p.force).map(|done| print!("{done}"))
+            c::publish(i, p.force).map(|done| done!("{done}"))
         }),
         ConfigCommand::NodeKey(n) if n.show_node_id => {
             super::on_instance(Role::Relay, &n.instance, |i| {
@@ -132,12 +133,12 @@ pub fn run(command: ConfigCommand) -> ExitCode {
                     let existed = file.exists();
                     let id =
                         heartwood_cli::node_key::name_key_file(&i.paths.config, name, n.force)?;
-                    println!(
+                    doneln!(
                         "Wrote the node key file {} naming the key file {name}",
                         file.display()
                     );
                     if existed {
-                        println!(
+                        doneln!(
                             "The node key file it replaced may leave its bytes on the disk: delete any copy of a plain seed you keep"
                         );
                     }
@@ -145,18 +146,18 @@ pub fn run(command: ConfigCommand) -> ExitCode {
                 }
                 None => {
                     let written = heartwood_cli::node_key::generate(&i.paths.config, n.force)?;
-                    println!("Wrote the node key to {}", file.display());
+                    doneln!("Wrote the node key to {}", file.display());
                     (written.key_id, Some(written.public))
                 }
             };
-            println!("key id: {}", heartwood_primitives::hex::encode(&id.0));
+            doneln!("key id: {}", heartwood_primitives::hex::encode(&id.0));
             if let Some(public) = public {
-                println!(
+                doneln!(
                     "public key: {}",
                     heartwood_primitives::hex::encode(public.as_bytes())
                 );
                 // The id other nodes pin this node by (`pinnedPeers`), as the node's own log shows it.
-                println!("node id: {}", heartwood_p2p::tls::NodeId::of(&public));
+                doneln!("node id: {}", heartwood_p2p::tls::NodeId::of(&public));
             }
             Ok::<(), c::ConfigError>(())
         }),
@@ -181,7 +182,7 @@ fn show_node_id(
 ) -> Result<(), crate::app::relay::RelayError> {
     let unlock = crate::unlock::Unlocker::new(passphrase_file);
     let key = crate::app::relay::open_node_key(config_dir, network, token, &unlock)?;
-    println!("{}", key.node_id());
+    outln!("{}", key.node_id());
     Ok(())
 }
 
@@ -204,9 +205,8 @@ fn forced_write_refusal(config_dir: &std::path::Path, addresses: &[String]) -> C
     let mut dropped = Vec::new();
     let shown = v2::describe(config_dir);
     for shown in shown.as_deref().unwrap_or_default() {
-        let kept = addresses
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(&shown.address));
+        let kept = v2::account_of(&shown.address)
+            .is_some_and(|listed| addresses.iter().any(|a| v2::account_of(a) == Some(listed)));
         match (&shown.enacted, kept) {
             (_, false) => dropped.push(format!("the validator {}", shown.address)),
             (Some((id, _)), true) => dropped.push(format!(
@@ -252,8 +252,8 @@ fn forger(f: &Forger, config_dir: &std::path::Path, network: &str) -> Result<(),
             return refuse("--next-consensus-keystore stands alone beside --address");
         }
         let id = v2::add_next_consensus_keystore(config_dir, address, name)?;
-        println!("Added the pending consensus seed of {address} from the key file {name}");
-        println!("key id: {}", heartwood_primitives::hex::encode(&id.0));
+        doneln!("Added the pending consensus seed of {address} from the key file {name}");
+        doneln!("key id: {}", heartwood_primitives::hex::encode(&id.0));
         return Ok(());
     }
     if let Some(seed) = &f.next_consensus_seed {
@@ -274,8 +274,8 @@ fn forger(f: &Forger, config_dir: &std::path::Path, network: &str) -> Result<(),
             return Err(plaintext_refusal(network, given.is_some(), flag));
         }
         let id = v2::add_next_consensus_seed_for(config_dir, address, given, None)?;
-        println!("Added the pending consensus seed of {address}");
-        println!("key id: {}", heartwood_primitives::hex::encode(&id.0));
+        doneln!("Added the pending consensus seed of {address}");
+        doneln!("key id: {}", heartwood_primitives::hex::encode(&id.0));
         return Ok(());
     }
     if f.promote_consensus_seed {
@@ -290,7 +290,7 @@ fn forger(f: &Forger, config_dir: &std::path::Path, network: &str) -> Result<(),
             return refuse("--promote-consensus-seed stands alone beside --address");
         }
         let id = v2::promote_pending_consensus_seed(config_dir, address)?;
-        println!(
+        doneln!(
             "The consensus key {} of {address} is now the enacted seed",
             heartwood_primitives::hex::encode(&id.0)
         );
@@ -319,7 +319,10 @@ fn forger(f: &Forger, config_dir: &std::path::Path, network: &str) -> Result<(),
     let from_files = f
         .consensus_seed_file
         .iter()
-        .map(|file| v2::seed_from_file(file))
+        .map(|file| {
+            heartwood_cli::config::refuse_written_file(config_dir, file)?;
+            v2::seed_from_file(file)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut validators: Vec<v2::ValidatorFlags> = addresses
         .iter()
@@ -342,15 +345,15 @@ fn forger(f: &Forger, config_dir: &std::path::Path, network: &str) -> Result<(),
         return Err(forced_write_refusal(config_dir, addresses));
     }
     written?;
-    println!("Wrote the key file to {}", v2::path(config_dir).display());
+    doneln!("Wrote the key file to {}", v2::path(config_dir).display());
     for shown in v2::describe(config_dir)? {
-        println!("validator {}", shown.address);
+        doneln!("validator {}", shown.address);
         if let Some((id, public)) = shown.enacted {
-            println!(
+            doneln!(
                 "  consensus key id: {}",
                 heartwood_primitives::hex::encode(&id.0)
             );
-            println!("  consensus public key: {public}");
+            doneln!("  consensus public key: {public}");
         }
     }
     Ok(())
@@ -404,6 +407,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A seed file that stands where the command writes a file of its own is refused before
+    /// anything is written, and stays as it is.
+    #[test]
+    fn a_seed_file_in_the_place_of_a_configuration_file_is_refused_and_left_as_it_is() {
+        let config = dir("seed-file-own");
+        let seed = seed_file(&config, "validators.json", 5, 0o600);
+        let before = std::fs::read(&seed).unwrap();
+        let link = config.join("one.seed");
+        std::fs::hard_link(&seed, &link).unwrap();
+        for file in [&seed, &link] {
+            for force in [false, true] {
+                let forced = Forger {
+                    force,
+                    ..flags(&[1], vec![file.clone()])
+                };
+                let result = forger(&forced, &config, "devnet");
+                assert_eq!(std::fs::read(&seed).unwrap(), before, "force {force}");
+                let said = result.unwrap_err().to_string();
+                assert!(
+                    said.contains("Rename") && !said.contains("--force"),
+                    "{said}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&config);
+    }
+
     #[test]
     fn a_key_file_beside_a_pending_seed_flag_is_refused_before_anything_is_written() {
         let dir = dir("pending-keystore");
@@ -442,6 +472,34 @@ mod tests {
             );
             assert!(!config.join("validators.json").exists());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A validator that this command names under the other prefix is no dropped one.
+    #[test]
+    fn a_write_that_needs_force_compares_the_validators_and_not_their_prefixes() {
+        let dir = dir("force-prefix");
+        let config = dir.join("config");
+        forger(&flags(&[1, 2], vec![]), &config, "devnet").unwrap();
+        let address = |n: u8, hrp| heartwood_primitives::Address::from_bytes([n; 32]).to_text(hrp);
+        let again = Forger {
+            address: vec![address(1, heartwood_primitives::Hrp::Ice)],
+            ..Forger::default()
+        };
+        let refused = forger(&again, &config, "devnet").unwrap_err().to_string();
+        let listed = |n| address(n, heartwood_primitives::Hrp::Tice);
+        assert!(
+            !refused.contains(&format!("the validator {}", listed(1))),
+            "{refused}"
+        );
+        assert!(
+            refused.contains(&format!("of {} (unless", listed(1))),
+            "{refused}"
+        );
+        assert!(
+            refused.contains(&format!("the validator {}", listed(2))),
+            "{refused}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

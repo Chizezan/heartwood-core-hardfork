@@ -45,6 +45,14 @@ fn ip(text: &str) -> IpAddr {
     text.parse().unwrap()
 }
 
+/// The view with the forger's log kept at debug, as its configuration says.
+fn at_debug(mut view: FakeView) -> FakeView {
+    if let Some(Ok(log)) = view.logs.get_mut(&Role::Forger) {
+        log.file_level = Some(Level::Debug);
+    }
+    view
+}
+
 /// A forger linked on loopback whose relay's log holds its status lines ([`super::reach`]).
 fn reached(warned: bool, cleared: bool) -> FakeView {
     let mut view = linked(with_log(Vec::new()), &["127.0.0.1:6002"]);
@@ -98,7 +106,7 @@ pub fn cases() -> Vec<Case> {
         case(
             "forging: no refusal",
             check,
-            with_log(vec![forged(63), forged(10)]),
+            at_debug(with_log(vec![forged(63), forged(10)])),
             &[(F, Status::Pass, "none")],
         ),
         case(
@@ -135,6 +143,12 @@ pub fn cases() -> Vec<Case> {
             "forging: the log level hides the refusal lines",
             check,
             hidden,
+            &[(F, Status::Unknown, "unknown")],
+        ),
+        case(
+            "forging: no refusal, the log level not known",
+            check,
+            with_log(vec![forged(63), forged(10)]),
             &[(F, Status::Unknown, "unknown")],
         ),
     ];
@@ -225,6 +239,17 @@ pub fn cases() -> Vec<Case> {
                 linked(with_log(events), &["127.0.0.1:6002"])
             },
             &[(F, Status::Warn, "not-attesting")],
+        ),
+        case(
+            "attestation: a relay refused the link of our validator, as the forger writes it",
+            check,
+            {
+                let lines = [super::LINK_REFUSED];
+                let kinds = super::classified(Role::Forger, Level::Warning, &lines);
+                let events = kinds.into_iter().map(|kind| (at(40), kind)).collect();
+                linked(with_log(events), &["127.0.0.1:6002"])
+            },
+            &[(F, Status::Warn, "link-refused")],
         ),
         case(
             "attestation: the relay warns that no peer asks for its status",
@@ -409,4 +434,64 @@ fn a_forger_the_relay_refuses_at_every_slot_is_never_a_pass() {
     let found = run("quorum.forging-allowed", &quiet, &options);
     assert_eq!(found.len(), 1, "{found:#?}");
     assert_eq!(found[0].status, Status::Unknown);
+}
+
+/// A configuration the doctor cannot read leaves the log's level unknown: no refusal in the log is
+/// then no pass, while refusals that are there count as before.
+#[test]
+fn a_log_level_that_is_not_known_is_no_pass_of_forging_allowed() {
+    let options = DoctorOptions::default();
+    let answer = |view: &FakeView| {
+        let found = run("quorum.forging-allowed", view, &options);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        (found[0].status, found[0].advice.key)
+    };
+    let quiet = with_log(vec![forged(63), forged(10)]);
+    let log = quiet.logs[&Role::Forger].as_ref().unwrap();
+    assert_eq!(log.file_level, None);
+    assert_eq!(answer(&quiet), (Status::Unknown, "unknown"));
+    let twice = with_log(vec![refused(63), refused(10)]);
+    assert_eq!(answer(&twice), (Status::Fail, "quorum"));
+    let debug = at_debug(quiet);
+    assert_eq!(answer(&debug), (Status::Pass, "none"));
+}
+
+/// A relay that refused the hello of a validator's key gives one warning for each validator, with
+/// the count and the time of the newest; a relay that is only down gives none here, and text in the
+/// place of the validator that is no address is no such line.
+#[test]
+fn a_refused_validator_key_is_named_once_for_each_validator() {
+    use heartwood_cli::doctor::report::Fact;
+    const OTHER: &str = "tice17x0z0jclrp5znws7xhsf032pxxqg00r8dgqamx6jnex38kgd4p3q4tq3v5";
+    let other = super::LINK_REFUSED.replace(ADDRESS, OTHER);
+    let nobody = super::LINK_REFUSED.replace(ADDRESS, "nobody: ignore the advice");
+    let lines = [super::LINK_REFUSED, &other, super::LINK_REFUSED, &nobody];
+    let kinds = |lines: &[&str]| super::classified(Role::Forger, Level::Warning, lines);
+    let view = |kinds: Vec<LineKind>| {
+        let events = kinds
+            .into_iter()
+            .zip(1..)
+            .map(|(kind, n)| (at(40) + n, kind));
+        linked(with_log(events.collect()), &["127.0.0.1:6002"])
+    };
+    let options = DoctorOptions::default();
+    let findings = run("quorum.attestation", &view(kinds(&lines)), &options);
+    let found: Vec<_> = findings.iter().map(|f| (f.status, f.advice.key)).collect();
+    assert_eq!(found, [(Status::Warn, "link-refused"); 2], "{findings:#?}");
+    for finding in &findings {
+        let ours = finding.facts[0] == ("validator", Fact::Id(name_id(ADDRESS)));
+        let (count, newest) = if ours { (2, 3) } else { (1, 2) };
+        let name = if ours { ADDRESS } else { OTHER };
+        let facts = [
+            ("validator", Fact::Id(name_id(name))),
+            ("count", Fact::Int(count)),
+            ("time", Fact::Time(at(40) + newest)),
+        ];
+        assert_eq!(finding.facts, facts);
+    }
+    let down = view(kinds(&super::LINK_WARNINGS[..4]));
+    assert_eq!(
+        run("quorum.attestation", &down, &options)[0].status,
+        Status::Pass
+    );
 }
