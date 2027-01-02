@@ -381,7 +381,7 @@ mod tests {
             let pushed: Vec<(u32, BlockUndo)> = sorted
                 .iter()
                 .enumerate()
-                .map(|(i, height)| (*height, record((i % 256) as u8, 1)))
+                .map(|(i, height)| (*height, record(u8::try_from(i % 256).unwrap(), 1)))
                 .collect();
 
             for (height, undo) in &pushed {
@@ -391,12 +391,12 @@ mod tests {
             // Expected retained entries: newest `limit` entries that fit the byte budget,
             // with the newest always kept.
             let weight = pushed[0].1.approx_bytes();
-            let by_budget = (budget / weight).max(1);
+            let by_budget = budget.checked_div(weight).unwrap_or(1).max(1);
             let keep = pushed.len().min(limit).min(by_budget);
             prop_assert_eq!(journal.len(), keep);
 
             // Compare popped heights and records with the expected retained entries in reverse.
-            let retained = &pushed[pushed.len() - keep..];
+            let retained = &pushed[pushed.len().saturating_sub(keep)..];
             for (height, undo) in retained.iter().rev() {
                 let popped = journal.pop(*height).expect("pop of newest must succeed");
                 prop_assert_eq!(popped, undo.clone());
@@ -416,7 +416,7 @@ mod tests {
 
             let mut journal = Journal::bounded(100, 1_000_000);
             for (i, height) in sorted.iter().enumerate() {
-                journal.push(*height, record((i % 256) as u8, 1));
+                journal.push(*height, record(u8::try_from(i % 256).unwrap(), 1));
             }
             let before = journal.clone();
             let wrong = if wrong == tip { wrong.wrapping_add(1) } else { wrong };
