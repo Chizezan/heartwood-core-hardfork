@@ -42,7 +42,7 @@ def main():
         for item in records: print('DIFFERENCE '+op+' '+json.dumps(item,sort_keys=True))
     for op,records in sorted(skipped.items()):
         for item in records: print('SKIPPED '+op+' '+json.dumps(item,sort_keys=True))
-    return 1 if differences else 0
+    return 1 if differences or skipped or not stats else 0
 
 if __name__ == '__main__':
     sys.exit(main())

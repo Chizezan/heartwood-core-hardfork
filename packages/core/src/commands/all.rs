@@ -3,6 +3,8 @@
 //! rule are [`heartwood_cli::lifecycle`]'s; this module holds the flags and the process
 //! operations of this binary (each start checked as the role's own start checks it).
 
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,9 +16,11 @@ use heartwood_cli::instance::NETWORK_HELP;
 use heartwood_cli::lifecycle::{
     self, Known, Lifecycle, PlanError, SYNC_TIMEOUT, Step, parse_duration,
 };
-use heartwood_cli::process::{self, Stopped};
-use heartwood_cli::seams::{NodeApi, StatusRow};
-use heartwood_cli::{Instance, Role, process_table, systemctl};
+use heartwood_cli::process::{self, StopMarks, Stopped};
+use heartwood_cli::seams::{NodeApi, StatusRow, SupervisedStatus};
+use heartwood_cli::supervisor::signals::is_locked;
+use heartwood_cli::systemctl::UnitNode;
+use heartwood_cli::{Instance, Role, errln, systemctl, update_run};
 
 use super::say;
 
@@ -117,10 +121,18 @@ pub struct AllStatus {
 }
 
 /// The process operations of this binary: through a role's systemd unit when one runs it or is
-/// installed for it ([`heartwood_cli::systemctl`]), else through the supervisor.
+/// installed for it ([`heartwood_cli::systemctl`]), else through the supervisor. A role that runs
+/// under the supervisor when its start is checked is started there again ([`Ops::unit`]).
+#[derive(Default)]
 pub(crate) struct Ops {
     pub(crate) passphrases: PassphraseFlags,
     pub(crate) quiet: bool,
+    /// The stop marks of the roles when this run began, read before their running state.
+    pub(crate) marks: StopMarks,
+    /// The names of the roles that ran under the supervisor when their start was checked.
+    pub(crate) supervised: RefCell<BTreeSet<String>>,
+    /// Whether the run undoes an update ([`Lifecycle::undoing`]).
+    pub(crate) undoing: Cell<bool>,
 }
 
 impl Ops {
@@ -135,6 +147,34 @@ impl Ops {
             Role::Relay | Role::Indexer => self.passphrases.relay_passphrase_file.as_deref(),
         }
     }
+
+    /// The unit of `instance` ([`systemctl::unit_of`]); none for a role that does not run now and
+    /// ran under the supervisor when its start was checked: an installed unit file was not in use
+    /// then, and starting it was not checked.
+    fn unit(&self, instance: &Instance) -> Result<Option<UnitNode>, ProcessError> {
+        let unit = systemctl::unit_of(instance)?;
+        let ran = self.supervised.borrow().contains(&instance.name());
+        Ok(match ran && !is_locked(&instance.lock_path())? {
+            true => None,
+            false => unit,
+        })
+    }
+
+    /// The command that starts the forger `instance` again as it ran
+    /// ([`update_run::forger_start_command`]), with `--supervisor` for one that ran under the
+    /// supervisor beside a unit that is installed and not enabled.
+    pub(crate) fn forger_start_command(&self, instance: &Instance) -> String {
+        let unit = systemctl::unit_of(instance).ok().flatten();
+        let idle = unit.as_ref().is_some_and(|unit| unit.enabled.is_none())
+            && matches!(self.unit(instance), Ok(None));
+        let unit = unit.filter(|_| !idle);
+        let file = self.file(instance);
+        let mut command = update_run::forger_start_command(instance, unit.as_ref(), file);
+        if idle {
+            command.push_str(" --supervisor");
+        }
+        command
+    }
 }
 
 impl Lifecycle for Ops {
@@ -145,9 +185,12 @@ impl Lifecycle for Ops {
         };
         // The unit's own command line runs, with the passphrase file it names; the forger's
         // signing record is read all the same.
-        if let Some(unit) = systemctl::unit_of(instance)? {
+        if let Some(unit) = self.unit(instance)? {
             unit.check(instance, "start")?;
             return super::check_record(instance).map_err(refused);
+        }
+        if is_locked(&instance.supervisor_lock_path())? {
+            self.supervised.borrow_mut().insert(instance.name());
         }
         super::check_caller(instance)?;
         let argv = self.argv(instance)?;
@@ -159,14 +202,29 @@ impl Lifecycle for Ops {
     }
 
     fn stop(&self, instance: &Instance) -> Result<Stopped, ProcessError> {
-        match systemctl::unit_of(instance)? {
+        match self.unit(instance)? {
             Some(unit) => unit.stop(instance, &mut |line| say(self.quiet, line)),
             None => lifecycle::stop_confirmed(instance),
         }
     }
 
+    fn running(&self, instance: &Instance) -> bool {
+        // A core or an indexer that holds this role's lock is no run of this role, and neither is a
+        // command that holds it and names no pid (`snapshot rollback`).
+        let held = super::core::refuse_running(instance, &instance.role.held_by()).is_err();
+        let runs = |row: StatusRow| {
+            let unnamed = row.status == SupervisedStatus::OnlineUnsupervised && row.pid.is_none();
+            row.status.is_running() && !unnamed
+        };
+        !held && process::status(instance).is_ok_and(runs)
+    }
+
+    fn stop_asked(&self, instance: &Instance) -> bool {
+        self.marks.asked_since(instance)
+    }
+
     fn how(&self, instance: &Instance) -> &'static str {
-        match systemctl::unit_of(instance) {
+        match self.unit(instance) {
             Ok(Some(_)) => "systemd",
             _ => "supervisor",
         }
@@ -174,19 +232,31 @@ impl Lifecycle for Ops {
 
     fn start(&self, instance: &Instance) -> Result<StatusRow, ProcessError> {
         let others: &[Role] = match instance.role {
-            Role::Relay | Role::Forger => &[Role::Core],
+            Role::Relay => &[Role::Core],
+            // Itself too, so that a forger already running is told from a start that failed.
+            Role::Forger => &[Role::Core, Role::Forger],
             Role::Core => &[Role::Core, Role::Forger, Role::Relay],
             Role::Indexer => &[Role::Core, Role::Relay],
         };
         super::core::refuse_running(instance, others)?;
-        if let Some(unit) = systemctl::unit_of(instance)? {
-            let pid = unit.start(instance, &mut |line| say(self.quiet, line))?;
+        let unit = self.unit(instance)?;
+        refuse_taken(instance, unit.as_ref())?;
+        if let Some(unit) = unit {
+            let mut out = |line: String| say(self.quiet, line);
+            let pid = match self.undoing.get() {
+                true => unit.start_again(instance, &mut out)?,
+                false => unit.start(instance, &mut out)?,
+            };
             let mut row = process::status(instance)?;
             row.pid = pid.or(row.pid);
             return Ok(row);
         }
         process::start(instance, &self.argv(instance)?, &Vec::new(), true)?;
         process::confirm_start(instance)
+    }
+
+    fn undoing(&self) {
+        self.undoing.set(true);
     }
 
     fn synced(&self, instance: &Instance) -> Result<bool, String> {
@@ -212,7 +282,7 @@ impl Lifecycle for Ops {
     }
 
     fn given_up(&self, instance: &Instance) -> Option<String> {
-        match systemctl::unit_of(instance) {
+        match self.unit(instance) {
             Ok(Some(unit)) => unit
                 .failing()
                 .map(|why| format!("{}: {why}", instance.name())),
@@ -222,7 +292,7 @@ impl Lifecycle for Ops {
     }
 
     fn still_starting(&self, instance: &Instance) -> bool {
-        match systemctl::unit_of(instance) {
+        match self.unit(instance) {
             Ok(Some(unit)) => unit.starting(),
             Ok(None) => matches!(process::supervisor_pid(instance), Ok(Some(_))),
             Err(_) => false,
@@ -234,10 +304,68 @@ impl Lifecycle for Ops {
     }
 
     fn wants_stopped(&self, instance: &Instance) -> Option<Instance> {
-        let unit = systemctl::unit_of(instance).ok()??;
+        let unit = self.unit(instance).ok()??;
         unit.wants_stopped_relay(instance)
             .filter(|_| instance.role == Role::Forger)
     }
+}
+
+/// Refuse the start of `instance`, which does not run, while another process listens on an address
+/// it is to listen on: it would end at its start, again and again, and the answers of that other
+/// process, another node perhaps, would be taken for its own. An address that cannot be read, and
+/// any other trouble with one, is left to the start itself. For the node of `unit` the settings of
+/// this command's own environment do not count, and nothing is refused where the unit has some of
+/// its own for the peer-to-peer address.
+fn refuse_taken(instance: &Instance, unit: Option<&UnitNode>) -> Result<(), ProcessError> {
+    let mut view = crate::doctor_view::CoreNodeView::from_process();
+    if let Some(unit) = unit {
+        let set = |key: &str| {
+            let file = unit.file.as_deref()?;
+            let lines = systemctl::unit_lines(file, &unit.drop_in_paths(), key).ok()?;
+            let own = |value: &str| key != "Environment" || value.contains("HEARTWOOD_P2P_");
+            Some(lines.iter().any(|(_, value)| own(value)))
+        };
+        let keys = ["Environment", "EnvironmentFile", "PassEnvironment"];
+        if keys.into_iter().any(|key| set(key).unwrap_or(true)) {
+            return Ok(());
+        }
+        view.process
+            .retain(|(name, _)| !name.starts_with("HEARTWOOD_P2P_"));
+    }
+    let listens = view.listens(instance).unwrap_or_default();
+    // Test seam: the address where a test answers for the API of a stub node, which opens none.
+    #[cfg(feature = "test-program")]
+    let listens = {
+        let stand_in = std::env::var("HEARTWOOD_TEST_API_STAND_IN").unwrap_or_default();
+        let mut listens = listens;
+        listens.retain(|(_, address)| address.to_string() != stand_in);
+        listens
+    };
+    // Bound as the node binds it (with SO_REUSEADDR), and let go at once.
+    let taken = |address: std::net::SocketAddr| {
+        let bound = std::net::TcpListener::bind(address);
+        bound.is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+    };
+    for (what, address) in listens {
+        // A process that ends in this moment may hold it a little longer.
+        let held = (0..20).all(|look| {
+            if look > 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            taken(address)
+        });
+        if held {
+            // Its own, started by another hand meanwhile.
+            super::core::refuse_running(instance, &[instance.role])?;
+            return Err(ProcessError::Refused {
+                name: instance.name(),
+                reason: format!(
+                    "not started: another process on this host listens on its {what} address {address}: stop that process, or give each instance on this host its own ports"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Why a relay's sync cannot be read when it serves no API.
@@ -271,14 +399,28 @@ pub(crate) fn known(tokens: &[String], network: &Option<String>) -> Result<Vec<K
     lifecycle::known_of(&instances).map_err(|e| e.to_string())
 }
 
-/// Run `steps` with `passphrases`, printing unless `quiet`.
+/// The stop marks of the roles of `flags`, read before their running state. Flags that name no
+/// instance give none: [`known`] refuses them.
+fn marks(flags: &AllFlags) -> StopMarks {
+    let instances = lifecycle::instances(&flags.tokens, flags.network.as_deref());
+    StopMarks::read(&instances.unwrap_or_default())
+}
+
+/// Run `steps` with `passphrases`, the roles' stop marks having been `marks`, printing unless
+/// `quiet`.
 fn execute(
     steps: Result<Vec<Step>, String>,
+    marks: StopMarks,
     passphrases: PassphraseFlags,
     timeout: Duration,
     quiet: bool,
 ) -> ExitCode {
-    let ops = Ops { passphrases, quiet };
+    let ops = Ops {
+        passphrases,
+        quiet,
+        marks,
+        ..Ops::default()
+    };
     let done = steps.and_then(|steps| {
         let mut out = |line: String| say(quiet, line);
         lifecycle::execute(&steps, &ops, timeout, &mut out).map_err(|e| e.to_string())
@@ -290,12 +432,15 @@ fn execute(
 pub fn run(command: AllCommand) -> ExitCode {
     match command {
         AllCommand::Log(_) => {
-            eprintln!("error: {}", PlanError::OneRoleOnly);
+            errln!("error: {}", PlanError::OneRoleOnly);
             ExitCode::from(2)
         }
         AllCommand::Status(status) => crate::exit(print_status(&status)),
         AllCommand::Stop(flags) => {
-            let steps = known(&flags.tokens, &flags.network).map(|k| lifecycle::plan_stop(&k));
+            let steps = known(&flags.tokens, &flags.network).map(|known| {
+                known.iter().for_each(|k| super::mark_stop(&k.instance));
+                lifecycle::plan_stop(&known)
+            });
             let none = "nothing to stop: no role is known here".to_owned();
             let steps = steps.map(|s| {
                 if s.is_empty() {
@@ -304,10 +449,12 @@ pub fn run(command: AllCommand) -> ExitCode {
                     s
                 }
             });
-            execute(steps, PassphraseFlags::default(), SYNC_TIMEOUT, flags.quiet)
+            let (marks, files) = (StopMarks::default(), PassphraseFlags::default());
+            execute(steps, marks, files, SYNC_TIMEOUT, flags.quiet)
         }
         AllCommand::Start(start) => {
             let flags = &start.flags;
+            let marks = marks(flags);
             let steps = known(&flags.tokens, &flags.network).and_then(|known| {
                 if known.is_empty() {
                     let first = "start it the first time with `heartwood relay start`";
@@ -319,10 +466,11 @@ pub fn run(command: AllCommand) -> ExitCode {
                     .map_err(|e| e.to_string())
             });
             let quiet = flags.quiet;
-            execute(steps, start.passphrases, start.sync_timeout, quiet)
+            execute(steps, marks, start.passphrases, start.sync_timeout, quiet)
         }
         AllCommand::Restart(restart) => {
             let flags = &restart.flags;
+            let marks = marks(flags);
             let steps = known(&flags.tokens, &flags.network).map(|known| {
                 match known.iter().any(|k| k.running) {
                     true => leave_unread_indexers(lifecycle::plan_restart(&known), "restarted"),
@@ -330,7 +478,7 @@ pub fn run(command: AllCommand) -> ExitCode {
                 }
             });
             let timeout = restart.sync_timeout;
-            execute(steps, restart.passphrases, timeout, flags.quiet)
+            execute(steps, marks, restart.passphrases, timeout, flags.quiet)
         }
     }
 }
@@ -372,9 +520,6 @@ fn print_status(status: &AllStatus) -> Result<(), String> {
     let network = status.network.as_deref();
     let instances = lifecycle::instances(&status.tokens, network).map_err(|e| e.to_string())?;
     let rows = lifecycle::status_rows(&instances).map_err(|e| e.to_string())?;
-    match status.json {
-        true => print!("{}", process_table::render_json(&rows)),
-        false => print!("{}", process_table::render(&rows)),
-    }
+    super::print_rows(&rows, &instances, status.json);
     Ok(())
 }

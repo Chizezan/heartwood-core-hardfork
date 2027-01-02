@@ -285,7 +285,7 @@ def parse_milestones(text: str, hrp: str = "tice") -> List[Dict[str, Any]]:
 def _check_slot_rounds(entries: List[Dict[str, Any]]) -> None:
     """The three file rules of rounds by slot: the switch is one way (rounds_by_slot_reverted), in every file
     the round length is the first entry's activeValidators, 1 when it sets none (active_validators_changed),
-    and in a file whose rounds are by slot no entry sets a blockTime other than the first entry's
+    and in every file no entry sets a blockTime other than the first entry's
     (block_time_changed; none at all when the first sets none)."""
     by_slot = False
     for e in entries:
@@ -298,11 +298,13 @@ def _check_slot_rounds(entries: List[Dict[str, Any]]) -> None:
     for e in entries:
         if "activeValidators" in e and e["activeValidators"] != seats:
             raise Refusal("active_validators_changed", "activeValidators at height %d" % e["height"])
-    if by_slot:
-        block_time = entries[0].get("blockTime")
-        for e in entries:
-            if "blockTime" in e and e["blockTime"] != block_time:
-                raise Refusal("block_time_changed", "blockTime at height %d" % e["height"])
+    block_time = entries[0].get("blockTime")
+    for e in entries:
+        if "blockTime" in e and e["blockTime"] != block_time:
+            raise Refusal("block_time_changed", "blockTime at height %d is %d, but the first entry sets %s, which "
+                          "holds for the whole chain: take the key out of an entry the chain has not reached; a chain "
+                          "that has blocks from this entry on cannot run on this release"
+                          % (e["height"], e["blockTime"], "none" if block_time is None else block_time))
 
 
 def _check_fields_from(entries: List[Dict[str, Any]]) -> None:

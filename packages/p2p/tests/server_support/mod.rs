@@ -345,6 +345,20 @@ impl Raw {
         self.stream.write_all(bytes).await.unwrap();
     }
 
+    /// Write `bytes` until the server has taken nothing for `wait`, or has ended the connection;
+    /// how many were written.
+    pub async fn write_while_taken(&mut self, bytes: &[u8], wait: Duration) -> usize {
+        let mut written = 0;
+        while written < bytes.len() {
+            let write = self.stream.write(&bytes[written..]);
+            match tokio::time::timeout(wait, write).await {
+                Ok(Ok(more @ 1..)) => written += more,
+                _ => break,
+            }
+        }
+        written
+    }
+
     /// End the stream's writing side, the reading side left open (a TCP half-close).
     pub async fn half_close(&mut self) {
         self.stream.shutdown().await.unwrap();

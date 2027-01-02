@@ -28,6 +28,12 @@
 //!   bounded on the node's side, and a node that cannot now ends the verification
 //!   [`VerificationStopped::Later`]. A peer that is ahead on our chain is the same case with
 //!   the common block at our tip.
+//! - The claimed tip of a fork is checked ([`Verification::tip_checked`]) when it is the last block
+//!   judged so, or when the block of its id, served in the reply and linked to the last one judged,
+//!   or else fetched at its height, carries the signature of a validator the node knows as seated.
+//!   A tip that was not checked is no fault of the peer, which verifies all the same: it names no
+//!   claim ([`crate::monitor::NetworkMonitor::tip_claims`]) until a later full verification has
+//!   checked its tip.
 //! - A reply shorter than asked is judged as far as it goes when it was cut by the byte limit; a
 //!   peer that stopped early with room to spare is refused.
 //! - The deadline is checked before every request and bounds the segment fetch. At most
@@ -215,6 +221,9 @@ struct SegmentRound<'a> {
     end_slot: Option<u64>,
 }
 
+/// The id of the last block of a fork segment that was judged, and the segment as it was served.
+type Judgement = (BlockId, Vec<DownloadedBlock>);
+
 /// The slot of the common block and the blocks of the fork in a segment `blocks` that starts at
 /// the common block itself above height 1 (`has_parent`); the genesis block is in slot 0.
 fn split_segment(
@@ -351,16 +360,17 @@ impl PeerVerifier {
     ) -> Outcome {
         let theirs = claimed.height();
         let ours = self.our_height();
-        let verified = |common| {
+        let verified = |common, tip_checked| {
             Outcome::Verified(Verification {
                 my_height: ours,
                 their_height: theirs,
                 highest_common_height: common,
+                tip_checked,
             })
         };
         match self.have_their_block(claimed, ours) {
             Err(stop) => return Outcome::Stopped(stop),
-            Ok(true) => return verified(theirs),
+            Ok(true) => return verified(theirs, true),
             Ok(false) => {}
         }
         let (common, common_id) = match self
@@ -383,7 +393,12 @@ impl PeerVerifier {
             .verify_segment(link, peer, (common, common_id), theirs, deadline)
             .await
         {
-            Ok(()) => verified(common),
+            // A chain that holds our tip is the sync's: its tip is no claim, and is not looked at.
+            Ok(Some(judged)) if common != ours => {
+                let checked = self.tip_checked(link, peer, claimed, judged, deadline);
+                verified(common, checked.await)
+            }
+            Ok(_) => verified(common, false),
             Err(Outcome::Refused(reason)) => fork_refusal(ours, common, reason),
             Err(end) => end,
         }
@@ -503,7 +518,8 @@ impl PeerVerifier {
     /// The peer's blocks after `common`, up to [`SEGMENT_BLOCKS`] of them and the end of the round
     /// of the first, fetched and judged in order. Nothing is judged when the first block's round
     /// has not started on our chain. Above height 1 the reply starts at the common block itself,
-    /// whose id is the one the search matched, so that its header gives the parent's slot.
+    /// whose id is the one the search matched, so that its header gives the parent's slot. The
+    /// answer is the reply with the id of the last block judged, or `None` when none was.
     async fn verify_segment<L: VerifierLink>(
         &self,
         link: &L,
@@ -511,10 +527,10 @@ impl PeerVerifier {
         (common, common_id): (u32, BlockId),
         claimed: u32,
         deadline: Deadline,
-    ) -> Result<(), Outcome> {
+    ) -> Result<Option<Judgement>, Outcome> {
         let milestones = self.chain.milestones();
         let Some(start) = common.checked_add(1) else {
-            return Ok(());
+            return Ok(None);
         };
         let scheme = RoundScheme::in_force(milestones, start, SlotOrigin::FRESH_GENESIS);
         if matches!(scheme, RoundScheme::BySlot { .. }) {
@@ -524,7 +540,7 @@ impl PeerVerifier {
         }
         let round = calculate_round(start, milestones);
         if round.round > calculate_round(self.our_height(), milestones).round {
-            return Ok(());
+            return Ok(None);
         }
         let last_in_round = round
             .round_height
@@ -535,7 +551,7 @@ impl PeerVerifier {
             .min(u64::from(common).saturating_add(u64::from(SEGMENT_BLOCKS)));
         let end = u32::try_from(end).unwrap_or(claimed);
         let Some(count) = end.checked_sub(common).filter(|count| *count > 0) else {
-            return Ok(());
+            return Ok(None);
         };
         let validators = self
             .lookup
@@ -559,12 +575,13 @@ impl PeerVerifier {
             round: None,
             end_slot: None,
         };
-        self.judge_fork(
+        let last = self.judge_fork(
             peer,
             &round_of_blocks,
             (common_id, parent_slot, start),
             (fork, &blocks, asked),
-        )
+        )?;
+        Ok(Some((last, blocks)))
     }
 
     /// [`PeerVerifier::verify_segment`] under rounds by slot. The round of the segment is the round
@@ -583,7 +600,7 @@ impl PeerVerifier {
         (common, common_id): (u32, BlockId),
         claimed: u32,
         deadline: Deadline,
-    ) -> Result<(), Outcome> {
+    ) -> Result<Option<Judgement>, Outcome> {
         let milestones = self.chain.milestones();
         let seats = milestones.seats();
         let scheme = RoundScheme::in_force(milestones, common, SlotOrigin::FRESH_GENESIS);
@@ -592,7 +609,7 @@ impl PeerVerifier {
             .checked_sub(common)
             .filter(|count| *count > 0)
         else {
-            return Ok(());
+            return Ok(None);
         };
         let (blocks, asked, has_parent) = self
             .fetch_segment(link, peer, (common, count), deadline)
@@ -611,10 +628,10 @@ impl PeerVerifier {
         let first = fork
             .first()
             .map(|first| slot_of(first.block.header.timestamp, block_time));
-        // A first block before the common block's round, or in none, is the processor's to refuse.
-        let Some(first_round) = first.and_then(round_of).filter(|r| *r >= common_round) else {
-            return Ok(());
-        };
+        // A first block before the common block's round, or in none, cannot follow the common block:
+        // it is judged in that block's round, whose slots it is not in, and refused.
+        let named_round = first.and_then(round_of).filter(|r| *r >= common_round);
+        let first_round = named_round.unwrap_or(common_round);
         let latest_slot = self.latest_slot(block_time);
         let links = fork.first().is_some_and(|first| {
             first.height() == common.saturating_add(1)
@@ -642,7 +659,7 @@ impl PeerVerifier {
                 .await?
             {
                 Some(after) => Some(after),
-                None => return Ok(()),
+                None => return Ok(None),
             }
         } else {
             None
@@ -674,7 +691,7 @@ impl PeerVerifier {
         let end_slot = scheme
             .first_slot_of_round(round.saturating_add(1), seats)
             .map(u64::from)
-            .filter(|_| links || !opens);
+            .filter(|_| named_round.is_some() && (links || !opens));
         let round_of_blocks = SegmentRound {
             validators,
             keys: later.as_ref().map(|after| after.keys.as_slice()),
@@ -683,12 +700,13 @@ impl PeerVerifier {
             round: Some(round),
             end_slot,
         };
-        self.judge_fork(
+        let last = self.judge_fork(
             peer,
             &round_of_blocks,
             (common_id, parent_slot, common.saturating_add(1)),
             (fork, &blocks, asked),
-        )
+        )?;
+        Ok(Some((last, blocks)))
     }
 
     /// The round `round` as the state after the common block opens it, asked of the node within
@@ -726,21 +744,22 @@ impl PeerVerifier {
     /// The blocks of a fork segment judged in order, `previous` being the id, the slot and the
     /// height expected of the first (the common block's id and slot, and the height after it).
     /// Under rounds by slot a block past the end of the round (`end_slot`) ends the judgement: its
-    /// round has a seated list this node cannot know from its own chain.
+    /// round has a seated list this node cannot know from its own chain. The id of the last block
+    /// judged.
     fn judge_fork(
         &self,
         peer: &SharedPeer,
         round_of_blocks: &SegmentRound<'_>,
         (common_id, parent_slot, start): (BlockId, u64, u32),
         (fork, blocks, asked): (&[DownloadedBlock], &[DownloadedBlock], u32),
-    ) -> Result<(), Outcome> {
+    ) -> Result<BlockId, Outcome> {
         let (mut previous, mut previous_slot, mut expected) = (common_id, parent_slot, start);
         for (index, downloaded) in fork.iter().enumerate() {
             let block = &downloaded.block;
             if round_of_blocks.end_slot.is_some_and(|end| {
                 slot_of(block.header.timestamp, round_of_blocks.block_time) >= end
             }) {
-                return Ok(());
+                return Ok(previous);
             }
             let at_height = block.height() == expected;
             let judged = self.judge(
@@ -768,7 +787,95 @@ impl PeerVerifier {
         if stopped_early(blocks, asked, self.chain.milestones()) {
             return Err(Outcome::Refused(Refusal::ShortSegment));
         }
-        Ok(())
+        Ok(previous)
+    }
+
+    /// Whether the tip `claimed` of a fork is one of the blocks judged or signed further up the
+    /// peer's chain ([`Verification::tip_checked`]): the last block judged is the tip, or the reply
+    /// holds the tip, every block between names the one before it as its parent and the tip is
+    /// signed ([`PeerVerifier::is_signed`]), or, for a tip past the reply, the peer serves the
+    /// signed tip at its height, fetched as a segment is. Nothing here is held against the peer.
+    async fn tip_checked<L: VerifierLink>(
+        &self,
+        link: &L,
+        peer: &SharedPeer,
+        claimed: &PeerState,
+        (last, served): Judgement,
+        deadline: Deadline,
+    ) -> bool {
+        if last == claimed.id {
+            return true;
+        }
+        let past = served.iter().skip_while(|block| block.block.id != last);
+        let mut previous = last;
+        for DownloadedBlock { block, .. } in past.skip(1) {
+            if block.header.previous_block != *previous.as_bytes() {
+                return false;
+            }
+            if block.id == claimed.id {
+                return self.is_signed(block);
+            }
+            previous = block.id;
+        }
+        let reached = served.last().map_or(0, DownloadedBlock::height);
+        drop(served);
+        if reached >= claimed.height() {
+            return false;
+        }
+        let below = claimed.height().saturating_sub(1);
+        let fetched = self.fetch_segment(link, peer, (below, 1), deadline).await;
+        fetched.is_ok_and(|(blocks, ..)| {
+            (blocks.iter()).any(|DownloadedBlock { block, .. }| {
+                block.id == claimed.id && self.is_signed(block)
+            })
+        })
+    }
+
+    /// Whether `block`, of a fork past the blocks judged, is in a slot that has started and signed
+    /// by a validator seated in its round or in our tip's, by our state, with the key our state
+    /// holds for that round or, without an answer for it, at our tip. The fork may have seated
+    /// another validator or enacted another key since the common block, so `false` is no fault.
+    fn is_signed(&self, block: &ChainBlock) -> bool {
+        let milestones = self.chain.milestones();
+        let block_time = RoundShape::block_time(milestones).max(1);
+        let round_of = |height: u32, timestamp: u32| {
+            let scheme = RoundScheme::in_force(milestones, height, SlotOrigin::FRESH_GENESIS);
+            if matches!(scheme, RoundScheme::ByHeight) {
+                return u32::try_from(calculate_round(height, milestones).round).ok();
+            }
+            let slot = u32::try_from(slot_of(timestamp, block_time)).ok()?;
+            scheme.round_of_slot(slot, milestones.seats())
+        };
+        let (tip, header) = (self.chain.last_block(), &block.header);
+        let slot = slot_of(header.timestamp, block_time);
+        let started = (self.latest_slot(block_time)).is_some_and(|latest| slot <= latest);
+        let (Some(round), BlockWitness::Signature(signature), Some(identity), true) = (
+            round_of(header.height, header.timestamp),
+            &block.witness,
+            self.chain.chain_identity(),
+            started,
+        ) else {
+            return false;
+        };
+        let producer = Address::from_bytes(header.producer);
+        let seated = self.chain.active_validators().contains(&producer)
+            || (self.lookup)
+                .round_validators(RoundInfo {
+                    round: u64::from(round),
+                    round_height: 0,
+                    next_round: u64::from(round),
+                    max_validators: u64::from(milestones.seats()),
+                })
+                .is_ok_and(|order| order.contains(&producer));
+        if !seated {
+            return false;
+        }
+        let key_of = |round| self.chain.consensus_key_for_round(&producer, round);
+        key_of(round)
+            .or_else(|| key_of(round_of(tip.height(), tip.header.timestamp)?))
+            .is_some_and(|key| {
+                verify_witness(&identity, block.id, &key, signature) == VerifyOutcome::Accepted
+            })
     }
 
     /// The segment request after `common` for `count` blocks (and the common block itself above

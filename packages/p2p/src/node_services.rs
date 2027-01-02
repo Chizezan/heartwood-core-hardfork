@@ -125,10 +125,16 @@ impl ForgerEvent {
     }
 }
 
-/// The node stopped, so it answers no more work.
+/// Why the node did not do the pool work it was asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[error("the node has stopped")]
-pub struct NodeUnavailable;
+pub enum NodeUnavailable {
+    /// The node has stopped, or the call failed in it: it answers no more work.
+    #[error("the node has stopped")]
+    Stopped,
+    /// The node has more pool work waiting than it takes: nobody is blamed, ask again later.
+    #[error("the pool is busy")]
+    Busy,
+}
 
 /// The node, as the server's controllers and plugins read it and ask it for work.
 pub trait NodeServices: Send + Sync {
@@ -371,9 +377,9 @@ pub trait PeerSide: Send + Sync {
     /// The peers, in the repository's order.
     fn peers(&self) -> Vec<Peer>;
 
-    /// The node id the handshake with the peer at `ip` proved ([`crate::repository::PeerRepository::node_id_of`]),
-    /// if it has proved one: getPeers lists it beside the address. A node that has identified no
-    /// peer lists none.
+    /// The node id the last handshake with the peer at `ip` proved (the relay reads the record of
+    /// the verified keys, [`crate::seams::VerifiedKeys`]), if it has proved one: getPeers lists it
+    /// beside the address. A node that has identified no peer lists none.
     fn node_id_of(&self, _ip: IpAddr) -> Option<[u8; 32]> {
         None
     }

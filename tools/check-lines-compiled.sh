@@ -137,6 +137,7 @@ DATA = {
     "packages/cli/src/templates/env": "a template of a configuration file that `config` writes",
     "packages/cli/src/templates/peers.json": "a template of a configuration file that `config` writes",
     "packages/database/src/schema.sql": "the schema of the store, run as SQL",
+    "packages/database/src/sealing/history.sql": "the schema of the sealed history, run as SQL",
     "packages/logger/src/emoji.tsv": "the emoji table of the log format",
     "packages/primitives/vectors/mldsa-selftest.bin": "the vector of the start-up self-test, read as bytes",
     "packages/update/keys/primary.spki.der": "the pinned primary node release key (DER), read as bytes",
@@ -184,7 +185,6 @@ UNREAD = {
 UNJUDGED = {
     # unjudged-crates-begin
     "fuzz": ("outside the artefact", "the fuzz targets: a package of its own, excluded from the workspace, built only by cargo fuzz; no release artefact"),
-    "tools/attack": ("outside the artefact", "the adversarial test tool, excluded from the workspace; never part of a release artefact"),
     "tools/difftest": ("outside the artefact", "the test harness that runs the specification vectors against the production code; never part of a release artefact"),
     "tools/mldsa-diff": ("outside the artefact", "the differential harness of the signature scheme: a workspace of its own; no release artefact"),
     "tools/mldsa-diff/wasm-check": ("outside the artefact", "the WebAssembly cross-path check of that harness: a workspace of its own; no release artefact"),
@@ -235,7 +235,7 @@ PROC_MACROS = {
     # proc-macros-begin
     "clap_derive 4.6.7": "derives the argument parsers of clap from the item's tokens; reads only environment variables that cargo sets (CARGO_PKG_*), no file",
     "rustversion 1.0.23": "compares the compiler's version, which its build script writes into its own OUT_DIR, with the attribute's tokens; reads no file of the crate that uses it; used only by the build script of wasm-bindgen",
-    "serde_derive 1.0.229": "derives Serialize and Deserialize from the item's tokens; reads no file",
+    "serde_derive 1.0.230": "derives Serialize and Deserialize from the item's tokens; reads no file",
     "thiserror-impl 2.0.21": "derives Error and Display from the item's tokens; reads no file",
     "time-macros 0.2.32": "parses date, time and format-description literals from its tokens; reads no file",
     "tokio-macros 2.7.2": "writes the runtime set-up of #[tokio::main] and #[tokio::test] around the item; reads no file",

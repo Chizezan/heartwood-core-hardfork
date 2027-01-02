@@ -94,7 +94,7 @@ fn the_configuration_lists_the_milestones_up_to_the_tip_and_names_the_next_one()
     first["height"] = json!(1);
     let mut later = configuration["milestone"].clone();
     later["height"] = json!(50);
-    later["blockTime"] = json!(4);
+    later["feeBasisPoints"] = json!(4);
     let milestones = heartwood_crypto::Milestones::load(
         &json!({ "milestones": [first, later] }).to_string(),
         heartwood_primitives::Hrp::Tice,
@@ -116,7 +116,7 @@ fn the_configuration_lists_the_milestones_up_to_the_tip_and_names_the_next_one()
     let body = answered(&reply);
     assert_eq!(body["milestones"].as_array().map(Vec::len), Some(1));
     assert_eq!(body["next_milestone"], json!({ "height": 50 }));
-    assert_eq!(body["milestone"]["blockTime"], 8);
+    assert_eq!(body["milestone"]["feeBasisPoints"], 9000);
 }
 
 #[test]
@@ -194,7 +194,7 @@ fn both_status_routes_report_the_indexers_own_release_only_when_stamped() {
         let network = chain.ask("/network/status", json!({}));
         let indexer = chain.ask("/indexer/status", json!({}));
         for version in [&answered(&network)["metadata"], answered(&indexer)] {
-            assert_eq!(version["software_version"], "0.2.3");
+            assert_eq!(version["software_version"], "0.2.4");
             assert_eq!(version.get("release"), release.map(Value::from).as_ref());
         }
     }
@@ -305,10 +305,10 @@ async fn post(app: &axum::Router, path: &str, body: &Value) -> (StatusCode, Valu
     let response = app.clone().oneshot(request).await.expect("an answer");
     let (parts, body) = response.into_parts();
     let bytes = to_bytes(body, usize::MAX).await.expect("a body");
-    (
-        parts.status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    let answer = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let route = path.trim_start_matches("/api");
+    support::described::check(route, parts.status.as_u16(), &answer);
+    (parts.status, answer)
 }
 
 #[tokio::test]

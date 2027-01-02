@@ -32,6 +32,12 @@ pub enum StoreError {
     Corrupt(String),
 }
 
+/// What an operator does with a node whose chain is not the release checkpoint's. The finality
+/// anchor lies beside the store and names a block of the chain that is left: a store synced again
+/// under it stands still below its height. The second marker of an owed anchor write lies in the
+/// store's directory and goes with it.
+const LEAVE_CHAIN: &str = "Stop the node, move <data>/database aside, delete <data>/finality-anchor.json and <data>/finality-anchor.owed if they are there, and nothing else (the forger's signing record stays), then start the node again: it syncs the chain again from its peers";
+
 /// The node could not start.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum StartError {
@@ -52,7 +58,7 @@ pub enum StartError {
     #[error("the store belongs to another chain: {0}")]
     Identity(String),
     /// The store's own checks found problems.
-    #[error("the store failed its checks: {}", .0.join("; "))]
+    #[error("the store failed its checks: {}: {}", .0.join("; "), heartwood_database::errors::DAMAGED)]
     Integrity(Vec<String>),
     /// A recovery record the node decided (applied or void) is not the release's: the release no
     /// longer holds it, or holds it with another hash (`docs/finality.md` section 14.2).
@@ -176,7 +182,8 @@ pub enum StartError {
     },
     /// The stored block at the release checkpoint's height is not the checkpoint's block.
     #[error(
-        "the stored chain differs from the release checkpoint at height {height}: the start stops. Roll back below height {height} (`heartwood snapshot rollback --height {height}`) or resync: move <data>/database aside and start again"
+        "the stored chain differs from the release checkpoint at height {height}: the start stops. {}. A rollback (`heartwood snapshot rollback --height {height}`) lands on the last block of the round before that height: it is enough only where that block is on the checkpoint's chain, and it is refused where the finality anchor is above that block",
+        LEAVE_CHAIN
     )]
     CheckpointMismatch {
         /// The checkpoint's height.
@@ -286,7 +293,8 @@ pub enum NodeFatal {
     /// peer's blocks linked by their hashes to the checkpoint's block at `height` showed: no fork
     /// choice can take the node there.
     #[error(
-        "the release checkpoint at height {height} cannot be reached: the finalized block at height {floor} is not on its chain"
+        "the release checkpoint at height {height} cannot be reached: the finalized block at height {floor} is not on its chain. {}",
+        LEAVE_CHAIN
     )]
     CheckpointUnreachable {
         /// The checkpoint's height.

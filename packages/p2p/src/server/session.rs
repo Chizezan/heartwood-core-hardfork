@@ -30,12 +30,21 @@
 //!   than [`CLOSE_BACKLOG`] unwritten; one with more than [`super::listener::LOW_BACKLOG`]
 //!   unwritten when the unwritten bytes of all sockets pass the node's budget
 //!   ([`super::listener::NODE_BACKLOG`]). While they pass half of it, a socket with more than
-//!   that unwritten is read for no new request. The reference keeps such sockets,
+//!   that unwritten is read for no new request. One is also dropped whose large message does not
+//!   come in its turn, when all sockets together hold too many received bytes
+//!   ([`super::received`]); one the node keeps waiting is neither idle nor without a request, and
+//!   the pings that came meanwhile are read one right after the other: as many are excused for it
+//!   as the node sent heartbeats, for as long after the wait as it took. So long a request over the
+//!   rate limit is held back until the limit has room, not refused, and nothing is read meanwhile.
+//!   The reference keeps such sockets,
 //!   and their unwritten messages, without a bound.
+//! - A message over the payload limit of its route is answered as such as soon as its first bytes
+//!   show the route, and nothing more of it is read.
 //! - A WebSocket ping or pong frame ends the socket ("Malicious ping frame received", "Malicious
 //!   pong frame received"), and so does a frame fault, with the WebSocket library's text.
 //!
-//! A socket ended with a reason is banned with it when it closes (see [`super::ban_hammer`]). The
+//! A socket ended with a reason is banned with it when it closes, unless the reason is an error of
+//! the node itself, a 500 (see [`super::ban_hammer`]). The
 //! transport faults no honest client causes (a WebSocket control frame, a text message, a frame or
 //! message that does not parse or is over 20 MiB, a bad or repeated hello) are also recorded as
 //! the caller's protocol violations, the forger's addresses excepted.
@@ -49,7 +58,7 @@ use heartwood_kernel::debug;
 use heartwood_p2p_wire::RouteId;
 use heartwood_p2p_wire::nes::{Heartbeat, Kind, Message};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 use tokio::time::{Instant, sleep_until, timeout};
 
 use super::hello::{FIRST_MESSAGE, HelloGate};
@@ -57,7 +66,8 @@ use super::listener::{
     CLOSE_BACKLOG, Frame, FrameReader, FrameWriter, MAX_BACKLOG, MAX_MESSAGE, Writes,
 };
 use super::plugins::{Answer, Plugins};
-use super::seams::{SessionId, SocketClosed};
+use super::received::SocketBytes;
+use super::seams::{PoolAnswer, SessionId, SocketClosed};
 use crate::handshake::{HelloRefusal, refusal_answer};
 use crate::scoring::Violation;
 
@@ -70,6 +80,13 @@ pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a socket the server closes waits for the client's close frame, unless a newer socket
 /// from its address opens first.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a socket may have had nothing from the pool but busy answers, from the first of them,
+/// before one more of them ends it (see [`BusyPool`]).
+const BUSY_POOL_TIME: Duration = Duration::from_secs(60);
+/// The fewest posts among those answers that end the socket.
+const BUSY_POOL_POSTS: u32 = 10;
+/// The fewest requests among them that end the socket.
+const BUSY_POOL_REQUESTS: u32 = 30;
 /// Two client pings closer than this end the socket.
 const PING_LIMIT: Duration = Duration::from_secs(1);
 /// The largest hello subscription payload read.
@@ -182,21 +199,38 @@ enum Stop {
 }
 
 /// Wait up to `wait` for the client's close frame (or the end of its stream), or for an order that
-/// replaces the session; the socket is released when the session returns.
+/// replaces the session or ends its unfinished message; the socket is released when the session
+/// returns.
 async fn await_close(
     reader: &mut FrameReader,
     control: &mut mpsc::UnboundedReceiver<Control>,
     wait: Duration,
 ) {
+    if reader.over {
+        return;
+    }
+    let received = reader.received();
     let _ = timeout(wait, async {
         while !tokio::select! {
             frame = reader.next() => {
-                matches!(frame, Frame::Close(_) | Frame::Ended | Frame::Failed(_))
+                !matches!(frame, Frame::Binary(_) | Frame::Text | Frame::Ping | Frame::Pong)
             }
+            () = received.told_to_end() => true,
             order = control.recv() => order != Some(Control::Close),
         } {}
     })
     .await;
+}
+
+/// The answers a socket has had from a pool with no room since the pool last served it. A socket
+/// that has had enough of them for [`BUSY_POOL_TIME`] ends, and nobody is banned: an honest peer
+/// reaches another node, and one that only keeps the pool busy does not hold a socket for it.
+#[derive(Debug)]
+struct BusyPool {
+    /// When the first of them was given.
+    since: Instant,
+    posts: u32,
+    requests: u32,
 }
 
 /// The nes server session of one socket.
@@ -212,8 +246,19 @@ pub struct ServerSession {
     pinged: bool,
     in_flight: usize,
     last_ping: Option<Instant>,
+    /// The node has kept the socket waiting since the last heartbeat.
+    waited: bool,
+    /// The heartbeats sent while the node kept the socket waiting, and the first one after: so many
+    /// pings, less those excused already, may come within [`PING_LIMIT`] of the one before.
+    excused: u32,
+    /// Until when they are excused, and a request over the rate limit is held back.
+    excused_until: Option<Instant>,
+    /// Held by a request that may be held back: no frame is read meanwhile.
+    reading: Arc<Mutex<()>>,
     /// When the messages after the hello of the last second came.
     recent: VecDeque<Instant>,
+    /// The busy answers of the pool since it last served the socket.
+    busy_pool: Option<BusyPool>,
 }
 
 impl ServerSession {
@@ -228,7 +273,12 @@ impl ServerSession {
             pinged: true,
             in_flight: 0,
             last_ping: None,
+            waited: false,
+            excused: 0,
+            excused_until: None,
+            reading: Arc::default(),
             recent: VecDeque::new(),
+            busy_pool: None,
         }
     }
 
@@ -238,6 +288,10 @@ impl ServerSession {
             // The first message is a hello: no more than its size is read before it is accepted.
             reader.limit_messages(FIRST_MESSAGE);
         }
+        let plugins = Arc::clone(&self.parts.plugins);
+        reader.judge_heads(Box::new(move |head| plugins.longest_message(head)));
+        let received = reader.received();
+        let reading = Arc::clone(&self.reading);
         let hello_by =
             (self.parts.hello.as_ref()).and_then(|gate| Instant::now().checked_add(gate.within));
         let (answers, mut answered) = mpsc::unbounded_channel::<(u32, Answer)>();
@@ -252,7 +306,18 @@ impl ServerSession {
                     Some(Control::Close) => break Stop::Close(1005),
                     Some(Control::Destroy) | None => break Stop::Terminate(None),
                 },
+                () = received.told_to_end() => {
+                    let ip = self.parts.ip;
+                    debug!("Dropped the socket of {ip}, whose large message did not come in its turn");
+                    self.request_waited();
+                    break Stop::Terminate(None);
+                }
                 () = sleep_until(beat) => {
+                    if received.was_kept_waiting() {
+                        self.request_waited();
+                    }
+                    let waited = std::mem::take(&mut self.waited);
+                    self.excused = self.excused.saturating_add(u32::from(waited));
                     send(&writer, &Message::ping(1));
                     check = beat.checked_add(HEARTBEAT_TIMEOUT);
                     beat = beat.checked_add(HEARTBEAT_INTERVAL).unwrap_or(beat);
@@ -260,6 +325,9 @@ impl ServerSession {
                 () = sleep_until(check_at), if check.is_some() => {
                     check = None;
                     let writes = writer.check();
+                    if received.was_kept_waiting() {
+                        self.request_waited();
+                    }
                     if writes == Writes::Stalled {
                         debug!("Dropped the socket of {}, which reads nothing", self.parts.ip);
                         break Stop::Terminate(None);
@@ -273,6 +341,10 @@ impl ServerSession {
                     break Stop::Terminate(code.map(str::to_owned));
                 }
                 () = sleep_until(self.request_by.unwrap_or(beat)), if self.request_by.is_some() && !self.requested => {
+                    if received.was_kept_waiting() {
+                        self.request_waited();
+                        continue;
+                    }
                     let ip = self.parts.ip;
                     debug!("Dropped the socket of {ip}, which made no request after its hello");
                     break Stop::Terminate(None);
@@ -282,6 +354,11 @@ impl ServerSession {
                         break stop;
                     }
                     self.in_flight = self.in_flight.saturating_sub(1);
+                    if self.pool_too_busy(answer.pool) {
+                        let ip = self.parts.ip;
+                        debug!("Dropped the socket of {ip}, for which the pool had no room for long");
+                        break Stop::Terminate(None);
+                    }
                     match reply(answer) {
                         Reply::Payload(payload) => self.send(&writer, &Message::response(id, payload)),
                         Reply::Graceful(body) => self.send(&writer, &Message::graceful_error(id, &body)),
@@ -296,9 +373,10 @@ impl ServerSession {
                 }
                 frame = async {
                     writer.room_for_requests().await;
+                    drop(reading.lock().await);
                     reader.next().await
                 } => {
-                    if let Some(stop) = self.frame(frame, &writer, &answers, &closed) {
+                    if let Some(stop) = self.frame(frame, &writer, &answers, &closed, &received) {
                         break stop;
                     }
                     if self.helloed {
@@ -308,6 +386,9 @@ impl ServerSession {
             }
         };
         close_signal.send_replace(true);
+        if received.was_kept_waiting() {
+            self.request_waited();
+        }
         let stop = match (stop, writer.backlog()) {
             (Stop::Close(_) | Stop::Echo(_) | Stop::Ended, backlog) if backlog > CLOSE_BACKLOG => {
                 let ip = self.parts.ip;
@@ -346,6 +427,40 @@ impl ServerSession {
         }
     }
 
+    /// Count what the pool did with a request; whether the socket has had nothing but busy answers
+    /// for too long.
+    fn pool_too_busy(&mut self, answer: Option<PoolAnswer>) -> bool {
+        let post = match answer {
+            None => return false,
+            Some(PoolAnswer::Served) => {
+                self.busy_pool = None;
+                return false;
+            }
+            Some(PoolAnswer::BusyPost) => true,
+            Some(PoolAnswer::BusyRequest) => false,
+        };
+        let busy = self.busy_pool.get_or_insert_with(|| BusyPool {
+            since: Instant::now(),
+            posts: 0,
+            requests: 0,
+        });
+        let count = if post {
+            &mut busy.posts
+        } else {
+            &mut busy.requests
+        };
+        *count = count.saturating_add(1);
+        busy.since.elapsed() >= BUSY_POOL_TIME
+            && (busy.posts >= BUSY_POOL_POSTS || busy.requests >= BUSY_POOL_REQUESTS)
+    }
+
+    /// The node had no room for the request the socket is sending: the socket is not idle, and it
+    /// has made a request.
+    fn request_waited(&mut self) {
+        (self.pinged, self.requested, self.waited) = (true, true, true);
+        (self.parts.plugins).request_waited(self.parts.ip, self.parts.id);
+    }
+
     /// A frame from the client; the stop it causes.
     fn frame(
         &mut self,
@@ -353,9 +468,16 @@ impl ServerSession {
         writer: &FrameWriter,
         answers: &mpsc::UnboundedSender<(u32, Answer)>,
         closed: &SocketClosed,
+        received: &Arc<SocketBytes>,
     ) -> Option<Stop> {
         match frame {
-            Frame::Binary(bytes) => self.message(&bytes, writer, answers, closed),
+            Frame::Binary(bytes) => {
+                let read = (bytes.as_slice(), bytes.len());
+                self.message(read, writer, answers, closed, received)
+            }
+            Frame::TooLong(head, length) => {
+                self.message((&head, length), writer, answers, closed, received)
+            }
             Frame::Text => self.fault("Invalid message received"),
             Frame::Ping => self.fault("Malicious ping frame received"),
             Frame::Pong => self.fault("Malicious pong frame received"),
@@ -381,18 +503,22 @@ impl ServerSession {
                 "Peer {} needs a protocol upgrade (incompatible_protocol). Closing the old session",
                 gate.ip
             );
+            // The change alone ends the socket: its close bans nobody.
+            gate.bans.refused(gate.session);
             return Some(Stop::Close(1005));
         }
         None
     }
 
-    /// A nes message (`_onMessage` and `_lifecycle`).
+    /// A nes message (`_onMessage` and `_lifecycle`): its bytes, or its first ones when it is over
+    /// its route's limit, and its length.
     fn message(
         &mut self,
-        bytes: &[u8],
+        (bytes, length): (&[u8], usize),
         writer: &FrameWriter,
         answers: &mpsc::UnboundedSender<(u32, Answer)>,
         closed: &SocketClosed,
+        received: &Arc<SocketBytes>,
     ) -> Option<Stop> {
         let message = match Message::parse(bytes) {
             Ok(message) => message,
@@ -411,12 +537,16 @@ impl ServerSession {
         }
         self.pinged = true;
         let now = Instant::now();
+        let kept_for = received.kept_for();
+        if !kept_for.is_zero() {
+            self.excused_until = self.excused_until.max(now.checked_add(kept_for));
+        }
         match message.kind {
             Kind::Ping => {
                 let last = self.last_ping.replace(now);
                 let limit = last.and_then(|last| last.checked_add(PING_LIMIT));
                 limit
-                    .filter(|limit| now < *limit)
+                    .filter(|limit| now < *limit && !self.excuse_ping(now))
                     .and(end("Exceeded ping limit"))
             }
             Kind::Hello => self.hello(&message, writer),
@@ -442,13 +572,28 @@ impl ServerSession {
                 let plugins = Arc::clone(&self.parts.plugins);
                 let (ip, session, answers) = (self.parts.ip, self.parts.id, answers.clone());
                 let (id, payload, closed) = (message.id, message.payload, closed.clone());
+                let missing = length.saturating_sub(bytes.len());
+                let waiting = received.waiting(payload.len());
+                let until = self.excused_until.filter(|until| now < *until);
+                let reading = Arc::clone(&self.reading).try_lock_owned().ok();
+                let pace = until.zip(reading);
                 tokio::spawn(async move {
-                    let answer = plugins.handle(route, payload, ip, session, closed).await;
+                    let payload = (payload, missing);
+                    let answer = (plugins.answer(route, payload, ip, session, closed, pace)).await;
+                    drop(waiting);
                     let _ = answers.send((id, answer));
                 });
                 None
             }
         }
+    }
+
+    /// Whether a ping at `now`, too soon after the last one, is excused: the node kept the socket
+    /// waiting, and the peer's answers to the heartbeats of that time come together.
+    fn excuse_ping(&mut self, now: Instant) -> bool {
+        let excused = self.excused > 0 && self.excused_until.is_some_and(|until| now < until);
+        self.excused = self.excused.saturating_sub(u32::from(excused));
+        excused
     }
 
     /// The hello (`_processHello`).

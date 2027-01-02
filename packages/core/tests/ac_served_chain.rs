@@ -25,6 +25,8 @@
 
 #[path = "../../blockchain/tests/common/mod.rs"]
 mod common;
+#[path = "../../api/tests/common/described.rs"]
+mod described;
 #[path = "../../blockchain/tests/lifted/mod.rs"]
 mod lifted;
 
@@ -288,6 +290,7 @@ impl Served {
             })
             .await;
         let value = serde_json::from_slice(&response.body).expect("a JSON answer");
+        described::check(path, response.status, &value);
         (response.status, value)
     }
 

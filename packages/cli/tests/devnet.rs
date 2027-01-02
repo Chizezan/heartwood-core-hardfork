@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use heartwood_cli::config_forger;
 use heartwood_cli::devnet::{
     self, Consistency, Failover, InitOptions, LogStream, Manifest, NodeSelection, Tools,
 };
@@ -70,6 +71,8 @@ struct Ops {
     calls: RefCell<Vec<String>>,
     statuses: RefCell<BTreeMap<String, SupervisedStatus>>,
     envs: RefCell<BTreeMap<String, Env>>,
+    /// Whether every stop fails.
+    stuck: Cell<bool>,
 }
 
 impl Ops {
@@ -108,6 +111,9 @@ impl ProcessOps for Ops {
     fn stop(&self, instance: &Instance) -> Result<(), ProcessError> {
         let name = instance.name();
         self.calls.borrow_mut().push(format!("stop {name}"));
+        if self.stuck.get() {
+            return Err(ProcessError::NotRunning { name });
+        }
         if !self.running(&name) {
             return Err(ProcessError::NotRunning { name });
         }
@@ -318,7 +324,7 @@ fn node_id_of(k: usize) -> String {
 
 /// A file of the devnet as JSON.
 fn json_file(bench: &Bench, path: &str) -> Value {
-    serde_json::from_str(&bench.file(path)).unwrap()
+    heartwood_crypto::utils::json::parse(&bench.file(path)).unwrap()
 }
 
 /// Node 3's `peers.json` in a five-node devnet: the other four with their node ids.
@@ -405,6 +411,11 @@ fn init_writes_five_validators_with_the_split_the_files_and_the_manifest() {
         validators_file(23, 33)
     );
     assert_eq!(mode(&bench, "node3/config/validators.json"), 0o600);
+    // The checks before a forger's start take the generated file.
+    let keys = bench.root.join("node3/config");
+    let shown = config_forger::describe_for_start(&keys, "devnet", "node3").unwrap();
+    assert_eq!(shown.len(), 11);
+    assert_eq!(config_forger::unknown_names(&keys).unwrap(), [""; 0]);
     // The node key is the first hosted validator's node seed, and the manifest names its id.
     let key = json_file(&bench, "node3/config/node-key.json");
     assert_eq!(key["format"], "heartwood-node-key/1");
@@ -1556,10 +1567,10 @@ fn listing(root: &Path) -> String {
 }
 
 /// SHA-256 of the five-validator devnet listing, including the version in `devnet.json`.
-/// For 0.2.3 only that manifest field changed in both listings. Restoring its previous value
-/// reproduces the two 0.2.2 digests.
+/// For 0.2.4 only that manifest field changed in both listings. Restoring its previous value
+/// reproduces the two 0.2.3 digests.
 const DEFAULT_DEVNET_LISTING_SHA256: &str =
-    "844c46316c0b24a8343aed55b29089989e68d22f0201f309a51897086c1e80e1";
+    "4f14af55306e110a9f97a379be6739e6b14642f3dabf247834e233ff5f2e53ec";
 
 #[test]
 fn the_default_devnet_is_byte_for_byte_the_one_it_always_was() {
@@ -1584,7 +1595,7 @@ fn the_default_devnet_is_byte_for_byte_the_one_it_always_was() {
 
 /// The same listing with only `--rounds-by-slot` enabled.
 const BY_SLOT_DEVNET_LISTING_SHA256: &str =
-    "9dde360275922aaf11441d35aff42c279a4ea3ce9ac0b630ca4a8cfd356339f5";
+    "c7754ce802f37a65f446e7892617481c207030f53390a1066cbafd71b41a3c39";
 
 #[test]
 fn the_devnet_by_slot_without_the_fields_option_is_byte_for_byte_the_one_it_was() {
@@ -2784,8 +2795,8 @@ fn a_forced_init_that_fails_to_build_leaves_the_old_devnet_whole() {
             devnet::init(&bench.root, &forced, &NetworkGenerator, tools)
         })
     };
-    // An entry the chain's loader refuses, and an epoch that is no time: both are judged once the
-    // old devnet's files are out of the way.
+    // An entry the chain's loader refuses, and an epoch that is no time: both are judged while the
+    // new devnet is made.
     let unknown = InitOptions {
         milestone_entries: vec!["54:noSuchKey=1".parse().expect("a setting")],
         ..options(5)
@@ -2799,15 +2810,135 @@ fn a_forced_init_that_fails_to_build_leaves_the_old_devnet_whole() {
         assert_eq!(listing(&bench.root), before);
         assert_eq!(Manifest::read(&bench.root).unwrap(), old);
     }
-    // The files of an init that did not finish are not guessed about.
-    let left = bench.root.join(".init-aside");
-    fs::create_dir(&left).unwrap();
-    let refused = init(options(5)).unwrap_err();
-    assert!(refused.to_string().contains(".init-aside"), "{refused}");
-    fs::remove_dir(&left).unwrap();
-    assert_eq!(listing(&bench.root), before);
+    // What a stopped init left does not block the next one: its own folder goes, and the one of an
+    // earlier version, which may hold the only copy of a devnet, stays as it is.
+    let (own, earlier) = (bench.root.join(".init-new"), bench.root.join(".init-aside"));
+    for left in [&own, &earlier] {
+        fs::create_dir_all(left.join("node1")).unwrap();
+        fs::write(left.join("node1/kept"), "half").unwrap();
+    }
     assert_eq!(init(options(5)).unwrap().nodes.len(), 5);
-    assert!(fs::symlink_metadata(&left).is_err());
+    assert!(fs::symlink_metadata(&own).is_err());
+    assert_eq!(bench.file(".init-aside/node1/kept"), "half");
+}
+
+/// A generator that first does something else, as while a real one is at work.
+struct During<'a> {
+    chain: &'a FakeChain,
+    act: &'a dyn Fn(),
+}
+
+impl ChainGenerator for During<'_> {
+    fn generate(
+        &self,
+        options: &heartwood_cli::seams::GenerateOptions,
+        clock: &dyn heartwood_kernel::Clock,
+    ) -> Result<heartwood_cli::seams::Generated, heartwood_cli::errors::NetworkError> {
+        (self.act)();
+        self.chain.generate(options, clock)
+    }
+}
+
+impl Bench {
+    /// `init --force` of two validators, `act` run while the new chain is made.
+    fn force_during(&self, act: &dyn Fn()) -> Result<Manifest, DevnetError> {
+        let forced = InitOptions {
+            force: true,
+            ..options(2)
+        };
+        let chain = &self.chain;
+        let during = During { chain, act };
+        self.with(|tools| devnet::init(&self.root, &forced, &during, tools))
+    }
+}
+
+/// The files of a devnet at a moment when a new one is made in its place are those a killed
+/// command leaves: a copy of them is a devnet that starts, and `init --force` works in it.
+#[test]
+fn an_init_or_a_regeneration_killed_while_it_builds_leaves_the_old_devnet_usable() {
+    let bench = Bench::new("killed");
+    bench.api.every(2, &["genesis"]);
+    let copies = scratch("killed-copies");
+    let copy = |name: &str| {
+        let done = std::process::Command::new("cp")
+            .arg("-a")
+            .args([&bench.root, &copies.join(name)])
+            .status();
+        assert!(done.unwrap().success());
+    };
+    let old = bench.init(&options(2)).unwrap();
+    bench.force_during(&|| copy("init")).unwrap();
+    bench.force_during(&|| {}).unwrap();
+    let (chain, act) = (&bench.chain, &|| copy("regenerate"));
+    let during = During { chain, act };
+    bench
+        .with_generator(&during, |tools| {
+            devnet::regenerate(&bench.root, Some("again"), tools)
+        })
+        .unwrap();
+    for name in ["init", "regenerate"] {
+        let root = copies.join(name);
+        bench.ops.statuses.borrow_mut().clear();
+        bench
+            .with(|tools| devnet::start(&root, &bench.all(), tools))
+            .unwrap_or_else(|error| panic!("{name}: the old devnet does not start: {error}"));
+        let kept = Manifest::read(&root).unwrap();
+        assert_eq!(kept.genesis_hash, old.genesis_hash, "{name}");
+        let forced = InitOptions {
+            force: true,
+            ..options(1)
+        };
+        let again = bench.with(|tools| devnet::init(&root, &forced, &bench.chain, tools));
+        assert_eq!(again.unwrap().nodes.len(), 1, "{name}");
+        assert!(!root.join("node2").exists(), "{name}");
+        let left = fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name());
+        assert_eq!(left.count(), 3, "{name}: devnet.json, genesis and node1");
+    }
+}
+
+#[test]
+fn what_starts_while_a_new_devnet_is_made_is_stopped_before_the_exchange() {
+    let bench = Bench::new("started-meanwhile");
+    bench.init(&options(2)).unwrap();
+    let online = || {
+        bench
+            .ops
+            .set("node1-devnet-relay", SupervisedStatus::Online)
+    };
+    bench.force_during(&online).unwrap();
+    assert_eq!(bench.ops.calls(), ["stop node1-devnet-relay"]);
+    // One that does not stop keeps its files.
+    let before = listing(&bench.root);
+    let stuck = || {
+        online();
+        bench.ops.stuck.set(true);
+    };
+    assert!(bench.force_during(&stuck).is_err());
+    assert_eq!(listing(&bench.root), before);
+}
+
+#[test]
+fn a_second_init_or_a_late_first_start_is_refused_while_a_new_devnet_is_made() {
+    let bench = Bench::new("two-at-once");
+    bench.init(&options(2)).unwrap();
+    bench.api.every(2, &["genesis"]);
+    let before = listing(&bench.root);
+    let second = || {
+        let refused = bench.force_during(&|| {}).unwrap_err().to_string();
+        assert!(refused.contains("another command"), "{refused}");
+        bench.clock.set(T0 + 60_000);
+        let late = bench.with(|tools| devnet::start(&bench.root, &bench.all(), tools));
+        let refused = late.unwrap_err().to_string();
+        assert!(refused.contains("another command"), "{refused}");
+        let own = listing(&bench.root);
+        let own: Vec<&str> = own
+            .lines()
+            .filter(|l| !l.starts_with(".init-new"))
+            .collect();
+        assert_eq!(own.join("\n"), before);
+    };
+    let made = bench.force_during(&second).unwrap();
+    assert_eq!(Manifest::read(&bench.root).unwrap(), made);
 }
 
 /// A devnet whose recorded release names `entry` in place of the one it made: the node file still
@@ -2833,12 +2964,15 @@ fn a_late_first_start_whose_release_is_refused_is_refused_again() {
             devnet::start(&bench.root, &bench.all(), tools)
         })
     };
+    let before = listing(&bench.root);
     bench.clock.set(T0 + 60_000);
-    assert!(start().is_err());
-    // The manifest is the one before the start: the node files it made differ from it.
+    // Nothing is written: each start is refused for the release, not for files it left.
+    for _ in 0..2 {
+        let refused = start().unwrap_err().to_string();
+        assert!(refused.contains("noSuchKey"), "{refused}");
+        assert_eq!(listing(&bench.root), before);
+    }
     assert_eq!(Manifest::read(&bench.root).unwrap(), recorded);
-    let refused = start().unwrap_err().to_string();
-    assert!(refused.contains("differs from the manifest"), "{refused}");
     assert!(
         bench
             .ops
@@ -2846,6 +2980,14 @@ fn a_late_first_start_whose_release_is_refused_is_refused_again() {
             .iter()
             .all(|call| !call.starts_with("start"))
     );
+    // The chain it has still starts.
+    let keep = devnet::StartOptions {
+        keep_epoch: true,
+        no_wait: false,
+    };
+    bench
+        .with(|tools| devnet::start_with(&bench.root, &bench.all(), &keep, tools))
+        .unwrap();
 }
 
 #[test]

@@ -8,7 +8,7 @@ mod common;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 /// A scratch home and its five directories.
 struct Node {
@@ -478,6 +478,123 @@ fn install_persists_the_assertion_and_warns_only_about_missing_records() {
     assert!(!out.join("unit-devnet-relay.service").exists());
 }
 
+/// A core whose profile lists the forger signs as a forger does: a validator with no signing record
+/// is named when its unit is written, with the command that says it never signed, and the unit
+/// takes `--never-signed` under the forger's checks. A core whose profile lists none, a relay and an
+/// indexer get no warning and no such flag.
+#[test]
+fn a_core_that_runs_a_forger_is_warned_of_missing_records_and_takes_the_assertion() {
+    use heartwood_forger::first_start::NEVER_SIGNED_RISK;
+    use heartwood_forger::signing_record_by_validator::record_path;
+    use heartwood_primitives::{Address, Hrp};
+    use serde_json::json;
+
+    let node = Node::new("core-never-signed");
+    let (config, data) = (node.root.join("config"), node.root.join("data"));
+    let out = node.root.join("unit files");
+    let instance = ["--token", "unit", "--network", "devnet"];
+    let published = node.run(&[&["config", "publish"][..], &instance].concat());
+    assert!(published.status.success(), "{}", text(&published.stderr));
+    let app = config.join("app.json");
+    let with_forger = fs::read_to_string(&app).unwrap();
+    let crypto = config.join("crypto");
+    fs::create_dir(&crypto).unwrap();
+    for (name, body) in [
+        (
+            "network.json",
+            r#"{"name":"devnet","chainId":1,"hrp":"tice","epoch":"2026-01-01T00:00:00Z"}"#,
+        ),
+        (
+            "milestones.json",
+            r#"{"milestones":[{"height":1,"activeValidators":6,"blockTime":8,"finality.roundsBySlot":true}]}"#,
+        ),
+        ("genesisBlock.json", "{}"),
+        ("exceptions.json", "{}"),
+    ] {
+        fs::write(crypto.join(name), body).unwrap();
+    }
+    let (a, b) = (Address::from_bytes([4; 32]), Address::from_bytes([5; 32]));
+    let (first, second) = (a.to_text(Hrp::Tice), b.to_text(Hrp::Tice));
+    let held = |address: &str, id: &str| json!({"address": address, "consensus": {"keystore": "unused.key", "keyId": id.repeat(32)}});
+    let keys = config.join("validators.json");
+    let validators = [held(&first, "04"), held(&second, "05")];
+    let document = json!({"format": "heartwood-validator-keys/1", "validators": validators});
+    fs::write(&keys, document.to_string()).unwrap();
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o600)).unwrap();
+    let record = record_path(&data, &b);
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    fs::write(&record, []).unwrap();
+
+    let install = |role: &str, more: &[&str]| {
+        let head = ["service", "install", "--role", role];
+        let dir = ["--out", out.to_str().unwrap()];
+        node.run(&[&head[..], &instance, &dir, more].concat())
+    };
+    let unit = |role: &str| out.join(format!("unit-devnet-{role}.service"));
+    let missing = format!("missing signing records for {first}.");
+    let command = format!(
+        "heartwood service install --role core --token unit --network devnet --out '{}' --never-signed {first}",
+        out.display()
+    );
+    let warned = |said: &Output| {
+        let stderr = text(&said.stderr);
+        assert!(said.status.success(), "{stderr}");
+        assert!(stderr.contains(&missing), "{stderr:?}");
+        assert!(stderr.contains(&command), "{stderr:?}");
+    };
+    let plain = install("core", &[]);
+    warned(&plain);
+    let written = fs::read_to_string(unit("core")).unwrap();
+    assert!(!written.contains("--never-signed"), "{written}");
+    warned(&install("core", &["--dry-run"]));
+
+    // The assertion the warning gives: taken, with the risk said, and in the unit's command.
+    let asserted = install("core", &["--never-signed", &first]);
+    let stderr = text(&asserted.stderr);
+    assert!(asserted.status.success(), "{stderr}");
+    assert_eq!(stderr.trim(), format!("Warning: {NEVER_SIGNED_RISK}"));
+    let written = fs::read_to_string(unit("core")).unwrap();
+    let ends = format!(" core run --token=unit --network=devnet --never-signed {first}");
+    let line = written.lines().find(|line| line.starts_with("ExecStart="));
+    assert!(line.unwrap().ends_with(&ends), "{written}");
+
+    // An address this core does not hold is refused, and the unit stays as it was.
+    let stranger = Address::from_bytes([6; 32]).to_text(Hrp::Tice);
+    let refused = install("core", &["--never-signed", &stranger]);
+    assert!(!refused.status.success());
+    assert!(text(&refused.stderr).contains(&stranger));
+    assert_eq!(fs::read_to_string(unit("core")).unwrap(), written);
+
+    // A profile that does not read counts as one that lists the forger.
+    fs::write(&app, "{").unwrap();
+    warned(&install("core", &[]));
+
+    // No forger in the core's profile: nothing to warn of, and nothing to assert.
+    let mut without: serde_json::Value = serde_json::from_str(&with_forger).unwrap();
+    let plugins = without["core"]["plugins"].as_array_mut().unwrap();
+    plugins.retain(|plugin| plugin["package"] != "heartwood-forger");
+    fs::write(&app, without.to_string()).unwrap();
+    for role in ["core", "relay", "indexer"] {
+        let plain = install(role, &[]);
+        assert!(plain.status.success(), "{role}: {}", text(&plain.stderr));
+        assert_eq!(text(&plain.stderr), "", "{role}");
+        let written = fs::read_to_string(unit(role)).unwrap();
+        for more in [&["--never-signed"][..], &["--never-signed", &first]] {
+            let refused = install(role, more);
+            let stderr = text(&refused.stderr);
+            assert!(!refused.status.success(), "{role}");
+            assert!(stderr.contains("--role core"), "{role}: {stderr}");
+            assert_eq!(fs::read_to_string(unit(role)).unwrap(), written, "{role}");
+        }
+    }
+    // With a record of each validator there is nothing to warn of.
+    fs::write(&app, &with_forger).unwrap();
+    fs::write(record_path(&data, &a), []).unwrap();
+    let plain = install("core", &[]);
+    assert!(plain.status.success());
+    assert_eq!(text(&plain.stderr), "");
+}
+
 #[cfg(feature = "devnet")]
 #[test]
 #[ignore = "integration"]
@@ -922,6 +1039,34 @@ fn guide_network_generation_and_doctor_role_selection() {
     assert_eq!(absent["findings"][1]["status"], "fail");
 }
 
+/// The doctor names a broken `config.json` also when both flags say which node it looks at, and
+/// the commands that only need those flags do not read it.
+#[test]
+fn the_doctor_names_a_broken_config_json_whatever_flags_it_gets() {
+    let node = Node::new("doctor-broken-config-json");
+    let both = ["--token", "t", "--network", "devnet"];
+    let published = node.run(&[&["config", "publish"][..], &both].concat());
+    assert!(published.status.success(), "{}", text(&published.stderr));
+    let file = node.root.join("config/config.json");
+    let whole = fs::read(&file).unwrap();
+    fs::write(&file, "{\"token\": \"t\"").unwrap();
+    for flags in [&both[..], &both[..2], &both[2..], &[]] {
+        let refused = node.run(&[&["doctor"][..], flags].concat());
+        let stderr = text(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(3), "{flags:?}: {stderr}");
+        assert!(
+            stderr.contains("config.json is not valid"),
+            "{flags:?}: {stderr}"
+        );
+        assert!(refused.stdout.is_empty(), "{flags:?}");
+    }
+    let paths = node.run(&[&["env", "paths"][..], &both].concat());
+    assert!(paths.status.success(), "{}", text(&paths.stderr));
+    fs::write(&file, whole).unwrap();
+    let checked = node.run(&[&["doctor", "--check", "process.roles"][..], &both].concat());
+    assert!(!checked.stdout.is_empty(), "{}", text(&checked.stderr));
+}
+
 #[test]
 fn guide_log_follow_reads_each_replacement_from_its_first_byte() {
     use std::io::{BufRead, BufReader, Write};
@@ -1040,5 +1185,267 @@ fn version_exits_quietly_when_the_pipe_reader_has_already_closed() {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
+    }
+}
+
+/// A pipe whose reader is gone.
+fn closed() -> std::io::PipeWriter {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer
+}
+
+/// An output that takes nothing, as a file on a full disk.
+fn full() -> fs::File {
+    fs::File::options().write(true).open("/dev/full").unwrap()
+}
+
+/// What a command whose output is [`full`] says of it.
+const UNWRITTEN: &str = "the output cannot be written: No space left on device (os error 28)";
+
+/// `log` ends quietly when its reader is gone, before the first line or while it follows, names the
+/// output when that fails otherwise, and the log's file only when that cannot be read.
+#[test]
+fn log_tells_its_output_from_the_log_file() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let node = Node::new("log-output");
+    let log = node.root.join("log/heartwood-devnet-relay-out.log");
+    fs::create_dir(log.parent().unwrap()).unwrap();
+    fs::write(&log, "one\ntwo\n").unwrap();
+    let line = ["relay", "log", "--network", "devnet"];
+    let once = [&line[..], &["--no-follow"]].concat();
+
+    let gone = node.command(&once).stdout(closed()).output().unwrap();
+    assert_eq!(gone.status.code(), Some(0), "{}", text(&gone.stderr));
+    assert_eq!(text(&gone.stderr), "");
+    let unwritten = node.command(&once).stdout(full()).output().unwrap();
+    assert_eq!(unwritten.status.code(), Some(1));
+    assert_eq!(text(&unwritten.stderr), format!("{UNWRITTEN}\n"));
+
+    let mut follower = node
+        .command(&line)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = BufReader::new(follower.stdout.take().unwrap()).lines();
+    // The header and the two lines there are; the reader goes with them.
+    let read: Vec<String> = lines.take(3).map(Result::unwrap).collect();
+    assert_eq!(read[1..], ["one", "two"]);
+    let mut more = fs::OpenOptions::new().append(true).open(&log).unwrap();
+    writeln!(more, "three").unwrap();
+    let ended = (0..200).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        follower.try_wait().unwrap().is_some()
+    });
+    if !ended {
+        follower.kill().unwrap();
+    }
+    let follower = follower.wait_with_output().unwrap();
+    assert!(ended, "the follower did not end with its reader");
+    assert_eq!(text(&follower.stderr), "");
+    assert_eq!(follower.status.code(), Some(0));
+
+    // A log that cannot be read, here a directory in its place, is named.
+    fs::remove_file(&log).unwrap();
+    fs::create_dir(&log).unwrap();
+    let unread = node.run(&once);
+    assert_eq!(unread.status.code(), Some(1));
+    let named = format!("{} cannot be read or written: ", log.display());
+    assert!(text(&unread.stderr).starts_with(&named), "{unread:?}");
+}
+
+/// The commands of a node in turn, each with the exit status it has when its output is full: 0 when
+/// it had something to do and did it, another when its answer is lost. `INSTANCE` stands for the
+/// instance's flags and `ROOT` for the node's root; with an output, or a closed one, each ends with 0.
+const COMMANDS: [(&str, i32); 28] = [
+    ("config publish INSTANCE", 0),
+    ("config node-key INSTANCE", 0),
+    ("config node-key --show-node-id INSTANCE", 1),
+    ("config forger --address VALIDATOR INSTANCE", 0),
+    (
+        "config forger --address VALIDATOR INSTANCE --next-consensus-seed",
+        0,
+    ),
+    (
+        "config forger --address VALIDATOR INSTANCE --promote-consensus-seed",
+        0,
+    ),
+    (
+        "key new ROOT/a.key --passphrase-file ROOT/pass --memory-mib 19 --iterations 2",
+        0,
+    ),
+    ("key inspect ROOT/a.key", 1),
+    (
+        "service install --role relay --out ROOT/units --dry-run INSTANCE",
+        1,
+    ),
+    ("service install --role relay --out ROOT/units INSTANCE", 0),
+    (
+        "service uninstall --role relay --out ROOT/units INSTANCE",
+        0,
+    ),
+    ("pool clear --yes INSTANCE", 0),
+    ("env set --key HEARTWOOD_LOG_LEVEL --value info INSTANCE", 0),
+    ("env get --key HEARTWOOD_LOG_LEVEL INSTANCE", 1),
+    ("env list INSTANCE", 1),
+    ("env paths INSTANCE", 1),
+    ("status INSTANCE", 1),
+    ("status --json INSTANCE", 1),
+    ("relay status INSTANCE", 1),
+    ("relay stop INSTANCE", 0),
+    ("checkpoint show INSTANCE", 1),
+    ("checkpoint show --json INSTANCE", 1),
+    // 3 is the doctor's own status of a run that gave no verdict.
+    ("doctor --json --check process.roles INSTANCE", 3),
+    ("doctor checks", 3),
+    ("doctor --help", 3),
+    ("version", 1),
+    ("--help", 1),
+    ("relay run --help", 1),
+];
+
+/// Run [`COMMANDS`] on a new node, each with the output `output` gives, and hand each command, what
+/// came of it and the status it has when its output is full to `check`; then look at what the
+/// commands that write files left.
+fn run_commands(test: &str, output: fn() -> Stdio, check: fn(&str, &Output, i32)) {
+    use heartwood_primitives::{Address, Hrp};
+
+    let node = Node::new(test);
+    fs::set_permissions(&node.root, fs::Permissions::from_mode(0o700)).unwrap();
+    let pass = node.root.join("pass");
+    fs::write(&pass, "a scratch passphrase").unwrap();
+    fs::set_permissions(&pass, fs::Permissions::from_mode(0o600)).unwrap();
+    let validator = Address::from_bytes([4; 32]).to_text(Hrp::Tice);
+    let consensus = || {
+        let keys = fs::read(node.root.join("config/validators.json")).unwrap();
+        let keys: serde_json::Value = serde_json::from_slice(&keys).unwrap();
+        keys["validators"][0]["consensus"].clone()
+    };
+    let mut first = serde_json::Value::Null;
+    for (command, unwritten) in COMMANDS {
+        let line = command
+            .replace("INSTANCE", "--token out --network devnet")
+            .replace("VALIDATOR", &validator)
+            .replace("ROOT", node.root.to_str().unwrap());
+        let args: Vec<&str> = line.split_whitespace().collect();
+        let out = node.command(&args).stdout(output()).output().unwrap();
+        check(command, &out, unwritten);
+        let unit = node.root.join("units/out-devnet-relay.service");
+        match args[..] {
+            ["config", "forger", ..] if first.is_null() => first = consensus(),
+            ["service", "install", ..] => assert_eq!(unit.exists(), unwritten == 0, "{command}"),
+            ["service", "uninstall", ..] => assert!(!unit.exists()),
+            _ => {}
+        }
+    }
+    for file in ["config/node-key.json", "a.key", "temp/clear-pool.lock"] {
+        assert!(node.root.join(file).is_file(), "{file}");
+    }
+    // The seed that was added is the enacted one.
+    assert!(!first.is_null() && consensus() != first);
+}
+
+/// No command aborts when the reader of its output is gone: it does what it does with a reader, and
+/// says nothing of it.
+#[test]
+fn a_closed_output_ends_every_command_as_an_open_one_does() {
+    run_commands(
+        "closed-output",
+        || closed().into(),
+        |command, out, _| {
+            let said = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(0), "{command}: {out:?}");
+            assert!(!said.contains("output"), "{command}: {said}");
+        },
+    );
+}
+
+/// A command whose answer could not be written fails and names the output; one that did its work
+/// keeps its exit status, and says that the output is missing.
+#[test]
+fn a_full_output_fails_the_commands_whose_answer_it_was() {
+    run_commands(
+        "full-output",
+        || full().into(),
+        |command, out, unwritten| {
+            let said = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(unwritten), "{command}: {out:?}");
+            let ends = match (unwritten, command) {
+                (0, "env set --key HEARTWOOD_LOG_LEVEL --value info INSTANCE") => String::new(),
+                (0, _) => format!("warning: {UNWRITTEN}; what the command had to do is done\n"),
+                _ => format!("{UNWRITTEN}\n"),
+            };
+            assert!(said.ends_with(&ends), "{command}: {said}");
+            assert_eq!(
+                said.contains("output"),
+                !ends.is_empty(),
+                "{command}: {said}"
+            );
+        },
+    );
+}
+
+/// A command that fails, or a role or a supervisor that cannot start, ends with its own exit status
+/// also when nothing takes its error.
+#[test]
+fn a_closed_or_full_console_changes_no_exit_status_of_a_failure() {
+    let node = Node::new("failures-unheard");
+    // The supervisor's run directory cannot be made.
+    fs::write(node.root.join("data"), "").unwrap();
+    for (line, status) in [
+        ("relay run --network devnet", 1),
+        ("forger run --network devnet", 1),
+        (
+            "supervise --role relay --token out --network devnet -- true",
+            1,
+        ),
+        ("checkpoint verify --network devnet", 2),
+        ("top", 1),
+        ("top --json", 1),
+        ("top --token ../elsewhere", 2),
+        ("log all", 2),
+        ("env get --key absent --network devnet", 1),
+        ("key inspect absent.key", 1),
+        ("internal parse-argv -- heartwood absent", 2),
+        ("absent", 2),
+    ] {
+        let args: Vec<&str> = line.split_whitespace().collect();
+        let open = node.run(&args);
+        assert_eq!(open.status.code(), Some(status), "{line}: {open:?}");
+        assert!(!open.stderr.is_empty(), "{line}");
+        for (what, out, err) in [
+            ("closed", Stdio::from(closed()), Stdio::from(closed())),
+            ("full", full().into(), full().into()),
+        ] {
+            let ended = node.command(&args).stdout(out).stderr(err).status();
+            assert_eq!(ended.unwrap().code(), Some(status), "{line}: {what}");
+        }
+    }
+}
+
+/// The doctor's server ends with the client that no longer reads it, as it ends with its input.
+#[test]
+fn the_doctors_server_ends_quietly_with_its_client() {
+    use std::io::Write;
+
+    let node = Node::new("mcp-output");
+    for (output, status) in [(Stdio::from(closed()), 0), (full().into(), 3)] {
+        let mut server = node
+            .command(&["doctor", "mcp", "--network", "devnet"])
+            .stdin(Stdio::piped())
+            .stdout(output)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        // Held open: the server ends for its output.
+        let mut input = server.stdin.take().unwrap();
+        writeln!(input, "{request}").unwrap();
+        let ended = server.wait_with_output().unwrap();
+        assert_eq!(ended.status.code(), Some(status), "{ended:?}");
+        assert_eq!(ended.stderr.is_empty(), status == 0, "{ended:?}");
+        drop(input);
     }
 }

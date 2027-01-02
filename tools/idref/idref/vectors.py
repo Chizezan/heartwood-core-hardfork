@@ -97,6 +97,7 @@ class Ctx:
         self.counts: Dict[Tuple[str, str], int] = {}
         self.mismatches: List[str] = []  # expectations a generator set that the model did not meet
         self.seen_inputs: Dict[tuple, str] = {}
+        self.repeats: List[str] = []  # the records `add` dropped: class, operation and note
 
     def add(self, cls: str, opname: str, input_, output, note: str) -> None:
         if (cls, opname) not in OPS:
@@ -107,6 +108,7 @@ class Ctx:
         if key in self.seen_inputs:
             if self.seen_inputs[key] != dumps(output):
                 raise AssertionError("the same input has two outputs: %s/%s: %s" % (cls, opname, note))
+            self.repeats.append("%s/%s: %s" % (cls, opname, note))
             return
         self.seen_inputs[key] = dumps(output)
         self.records.setdefault(cls, []).append(record)
@@ -287,6 +289,8 @@ def cmd_generate(out_dir: str) -> int:
     write_tree(files, out_dir)
     write_tree(devnet_fixture_files(), W.DEVNET_DIR)
     total = sum(len(r) for r in ctx.records.values())
+    for name in ctx.repeats:
+        print("generate: not written, its input is that of an earlier record: %s" % name)
     print("generate: %d records in %d classes, %d files, manifest %s"
           % (total, len(ctx.records), len(files), sha256_hex(files["manifest.json"])))
     return 0

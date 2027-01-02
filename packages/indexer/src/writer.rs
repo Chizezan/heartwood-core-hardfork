@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 use rusqlite::config::DbConfig;
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use thiserror::Error;
 
@@ -55,6 +55,13 @@ pub enum IndexError {
     /// SQLite refused.
     #[error("the index database: {0}")]
     Sqlite(String),
+    /// SQLite could not read or write the file for now: an I/O error, a full disk, a file that is
+    /// locked or cannot be opened, or no memory. A start later may find it in order.
+    #[error("the index database: {0}")]
+    Storage(String),
+    /// SQLite found the file damaged. The text says what the operator does.
+    #[error("the index database: {}: check the disk first, then {}", .0, clear("the `indexer` and `database` directories of the data directory"))]
+    Damaged(String),
     /// SQLite stopped a read whose time was spent (`reader::READ_BUDGET`): the index is fine and
     /// the same read may succeed later.
     #[error("a read was stopped at its time budget")]
@@ -120,6 +127,20 @@ impl From<rusqlite::Error> for IndexError {
     fn from(error: rusqlite::Error) -> IndexError {
         if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
             return IndexError::Interrupted;
+        }
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt) {
+            return IndexError::Damaged(error.to_string());
+        }
+        if let Some(
+            ErrorCode::SystemIoFailure
+            | ErrorCode::DiskFull
+            | ErrorCode::DatabaseBusy
+            | ErrorCode::DatabaseLocked
+            | ErrorCode::CannotOpen
+            | ErrorCode::OutOfMemory,
+        ) = error.sqlite_error_code()
+        {
+            return IndexError::Storage(error.to_string());
         }
         IndexError::Sqlite(error.to_string())
     }
@@ -209,8 +230,8 @@ pub struct BlockRecord {
     pub rounds: Vec<RoundRow>,
     /// Status changes at the round opening and in the block's `VALIDATOR_RESIGN` transactions.
     pub statuses: Vec<StatusRow>,
-    /// What each voter gave each ranked validator at the snapshot the block started (empty when
-    /// the block started no round).
+    /// What each voter gave each ranked or seated validator at the snapshot the block started
+    /// (empty when the block started no round).
     pub weights: Vec<WeightRow>,
     /// What the block derived for the finality tables, on a network that enforces finality only.
     pub finality: Option<crate::finality::FinalityParts>,
@@ -795,6 +816,18 @@ impl Drop for Index {
     }
 }
 
+/// How an operator lets the indexer build its index again: `dirs` are the directories of the index
+/// and of its copy of the chain (see [`way_out`]).
+fn clear(dirs: &str) -> String {
+    format!(
+        "stop the indexer, delete {dirs} and nothing else in the data \
+         directory (the forger's signing record is kept there), and start it again to index \
+         the chain from its relay. Do this only for an indexer whose token is its own: a \
+         relay or core of the same token keeps its store in that same database directory, \
+         and deleting it deletes that store too"
+    )
+}
+
 /// What an operator does with an index file of an older schema version: the index is derived data
 /// and is not converted. The indexer's own copy of the chain lies beside the file and no longer
 /// fits an empty index (the start halts as `behind_store`), so both directories go. The data
@@ -824,13 +857,7 @@ fn way_out(found: &str, file: &Path, expected: &u32) -> String {
                 },
                 None => "the `indexer` and `database` directories of the data directory".to_owned(),
             };
-            format!(
-                ": it is not converted; stop the indexer, delete {dirs} and nothing else in the data \
-                 directory (the forger's signing record is kept there), and start it again to index \
-                 the chain from its relay. Do this only for an indexer whose token is its own: a \
-                 relay or core of the same token keeps its store in that same database directory, \
-                 and deleting it deletes that store too"
-            )
+            format!(": it is not converted; {}", clear(&dirs))
         }
         Ok(_) => ": it was written by a newer indexer".to_owned(),
         Err(_) => String::new(),

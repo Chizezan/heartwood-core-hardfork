@@ -118,10 +118,12 @@ fn registry_at(context: &Context, db: &Connection, at: Tip) -> Result<Arc<Regist
     let mut cache = names.lock().unwrap_or_else(PoisonError::into_inner);
     cache.retain(|(tip, _)| *tip != at);
     cache.insert(0, (at, Arc::clone(&built)));
-    // Drop the least recently read, but never the newest block's registry.
+    // Drop the least recently read, but never the newest block's registry: of several at its height
+    // (the blocks of a chain that was replaced there) the most recently read one.
     while cache.len() > REGISTRIES {
         let newest = cache.iter().map(|(tip, _)| tip.height).max().unwrap_or(0);
-        let Some(last) = cache.iter().rposition(|(tip, _)| tip.height != newest) else {
+        let kept = cache.iter().position(|(tip, _)| tip.height == newest);
+        let Some(last) = (0..cache.len()).rev().find(|at| Some(*at) != kept) else {
             break;
         };
         cache.remove(last);
@@ -182,7 +184,7 @@ fn cached_heights(context: &Context) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sealing::tests::support::{BlockSpec, Fixture, actor, sign};
+    use crate::sealing::tests::support::{BlockSpec, Fixture, actor, record, sign};
 
     /// Three blocks, each registering one name.
     fn fixture(name: &str) -> Fixture {
@@ -258,5 +260,49 @@ mod tests {
         let kept = cached_heights(&fixture.context);
         assert!(kept.len() <= REGISTRIES, "{kept:?}");
         assert!(kept.contains(&4), "{kept:?}");
+    }
+
+    /// Take back the block at height 4 and save another one there, which registers `name`: the id
+    /// of the block.
+    fn replace_the_tip(fixture: &mut Fixture, branch: u8, name: &str) -> [u8; 32] {
+        fixture.index.revert_to(3).expect("a revert");
+        let holder = actor();
+        let register = sign(&holder, &holder.secret, 1, 0, "", |b| {
+            b.name_register(name).unwrap()
+        });
+        let mut block = record(&BlockSpec::new(4, [7; 32], vec![register]));
+        block.id[31] = branch;
+        fixture.index.apply(&block, |_| Ok(())).expect("a block");
+        block.id
+    }
+
+    #[test]
+    fn replaced_blocks_at_one_height_do_not_pass_the_bound_and_the_block_in_the_chain_stays() {
+        let mut fixture = fixture("names-replaced");
+        let kept = |fixture: &Fixture| -> Vec<(Tip, Arc<Registry>)> {
+            fixture.context.reader.names.lock().unwrap().clone()
+        };
+        assert_eq!(total(&fixture, json!({})), 3);
+        for branch in 1..=6 {
+            let name = format!("arnica{}", char::from(b'a' + branch));
+            let id = replace_the_tip(&mut fixture, branch, &name);
+            let reply = fixture.ask("/name/list", json!({ "prefix": "arnica" }));
+            assert_eq!(reply.body["total_count"], 1, "{}", reply.body);
+            assert_eq!(reply.body["names"][0]["name"], name, "{}", reply.body);
+            let now = kept(&fixture);
+            assert!(now.len() <= REGISTRIES, "{} registries", now.len());
+            assert!(now.iter().any(|(tip, _)| tip.id == id));
+        }
+        // Reads at older blocks take the places of the replaced ones, never that of the block in
+        // the chain, whose registry is not built again.
+        let (tip, registry) = kept(&fixture).remove(0);
+        for height in [1_u32, 2, 3, 1, 2, 3] {
+            let body = json!({ "block_identifier": { "index": height } });
+            assert_eq!(total(&fixture, body), u64::from(height - 1));
+            let now = kept(&fixture);
+            assert!(now.len() <= REGISTRIES, "{} registries", now.len());
+            let (_, held) = now.iter().find(|(at, _)| *at == tip).expect("the tip");
+            assert!(Arc::ptr_eq(held, &registry));
+        }
     }
 }

@@ -14,10 +14,15 @@
 //!   order and takes the first where some key's session is ready; every relay it passes whose
 //!   sessions are missing, or not ready after the connection timeout, gets new ones; the relays
 //!   after the chosen one are left as they are. A session still inside its connection attempt is
-//!   not replaced by the next sweep, since a handshake takes more than one sweep on a slow path.
+//!   not replaced by the next sweep, since a handshake takes more than one sweep on a slow path,
+//!   and a key whose hello the relay refused (for another reason than the protocol version) is
+//!   offered again only after 10 s.
+//!   A relay whose answers used up a slot ([`RelayLink::mark_slow`]) is chosen when no other is
+//!   ready that is neither passed over nor slow, as if it were not marked, until it has answered a
+//!   round quickly ([`RelayLink::time_slow`]).
 //!   No ready relay after the sweeps is [`RelayError::HostNoResponse`]. The attestation routes
-//!   select per key ([`KeyLink`]): a key whose sessions are down on the relay the others use moves
-//!   to the next relay alone. Only these routes pass a relay over after a failed call
+//!   select nothing: each key has a link to every relay of the list ([`KeyLink`]) and is asked on
+//!   each. A failed call there passes over that relay for that key alone
 //!   ([`AttestLink::failed`]); the slot loop's calls pass a relay over (for every key at once) after
 //!   `getCurrentRound` or `getNetworkState` fails or times out, and when the loop asks
 //!   ([`RelayLink::pass_over`]); the other calls reuse the relay last selected.
@@ -103,6 +108,12 @@ const FALLBACK_SWEEP: u32 = 2;
 const DEMOTION: Duration = Duration::from_secs(30);
 /// How often the operator is told again that a relay cannot be linked.
 const WARN_EVERY: Duration = Duration::from_secs(300);
+/// How long a relay that refused the hello of a key's link is left alone before that key is
+/// offered again: a little more than a block, since the answer changes with a block at the
+/// earliest, or with the forger's files. A hello refused for its protocol version is not held back
+/// here, since the next one states another version. A relay that is down is left alone as long
+/// between two attempts of an attester whose key another relay serves.
+const LINK_PAUSE: Duration = Duration::from_secs(10);
 /// The code of a relay that refuses a hello for its protocol version (`wire.md`).
 const INCOMPATIBLE: &str = "incompatible_protocol";
 /// How many times the first plain call of a link is tried at the short pause; after that it is
@@ -167,10 +178,10 @@ pub struct Client {
     sessions: Mutex<Vec<Vec<Option<Link>>>>,
     /// The relay the calls without a key use.
     selected: AtomicUsize,
-    /// The relay each key's attestation calls use.
-    key_selected: Vec<AtomicUsize>,
     /// Until when each relay is passed over, by scope (the calls without a key, then each key).
     demoted: Mutex<Vec<Vec<Option<Instant>>>>,
+    /// Whether each relay is marked slow, for the calls without a key.
+    slow: Vec<AtomicBool>,
     /// What each relay's operator was last told of it, and when.
     warned: Vec<Told>,
     /// The same for each key's refused hellos, `[relay * keys + key]`.
@@ -179,6 +190,9 @@ pub struct Client {
     facts: Arc<Facts>,
     disposed: AtomicBool,
 }
+
+/// The link of one key: the relay's number and the key's.
+type LinkOf = (usize, usize);
 
 /// What a relay's operator was last told, and when.
 type Told = Arc<Mutex<Option<(String, Instant)>>>;
@@ -191,6 +205,9 @@ struct Link {
     /// Whether the first attempt has ended, with a link or without: a session that is not ready
     /// then is gone, since it never connects again by itself.
     settled: Arc<AtomicBool>,
+    /// Whether the relay refused the hello for another reason than its protocol version: the link
+    /// is not made again before [`LINK_PAUSE`].
+    refused: Arc<AtomicBool>,
     /// Whether the relay answered the hello and it was accepted.
     accepted: Arc<AtomicBool>,
     /// Whether a call on the link was answered: an accepted hello does not say that the relay
@@ -241,7 +258,6 @@ impl Client {
             options.activations.clone(),
             relays_len,
         ));
-        let key_selected = keys.iter().map(|_| AtomicUsize::new(0)).collect();
         let sessions = (options.relays.iter())
             .map(|_| keys.iter().map(|_| None).collect())
             .collect();
@@ -252,8 +268,8 @@ impl Client {
             dials,
             sessions: Mutex::new(sessions),
             selected: AtomicUsize::new(0),
-            key_selected,
             demoted: Mutex::new(vec![vec![None; relays_len]; keys_len.saturating_add(1)]),
+            slow: (0..relays_len).map(|_| AtomicBool::new(false)).collect(),
             warned: (0..relays_len).map(|_| Arc::default()).collect(),
             refusals: (0..relays_len.saturating_mul(keys_len))
                 .map(|_| Arc::default())
@@ -281,12 +297,13 @@ impl Client {
         self.facts.refusals()
     }
 
-    /// The attestation routes of the link of key number `key`, or `None` for a number past the
-    /// keys.
+    /// The attestation routes of the link of key number `key` to the first relay
+    /// ([`AttestLink::next_relay`] gives the others), or `None` for a number past the keys.
     pub fn key_link(self: &Arc<Client>, key: usize) -> Option<KeyLink> {
         let public = self.keys.get(key)?.identity.public_key().clone();
         Some(KeyLink {
             client: Arc::clone(self),
+            relay: 0,
             key,
             public,
         })
@@ -320,7 +337,7 @@ impl Client {
 
     /// Select a relay and give it: the first, in list order, where some key's session is ready.
     pub async fn select_host(&self) -> Result<RelayHost, RelayError> {
-        let relay = self.select(None).await?;
+        let relay = self.select().await?;
         Ok(self.host(relay))
     }
 
@@ -329,19 +346,19 @@ impl Client {
         self.host(self.selected.load(Ordering::Acquire))
     }
 
-    /// The relay for the calls of `only` (`None`: the calls without a key). Up to 10 sweeps, then
+    /// The relay for the calls without a key. Up to 10 sweeps, then
     /// one more look at what the last sweep connected.
-    async fn select(&self, only: Option<usize>) -> Result<usize, RelayError> {
+    async fn select(&self) -> Result<usize, RelayError> {
         for sweep in 1..=SELECTION_SWEEPS {
             if self.disposed.load(Ordering::Acquire) {
                 break;
             }
-            if let Some(relay) = self.sweep(only, true, sweep >= FALLBACK_SWEEP) {
+            if let Some(relay) = self.sweep(true, sweep >= FALLBACK_SWEEP) {
                 return Ok(relay);
             }
             tokio::time::sleep(SWEEP_PAUSE).await;
         }
-        if let Some(relay) = self.sweep(only, false, true) {
+        if let Some(relay) = self.sweep(false, true) {
             return Ok(relay);
         }
         let relays = &self.options.relays;
@@ -353,31 +370,69 @@ impl Client {
         Err(RelayError::host_no_response(relays))
     }
 
-    /// One pass over the relays in order: the first with a ready session that is not passed over is
-    /// chosen; with `connect`, every relay before it that has none gets sessions; with `fallback`, a
-    /// relay that is passed over is chosen when it is the only one ready.
-    fn sweep(&self, only: Option<usize>, connect: bool, fallback: bool) -> Option<usize> {
-        let mut passed_over = None;
+    /// One pass over the relays in order: the first with a ready session that is not passed over nor
+    /// marked slow is chosen, else the first that is not passed over; with `connect`, every relay
+    /// before it that has none gets sessions; with `fallback`, a relay that is passed over is chosen
+    /// when no other is ready.
+    fn sweep(&self, connect: bool, fallback: bool) -> Option<usize> {
+        let (mut slow, mut passed_over) = (None, None);
         for index in 0..self.options.relays.len() {
-            if self.ready_at(index, only, true).is_some() {
-                if !self.is_demoted(index, only) {
-                    self.choose(index, only);
+            if self.ready_at(index, None, true).is_some() {
+                if self.is_demoted(index, None) {
+                    passed_over.get_or_insert(index);
+                } else if self.is_slow(index) {
+                    slow.get_or_insert(index);
+                } else {
+                    self.selected.store(index, Ordering::Release);
                     return Some(index);
                 }
-                passed_over.get_or_insert(index);
             } else if connect {
-                self.connect_missing(index, only);
+                self.connect_missing(index, None, Duration::ZERO);
             }
         }
-        let relay = passed_over.filter(|_| fallback)?;
-        self.choose(relay, only);
+        let relay = slow.or(passed_over.filter(|_| fallback))?;
+        self.selected.store(relay, Ordering::Release);
         Some(relay)
+    }
+
+    /// Wait until an attestation call may be made on `link`: at once while its session is ready and
+    /// its relay is not passed over. While another relay serves the key this one is waited for as
+    /// long as it takes, without an error (a relay that cannot be linked has its own warning), and a
+    /// relay that is passed over gets no call. Without another, it is as for a forger with this
+    /// relay alone: a link is made at every sweep, a relay that is passed over is used from the second
+    /// sweep on, and no session after the sweeps is [`RelayError::HostNoResponse`].
+    async fn await_link(&self, link: LinkOf) -> Result<(), RelayError> {
+        let (relay, only) = (link.0, Some(link));
+        let mut sweep = 1;
+        while sweep <= SELECTION_SWEEPS && !self.disposed.load(Ordering::Acquire) {
+            let served = self.is_served_elsewhere(link);
+            if !self.is_demoted(relay, only) || (!served && sweep >= FALLBACK_SWEEP) {
+                if self.ready_at(relay, only, true).is_some() {
+                    return Ok(());
+                }
+                let pause = if served { LINK_PAUSE } else { Duration::ZERO };
+                self.connect_missing(relay, only, pause);
+            }
+            sweep = if served { 1 } else { sweep.saturating_add(1) };
+            tokio::time::sleep(SWEEP_PAUSE).await;
+        }
+        Err(RelayError::host_no_response(&[self.host(relay)]))
+    }
+
+    /// Whether the key of `link` has a ready session at another relay that is not passed over.
+    fn is_served_elsewhere(&self, (relay, key): LinkOf) -> bool {
+        (0..self.options.relays.len()).any(|other| {
+            let only = Some((other, key));
+            other != relay
+                && !self.is_demoted(other, only)
+                && self.ready_at(other, only, true).is_some()
+        })
     }
 
     /// Pass over the relay `only` last used for a while: a call on it failed. A relay that is the
     /// only one ready is still chosen; each relay has its own deadline, so passing over a second
     /// relay does not bring the first back.
-    pub(crate) fn demote(&self, only: Option<usize>) {
+    pub(crate) fn demote(&self, only: Option<LinkOf>) {
         let (scope, relay) = (scope_of(only), self.chosen(only));
         let now = Instant::now();
         let until = now.checked_add(DEMOTION).unwrap_or(now);
@@ -387,7 +442,7 @@ impl Client {
         }
     }
 
-    fn is_demoted(&self, relay: usize, only: Option<usize>) -> bool {
+    fn is_demoted(&self, relay: usize, only: Option<LinkOf>) -> bool {
         let scope = scope_of(only);
         let demoted = self.demoted.lock().unwrap_or_else(PoisonError::into_inner);
         let until = demoted
@@ -398,23 +453,13 @@ impl Client {
         until.is_some_and(|until| Instant::now() < until)
     }
 
-    /// The chosen relay's cell for the keys of `only` (`None`: every key).
-    fn selection(&self, only: Option<usize>) -> Option<&AtomicUsize> {
-        match only {
-            None => Some(&self.selected),
-            Some(key) => self.key_selected.get(key),
-        }
+    fn is_slow(&self, relay: usize) -> bool {
+        (self.slow.get(relay)).is_some_and(|slow| slow.load(Ordering::Acquire))
     }
 
-    fn choose(&self, relay: usize, only: Option<usize>) {
-        if let Some(slot) = self.selection(only) {
-            slot.store(relay, Ordering::Release);
-        }
-    }
-
-    fn chosen(&self, only: Option<usize>) -> usize {
-        self.selection(only)
-            .map_or(0, |slot| slot.load(Ordering::Acquire))
+    /// The relay of a call: the link's own, or the one last selected for the calls without a key.
+    fn chosen(&self, only: Option<LinkOf>) -> usize {
+        only.map_or_else(|| self.selected.load(Ordering::Acquire), |(relay, _)| relay)
     }
 
     fn host(&self, relay: usize) -> RelayHost {
@@ -435,12 +480,12 @@ impl Client {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The first ready session at `relay` among the keys of `only` (`None`: every key). With
+    /// The first ready session at `relay` of the key of `only` (`None`: of any key). With
     /// `judged` (the choice of a host) its hello must also have been answered and accepted. This
     /// differs from the reference, whose `_isReady` holds from the socket's upgrade on
     /// ([`Session::is_ready`], unchanged for every other caller): the forger does not choose a
     /// relay whose hello is not yet judged, since the relay may state another chain.
-    fn ready_at(&self, relay: usize, only: Option<usize>, judged: bool) -> Option<Session> {
+    fn ready_at(&self, relay: usize, only: Option<LinkOf>, judged: bool) -> Option<Session> {
         let sessions = self.sessions();
         let mut links = in_scope(sessions.get(relay)?, only);
         links
@@ -450,13 +495,15 @@ impl Client {
             .map(|link| link.session.clone())
     }
 
-    /// New sessions at `relay` for the keys of `only` whose session is missing, or is not ready
-    /// after its connection attempt had its time. The check and the replacement are one step under
+    /// New sessions at `relay` for the key of `only` (`None`: every key) whose session is missing, or
+    /// is not ready after its connection attempt had its time (`pause` from its start at the
+    /// earliest), or after [`LINK_PAUSE`] when the relay refused the
+    /// key's hello. The check and the replacement are one step under
     /// the lock, and none is made once the client is disposed of, so concurrent selections never
     /// replace each other's new sessions and none outlives `dispose`.
-    fn connect_missing(&self, relay: usize, only: Option<usize>) {
+    fn connect_missing(&self, relay: usize, only: Option<LinkOf>, pause: Duration) {
         for key in 0..self.keys.len() {
-            if only.is_some_and(|only| only != key) {
+            if only.is_some_and(|(_, only)| only != key) {
                 continue;
             }
             let mut sessions = self.sessions();
@@ -468,7 +515,12 @@ impl Client {
             };
             let stale = slot.as_ref().is_none_or(|link| {
                 let gone = link.settled.load(Ordering::Acquire);
-                !link.session.is_ready() && (gone || link.opened.elapsed() >= OPEN_TIMEOUT)
+                let wait = match link.refused.load(Ordering::Acquire) {
+                    true => LINK_PAUSE,
+                    false if gone => pause,
+                    false => OPEN_TIMEOUT.max(pause),
+                };
+                !link.session.is_ready() && link.opened.elapsed() >= wait
             });
             if !stale || self.facts.held_off(relay) {
                 continue;
@@ -534,6 +586,8 @@ impl Client {
             Session::connect_hello(address, options, Some(exchange), on_error, dial);
         let settled = Arc::new(AtomicBool::new(false));
         let ended = Arc::clone(&settled);
+        let refused = Arc::new(AtomicBool::new(false));
+        let held = Arc::clone(&refused);
         let accepted = Arc::new(AtomicBool::new(false));
         let judged = Arc::clone(&accepted);
         let answered = Arc::new(AtomicBool::new(false));
@@ -551,6 +605,10 @@ impl Client {
         // The first attempt's end is where a refused hello lands; no other hook sees it.
         tokio::spawn(async move {
             let attempt = connected.await;
+            // Before the attempt is told as ended, so that no sweep between the two makes the link.
+            if let Err(SessionError::HelloRefusedByPeer(refusal)) = &attempt {
+                held.store(refusal.code() != INCOMPATIBLE, Ordering::Release);
+            }
             ended.store(true, Ordering::Release);
             match attempt {
                 Ok(()) => {
@@ -617,9 +675,34 @@ impl Client {
             quiet,
             opened: Instant::now(),
             settled,
+            refused,
             accepted,
             answered,
         })
+    }
+
+    /// Read the tip of the relay of `only` and end its links (that of the key of `only`, `None`:
+    /// every key's), so that the next ones state the facts there. Whether the tip was learned.
+    async fn link_again(&self, only: Option<LinkOf>) -> bool {
+        let relay = self.chosen(only);
+        let mut learned = false;
+        if let (Some(session), Ok(headers)) = (self.ready_at(relay, only, false), &self.headers)
+            && let Some(height) = tip_of(&session, headers).await
+        {
+            self.facts.learned(relay, height);
+            learned = true;
+        }
+        let row = self.sessions().get_mut(relay).map(|row| {
+            (row.iter_mut().enumerate())
+                .filter(|(key, _)| only.is_none_or(|(_, only)| only == *key))
+                .filter_map(|(_, link)| link.take())
+                .collect::<Vec<_>>()
+        });
+        for link in row.into_iter().flatten() {
+            link.quiet.store(true, Ordering::Release);
+            link.session.terminate();
+        }
+        learned
     }
 
     /// A request on the selected relay's session for `only`, answered before `deadline`.
@@ -628,7 +711,7 @@ impl Client {
         route: RouteId,
         payload: Vec<u8>,
         deadline: Deadline,
-        only: Option<usize>,
+        only: Option<LinkOf>,
     ) -> Result<Vec<u8>, RelayError> {
         self.emit_within(route, payload, deadline, only, MAX_PAYLOAD)
             .await
@@ -640,7 +723,7 @@ impl Client {
         route: RouteId,
         payload: Vec<u8>,
         deadline: Deadline,
-        only: Option<usize>,
+        only: Option<LinkOf>,
         receive: usize,
     ) -> Result<Vec<u8>, RelayError> {
         let relay = self.chosen(only);
@@ -691,7 +774,7 @@ impl Client {
         route: RouteId,
         request: Vec<u8>,
         deadline: Deadline,
-        only: Option<usize>,
+        only: Option<LinkOf>,
     ) -> Result<T, RelayError> {
         let answer = self.emit(route, request, deadline, only).await?;
         internal::decode(&answer).map_err(|refused| self.refused(route, only, refused))
@@ -713,7 +796,7 @@ impl Client {
     fn refused(
         &self,
         route: RouteId,
-        only: Option<usize>,
+        only: Option<LinkOf>,
         error: impl std::fmt::Display,
     ) -> RelayError {
         let host = self.host(self.chosen(only));
@@ -725,7 +808,7 @@ impl Client {
         &self,
         route: RouteId,
         request: Vec<u8>,
-        only: Option<usize>,
+        only: Option<LinkOf>,
     ) -> Result<(), RelayError> {
         let deadline = deadlines::deadline(route, Duration::ZERO);
         let answer = self.emit(route, request, deadline, only).await?;
@@ -772,15 +855,15 @@ fn due(last: &Told, what: &str) -> bool {
     due
 }
 
-/// The row of the demotion table for the keys of `only` (`None`: every key is row 0).
-fn scope_of(only: Option<usize>) -> usize {
-    only.map_or(0, |key| key.saturating_add(1))
+/// The row of the demotion table for the key of `only` (`None`: every key is row 0).
+fn scope_of(only: Option<LinkOf>) -> usize {
+    only.map_or(0, |(_, key)| key.saturating_add(1))
 }
 
-/// The sessions of `row` for the keys of `only` (`None`: every key).
-fn in_scope(row: &[Option<Link>], only: Option<usize>) -> impl Iterator<Item = &Link> {
+/// The sessions of `row` for the key of `only` (`None`: every key).
+fn in_scope(row: &[Option<Link>], only: Option<LinkOf>) -> impl Iterator<Item = &Link> {
     (row.iter().enumerate())
-        .filter(move |(key, _)| only.is_none_or(|only| only == *key))
+        .filter(move |(key, _)| only.is_none_or(|(_, only)| only == *key))
         .filter_map(|(_, link)| link.as_ref())
 }
 
@@ -992,27 +1075,43 @@ impl RelayLink for Client {
     }
 
     async fn relink(&self) -> bool {
-        let relay = self.chosen(None);
-        let mut learned = false;
-        if let (Some(session), Ok(headers)) = (self.ready_at(relay, None, false), &self.headers)
-            && let Some(height) = tip_of(&session, headers).await
-        {
-            self.facts.learned(relay, height);
-            learned = true;
-        }
-        let row = self
-            .sessions()
-            .get_mut(relay)
-            .map(|row| row.iter_mut().filter_map(Option::take).collect::<Vec<_>>());
-        for link in row.into_iter().flatten() {
-            link.quiet.store(true, Ordering::Release);
-            link.session.terminate();
-        }
-        learned
+        self.link_again(None).await
     }
 
     fn pass_over(&self) {
         self.demote(None);
+    }
+
+    fn mark_slow(&self) {
+        if let Some(slow) = self.slow.get(self.chosen(None)) {
+            slow.store(true, Ordering::Release);
+        }
+    }
+
+    async fn time_slow(&self, within: Duration) {
+        for (relay, slow) in self.slow.iter().enumerate() {
+            // A key whose calls the relay answers: it may serve one key and refuse another.
+            let serves = |link: &Option<Link>| {
+                (link.as_ref()).is_some_and(|link| {
+                    link.session.is_ready() && link.answered.load(Ordering::Acquire)
+                })
+            };
+            let key = (self.sessions().get(relay)).and_then(|row| row.iter().position(serves));
+            let Some(key) = key.filter(|_| slow.load(Ordering::Acquire)) else {
+                continue;
+            };
+            let (route, link) = (RouteId::GetCurrentRound, Some((relay, key)));
+            let deadline = Deadline::after(within);
+            let round = (self.call::<CurrentRound>(route, b"{}".to_vec(), deadline, link)).await;
+            if round.is_ok() {
+                slow.store(false, Ordering::Release);
+                let host = self.host(relay);
+                info!(
+                    "The relay {}:{} answers quickly again: it is used as before",
+                    host.hostname, host.port
+                );
+            }
+        }
     }
 
     fn relays(&self) -> usize {
@@ -1035,9 +1134,10 @@ impl RelayLink for Client {
     }
 }
 
-/// The attestation routes on the link of one consensus key.
+/// The attestation routes on the link of one consensus key to one relay.
 pub struct KeyLink {
     client: Arc<Client>,
+    relay: usize,
     key: usize,
     public: AnyPublicKey,
 }
@@ -1047,27 +1147,48 @@ impl AttestLink for KeyLink {
         self.public.clone()
     }
 
+    fn next_relay(&self) -> Option<KeyLink> {
+        let relay = self.relay.saturating_add(1);
+        (relay < self.client.options.relays.len()).then(|| KeyLink {
+            client: Arc::clone(&self.client),
+            relay,
+            key: self.key,
+            public: self.public.clone(),
+        })
+    }
+
     fn failed(&self) {
-        self.client.demote(Some(self.key));
+        self.client.demote(Some((self.relay, self.key)));
     }
 
     async fn select(&self) -> Result<(), RelayError> {
-        self.client.select(Some(self.key)).await.map(drop)
+        self.client.await_link((self.relay, self.key)).await
     }
 
     async fn attestation_request(&self) -> Result<AttestationRequest, RelayError> {
         let route = RouteId::GetAttestationRequest;
         let deadline = deadlines::deadline(route, Duration::ZERO);
-        let only = Some(self.key);
-        self.client
+        let only = Some((self.relay, self.key));
+        let asked = self
+            .client
             .call(route, b"{}".to_vec(), deadline, only)
-            .await
+            .await;
+        // The hello of a link that has stood since before an activation: the slot loop links the
+        // selected relay again ([`RelayLink::relink`]), and nobody else the others.
+        if let Err(RelayError::Communication { message, .. }) = &asked
+            && message.contains(INCOMPATIBLE)
+            && self.relay != self.client.chosen(None)
+        {
+            self.client.link_again(only).await;
+        }
+        asked
     }
 
     async fn post_attestation(&self, attestation: Vec<u8>) -> Result<(), RelayError> {
         let route = RouteId::PostAttestation;
         let request = internal::encode(&AttestationPost { attestation });
-        self.client.ignored(route, request, Some(self.key)).await
+        let only = Some((self.relay, self.key));
+        self.client.ignored(route, request, only).await
     }
 }
 

@@ -11,6 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::UpdateError;
 use crate::channel::{Channel, parse_utc};
 use crate::error::At;
+use crate::lock::acquire_seen;
 
 /// The file name of the record.
 pub const RECORD_NAME: &str = "installed.json";
@@ -63,7 +65,8 @@ pub const SEEN_NAME: &str = "channel-seen.json";
 
 /// When the newest channel file accepted here was issued, per network. A channel file issued
 /// before it is refused ([`SeenChannels::admit`]), so an older file that is still valid cannot
-/// hide the releases a newer one named.
+/// hide the releases a newer one named. The update command notes a file dated ahead only once its
+/// date has come.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeenChannels {
@@ -91,6 +94,21 @@ impl SeenChannels {
     /// Write the file into `update_dir` (mode 0600), replacing the old one atomically.
     pub fn write(&self, update_dir: &Path) -> Result<(), UpdateError> {
         write_json(update_dir, SEEN_NAME, self)
+    }
+
+    /// Note `channel`, which was accepted, in the file in `update_dir`: under the file's own lock,
+    /// waited for at most `wait`, the file is read again and written only when it holds no later
+    /// date, so that of two runs at once the later date stays. A file that cannot be read is
+    /// replaced. Gives `false`, with nothing written, when another run held the lock all the time.
+    pub fn note(update_dir: &Path, channel: &Channel, wait: Duration) -> Result<bool, UpdateError> {
+        let Some(_lock) = acquire_seen(update_dir, wait)? else {
+            return Ok(false);
+        };
+        let mut seen = SeenChannels::read(update_dir).unwrap_or_default();
+        if seen.admit(channel) == Ok(true) {
+            seen.write(update_dir)?;
+        }
+        Ok(true)
     }
 
     /// Refuse `channel` with [`UpdateError::ChannelOlder`] when it was issued before the newest

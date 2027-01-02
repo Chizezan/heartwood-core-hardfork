@@ -58,8 +58,9 @@ pub(crate) fn signed_header(block: &[u8]) -> &[u8] {
 /// What the operator is told before a rebuilt record is written.
 pub const RISK: &str = "A block this validator signed and the chain never received is not in the \
 record rebuilt from the chain, and a header that follows it can contradict that block. A \
-contradiction is evidence against the validator. Start with this flag only when the validator's \
-record was lost and no other forger holds its key.";
+contradiction is evidence against the validator. The block is read from one relay, and a relay \
+that is behind or dishonest shows an older block: compare the height with a second relay first. \
+Start with this flag only when the validator's record was lost and no other forger holds its key.";
 
 /// What the operator is told when using the first-signature assertion.
 pub const NEVER_SIGNED_RISK: &str = "--never-signed asserts that each covered validator has never \

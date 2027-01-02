@@ -3,6 +3,7 @@
 `appended_activation`: a replay under a milestone file and a round schedule (`rounds.Schedule`), in which the height an entry
 names does not open a round. `appended_activation_file`: the same replay under a complete milestone file as a node reads it.
 `appended_activation_default_count`: a replay from the genesis block under a file whose first entry names no validator count.
+`appended_repeated_first`: a replay in which the first transaction of an account comes a second time.
 
 `bounds_fields`, `bounds_bodies`, `bounds_swap`: the records one step from a decode bound, and at it, that the audit of the
 bounds (`bounds.py`) asks for and the earlier records do not hold. Every input is built as the earlier records of its
@@ -16,11 +17,14 @@ three parameters, and at the bound on the fee floor. Appended after `bounds_fiel
 
 `bounds_entry_height`: the records of the height of an entry of a milestone file at the largest height and one below it (the
 records at 0, -1 and 2^32 are older). Appended after `bounds_loader`.
+
+`appended_addresses`: offer files whose maker text has a character that address rules 1 and 2 (`primitives.md`) tell apart from
+the letters of ASCII. Appended after `bounds_swap`.
 """
 
 import copy
 
-from . import base, bounds, codec, desc as D, fields, milestones as M, rounds as R, vectors_core as VC, vectors_rules as VR
+from . import base, bounds, codec, desc as D, fields, milestones as M, rounds as R, vectors_checks as VK, vectors_core as VC, vectors_rules as VR
 from .base import PUBLIC_KEY_LEN, ROOT_ASSET, SIGNATURE_LEN, U32, U64, U128, Refusal
 from .fees import fee_floor
 from .jsonform import body_to_json, offer_to_json
@@ -226,6 +230,25 @@ def bounds_swap(recs):
     written("BOUND: offer file: a want amount of 2", want_amount=2)
 
 
+def appended_addresses(recs):
+    """ac-swap: the address text of an offer file. Rule 1 judges the case of the ASCII letters alone, rule 2 every character
+    before the text is read in lower case."""
+    add = _adder(recs, "ac-swap")
+    chain = 27668
+    off_obj = {"version": 1, "maker": base.account_address("bob"), "give_asset": bytes.fromhex("aa" * 32), "give_amount": 500,
+               "want_asset": bytes(32), "want_amount": 7 * VR.ROOT, "expiry_height": 100, "maker_nonce": 5,
+               "witness": [codec.WitnessEntry(0, b"", base.filler_sig(base.account_key("bob"), b"x"))]}
+
+    def maker(change, note):
+        f = to_file(off_obj, chain)
+        f["maker"] = change(f["maker"])
+        add("offer.file_parse", {"file": f, "chain_id": chain}, lambda: {"offer": offer_to_json(from_file(f, chain)), "round_trip": True}, "bad_format", note)
+    maker(lambda t: t.upper().replace("K", "\u212a"), "an all-capital address with U+212A in the place of each K: its lower case is an ASCII k, and the character is refused before")
+    maker(lambda t: t[:2] + "\x7f" + t[2:], "a character above 126 in the prefix: refused before the checksum")
+    maker(lambda t: t[:2] + " " + t[2:], "a character below 33 in the prefix: refused before the checksum")
+    maker(lambda t: t[:2] + "\u00c9" + t[2:], "a capital letter outside ASCII in a text of small letters: it is no second case")
+
+
 def appended_activation(C):
     """`seedbed.assets` in an entry at height 22 of a network of four validators with rounds by slot: the round of a block is
     1 + slot div 4, so the blocks in slots 20 to 23 are in round 6 and the first block of round 7 opens it. The same creation
@@ -297,3 +320,14 @@ def appended_activation_default_count(C):
     ], "ACTIVATION: from the genesis block (height 1, slot 0, round 1), rounds by slot and no validator count named: the round "
        "length is 1, so every block opens a round. An entry at height 4 turns seedbed.assets on: block 3 (slot 2) opens round 3 "
        "below that height and refuses a creation; block 4 (slot 3) opens round 4 and accepts the same bytes", milestones=spec)
+
+
+def appended_repeated_first(C):
+    """The first transaction of an account, which carries the account's key, comes a second time in the next block. The roles of a
+    carried key are the first check of stage 4 (docs/spec/operations.md section 3), and the key is the account's own by then: the
+    answer is `key_in_use`, before the nonce, and before the fee floor for one that pays 1 base unit."""
+    unit = lambda **kw: T("transfer", "kay", 1, {"asset": "ROOT", "items": [{"amount": "1", "recipient": "carol"}]}, **kw)
+    bk = lambda h, *txs: {"height": h, "slot": h, "finalized_height": 0, "txs": list(txs)}
+    C.chain(base_setup(extra=[VK.fund("kay")]), [bk(20, unit()), bk(21, unit()), bk(22, unit(fee="1"))],
+            "KEY: the first transaction of an account, and the same bytes in the next block: the key it carries is in use by the account "
+            "itself, which is judged before the nonce, and in block 22 before the fee floor for a first transaction with a fee of 1")

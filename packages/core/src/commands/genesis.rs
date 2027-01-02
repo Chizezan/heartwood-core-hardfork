@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use clap::{Args, Subcommand, ValueEnum};
 use heartwood_cli::genesis::request::{self, AccountSource, RequestOptions};
 use heartwood_cli::genesis::{GenesisCliError, RequestKind, assemble, verify};
+use heartwood_cli::{doneln, outln};
 
 /// A `genesis` command.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -181,19 +182,19 @@ impl Request {
 }
 
 fn report(requested: &request::Requested) {
-    println!(
+    doneln!(
         "Wrote {}: sender {}",
         requested.out.display(),
         requested.sender
     );
     for seed in &requested.seeds {
-        println!(
+        doneln!(
             "Wrote {} (mode 0600): move it to the host that holds the key",
             seed.display()
         );
     }
     if requested.unsigned {
-        println!("The registration waits for the wallet's account signature: genesis attach");
+        doneln!("The registration waits for the wallet's account signature: genesis attach");
     }
 }
 
@@ -213,9 +214,9 @@ fn act(command: GenesisCommand) -> Result<(), Box<dyn std::error::Error>> {
             let supplied = nonce.is_some();
             let made = request::ceremony(&flags.network, &flags.out, nonce)?;
             if supplied {
-                println!("Nonce supplied, not drawn from the system.");
+                doneln!("Nonce supplied, not drawn from the system.");
             }
-            println!(
+            doneln!(
                 "Wrote {}: ceremony id {}",
                 flags.out.display(),
                 request::ceremony_id_text(&made)
@@ -236,7 +237,7 @@ fn act(command: GenesisCommand) -> Result<(), Box<dyn std::error::Error>> {
         GenesisCommand::Assemble(flags) => {
             let commit = option_env!("HEARTWOOD_GIT_COMMIT").unwrap_or("unknown");
             let made = assemble::assemble(&flags.inputs, &flags.out, commit)?;
-            println!(
+            doneln!(
                 "{}\nWrote {}: genesis hash {}, ceremony id {}, {} transactions",
                 made.status,
                 made.out.display(),
@@ -247,9 +248,11 @@ fn act(command: GenesisCommand) -> Result<(), Box<dyn std::error::Error>> {
         }
         GenesisCommand::Verify(flags) => {
             let found = verify::verify(&flags.inputs, &flags.genesis)?;
-            println!(
+            outln!(
                 "Verified: genesis hash {}, ceremony id {}, {} transactions",
-                found.genesis_hash, found.ceremony_id, found.transactions
+                found.genesis_hash,
+                found.ceremony_id,
+                found.transactions
             );
         }
     }

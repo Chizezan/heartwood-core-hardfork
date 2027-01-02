@@ -56,7 +56,7 @@ fn every_rule_record_runs_through_the_node_and_none_fails() {
     assert_eq!(
         of("ac-rules"),
         Counts {
-            pass: 665,
+            pass: 666,
             held_back: 143,
             ..Counts::default()
         },
@@ -68,14 +68,14 @@ fn every_rule_record_runs_through_the_node_and_none_fails() {
             pass: 111,
             held_back: 21,
             // The offer file's records: no node code reads the file.
-            outside: 73,
+            outside: 77,
             ..Counts::default()
         },
         "{text}"
     );
     assert_eq!(
         report.waiting,
-        BTreeMap::from([("sdk-offer-file", 73)]),
+        BTreeMap::from([("sdk-offer-file", 77)]),
         "{text}"
     );
     assert_eq!(report.injected, 29, "{text}");
@@ -83,9 +83,9 @@ fn every_rule_record_runs_through_the_node_and_none_fails() {
         text.contains("injected context: 29 (run through the injection entry point only)"),
         "{text}"
     );
-    // 776 rule records judged through their twins; of the accepted ones, 297 were taken back and
+    // 777 rule records judged through their twins; of the accepted ones, 297 were taken back and
     // the state had the setup's stored digest again.
-    assert_eq!((report.twins, report.reverted), (776, 297), "{text}");
+    assert_eq!((report.twins, report.reverted), (777, 297), "{text}");
     assert!(!report.fails(true) && !report.fails(false), "{text}");
 }
 
@@ -97,10 +97,10 @@ fn the_first_milestone_judges_its_rule_records_and_counts_the_later_ones_apart()
     assert_eq!(
         report.totals(),
         Counts {
-            pass: 265,
+            pass: 266,
             held_back: 43,
             later: 632,
-            outside: 73,
+            outside: 77,
             ..Counts::default()
         },
         "{text}"
@@ -118,14 +118,14 @@ fn the_signed_set_is_in_the_tree_pairs_with_the_stored_records_and_its_token_is_
         .check(&vectors)
         .expect("every twin pairs with its stored record");
     assert!(vectors.signed.is_some());
-    // 876 `apply` and 18 `replay` twins; the 46 stand-in signature records have none.
+    // 876 `apply` and 19 `replay` twins; the 46 stand-in signature records have none.
     assert_eq!(
         (
             signed.records.len(),
             signed.setups.len(),
             signed.left_out.len()
         ),
-        (894, 67, 46)
+        (895, 67, 46)
     );
     assert_eq!(signed.keys.len(), 535);
 }

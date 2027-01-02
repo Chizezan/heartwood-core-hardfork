@@ -773,9 +773,12 @@ async fn a_relay_that_refuses_the_hello_of_a_key_is_named_with_its_code_once() {
     tracing::callsite::rebuild_interest_cache();
     let relay = Relay::start_refusing_hello(114, HelloRefusal::ValidatorKey).await;
     let client = Client::new(options(vec![relay.host()]), vec![link_key(1)]).unwrap();
-    // Ten sweeps make the link again and again; every hello is refused.
-    assert!(client.select_host().await.is_err());
-    assert!(relay.clients().len() >= 2, "{}", relay.clients().len());
+    // The selections make the link again after its pause; every hello is refused.
+    let started = tokio::time::Instant::now();
+    while relay.clients().len() < 2 {
+        assert!(client.select_host().await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(30), "asked again");
+    }
     let text = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
     let named: Vec<&str> = (text.lines())
         .filter(|line| line.contains("validator_key_mismatch"))
@@ -789,6 +792,40 @@ async fn a_relay_that_refuses_the_hello_of_a_key_is_named_with_its_code_once() {
     );
     assert!(named[0].contains(&validator), "{text}");
     assert!(named[0].contains("WARN"), "{text}");
+    client.dispose();
+}
+
+/// A refused hello is answered the same until the chain or the forger's files change, so the relay
+/// is left alone for a while before the key is offered again; it is then asked again by itself.
+#[tokio::test]
+async fn a_relay_that_refused_the_hello_of_a_key_is_left_alone_for_a_while_and_asked_again() {
+    let relay = Relay::start_refusing_hello(115, HelloRefusal::ValidatorKey).await;
+    let keys = vec![link_key(1), link_key(2)];
+    let client = Client::new(options(vec![relay.host()]), keys).unwrap();
+    let selecting = async {
+        loop {
+            assert!(client.select_host().await.is_err());
+        }
+    };
+    let selected = tokio::time::timeout(Duration::from_secs(8), selecting).await;
+    assert!(selected.is_err(), "the selections go on");
+    assert_eq!(relay.clients().len(), 2, "one hello for each key in 8 s");
+    let started = tokio::time::Instant::now();
+    while relay.clients().len() < 4 {
+        assert!(client.select_host().await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(20), "asked again");
+    }
+    client.dispose();
+}
+
+/// Only the key's refusal is waited out: a relay that refuses the hello for its protocol version is
+/// asked at every sweep, as the search for its version needs, and so is one that is down.
+#[tokio::test]
+async fn a_relay_that_refuses_the_protocol_version_is_asked_again_at_once() {
+    let relay = Relay::start_refusing_hello(116, HelloRefusal::IncompatibleProtocol).await;
+    let client = Client::new(options(vec![relay.host()]), vec![link_key(1)]).unwrap();
+    assert!(client.select_host().await.is_err());
+    assert!(relay.clients().len() >= 3, "{}", relay.clients().len());
     client.dispose();
 }
 

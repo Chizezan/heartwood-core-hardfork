@@ -23,7 +23,8 @@
       "advice": {
         "loads": "The {role}'s configuration loads with no warning.",
         "warnings": "The {role}'s start warns about {count} settings it does not read or honour (listed as untrusted text). Correct or remove them, or make sure the {role} does what you expect without them.",
-        "refused": "The {role}'s configuration is refused, so the {role} will not start. Run `heartwood {role} run` in a terminal to read the loader's message, fix the file it names, then start the {role}."
+        "refused": "The {role}'s configuration is refused, so the {role} will not start. Run `heartwood {role} run` in a terminal to read the loader's message, fix the file it names, then start the {role}.",
+        "refused-file": "The {role}'s configuration is refused at {path}, so the {role} will not start. An option of app.json can also be set in .env. To read the loader's message, run `heartwood {role} run` in a terminal; while the {role} runs, that command only says so. Fix the file, then start the {role}."
       },
       "docs": "https://docs.iceroot.com/validators/doctor/#config-load"
     },
@@ -77,21 +78,24 @@
     },
     {
       "id": "keys.file",
-      "title": "The key file",
+      "title": "The key files",
       "area": "config",
       "subjects": [
-        "forger"
+        "relay",
+        "forger",
+        "indexer",
+        "host"
       ],
       "sources": [
         "the key files",
         "/proc"
       ],
       "rules": {
-        "pass": "validators.json is a regular file owned by this user with no permission for group or others. Its metadata is read; the file is never opened.",
-        "warn": "It is a symbolic link, or it has an execute bit for its user.",
-        "fail": "It is missing on a forger's host; it has any permission for group or others, read or write (the forger refuses it at its next start); it belongs to another user; or it is not a regular file.",
-        "unknown": "Its metadata could not be read.",
-        "skipped": "No forger runs on this host."
+        "pass": "Each role's key file is a regular file with no permission for group or others: validators.json of the forger, which also belongs to this user, and node-key.json of the relay or the indexer. Metadata is read; no key file is ever opened.",
+        "warn": "validators.json is a symbolic link, or it has an execute bit for its user.",
+        "fail": "The file is missing; it has any permission for group or others, read or write (the role refuses it at its next start); or it is not a regular file. For validators.json also: it belongs to another user. For node-key.json also: it is a symbolic link. For the host: a sealed key file in the configuration directory, *.key, has any permission for group or others, or is a link or no regular file. The doctor does not open the files that name the sealed ones, so it reports one that no role uses too.",
+        "unknown": "The metadata of a key file could not be read, or, for the sealed ones, other users can write to the configuration directory (keys.dir).",
+        "skipped": "The role does not run on this host."
       },
       "advice": {
         "private": "The key file {path} is private (mode {mode}).",
@@ -100,7 +104,12 @@
         "other-user": "{path} belongs to another user. Run the forger as the user the key file belongs to, or give the file to the forger's user.",
         "not-file": "{path} is not a regular file. The forger reads its keys only from a regular file.",
         "link": "{path} is a symbolic link. Keep the key file itself in the configuration directory, so that the user and mode checked are its own.",
-        "exec": "{path} has an execute bit (mode {mode}). Run `chmod 600 {path}`."
+        "exec": "{path} has an execute bit (mode {mode}). Run `chmod 600 {path}`.",
+        "node-missing": "The node key file {path} is missing. The node will not start without it.",
+        "node-open": "{path} can be read or changed by other users on this host (mode {mode}). Run `chmod 600 {path}`. The node refuses to start with this file.",
+        "node-not-file": "{path} is a link or not a regular file. The node refuses to start with it: put the file itself there.",
+        "sealed-open": "The sealed key file {path} can be read or changed by other users on this host (mode {mode}). Others like it here: {more}. Run `chmod 600` on each. A role whose configuration names such a file will not start.",
+        "sealed-not-file": "The sealed key file {path} is a link or not a regular file. Others like it here: {more}. A role whose configuration names such a file will not start: put the file itself there."
       },
       "docs": "https://docs.iceroot.com/validators/doctor/#keys-file"
     },

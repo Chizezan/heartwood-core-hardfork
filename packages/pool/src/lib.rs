@@ -38,6 +38,7 @@ mod index;
 pub mod nonce_reservation;
 pub mod options;
 pub mod pool;
+mod refused_bytes;
 pub mod revalidate;
 mod rows;
 pub mod storage;
@@ -45,8 +46,8 @@ pub mod validator_versions;
 mod view;
 
 pub use crate::check_budgets::{
-    EVIDENCE_CHECK_BUDGET, OFF_NONCE_CHECK_BUDGET, OFF_NONCE_CHECK_BUDGET_PER_PEER, Source,
-    UNCHECKED_VIEW_BUDGET_PER_PEER,
+    EVIDENCE_CHECK_BUDGET, OFF_NONCE_CHECK_BUDGET, OFF_NONCE_CHECK_BUDGET_PER_PEER,
+    OFFER_CHECK_BUDGET, Source, UNCHECKED_VIEW_BUDGET_PER_PEER,
 };
 pub use crate::errors::{AddError, PoolCode, Refusal, StorageError};
 pub use crate::options::Options;

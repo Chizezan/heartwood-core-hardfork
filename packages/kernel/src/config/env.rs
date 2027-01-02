@@ -15,7 +15,8 @@
 //!
 //! A key the node sets itself before it reads the file (`HEARTWOOD_PATH_*`, `HEARTWOOD_TOKEN`, ...:
 //! [`names::not_read_from_file`]) is not read from it, whatever the process holds; the load names
-//! each such line in [`Env::unread`], for the start's warnings.
+//! each such line in [`Env::unread`], for the start's warnings, and each line under a name with the
+//! node's prefix that is no variable of its own ([`names::unread_in_file`]), a mistyped one say.
 
 use std::path::{Path, PathBuf};
 
@@ -28,6 +29,9 @@ use crate::config::names;
 
 /// The key parts that the reference's nested assignment skips.
 const PROTOTYPE: [&str; 3] = ["__proto__", "prototype", "constructor"];
+
+/// The files `config publish` writes into a configuration directory.
+pub const PUBLISHED: [&str; 4] = [".env", "app.json", "peers.json", "config.json"];
 
 /// The node's environment: every variable, after the `.env` files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -67,8 +71,8 @@ impl Env {
     }
 
     /// The lines of the `.env` file under a name the node sets itself before it reads the file
-    /// ([`names::not_read_from_file`]), each saying where to set it instead: for the start's
-    /// warnings.
+    /// ([`names::not_read_from_file`]), each saying where to set it instead, and those under a name
+    /// it does not know ([`names::unread_in_file`]): for the start's warnings.
     pub fn unread(&self) -> &[String] {
         &self.unread
     }
@@ -109,11 +113,7 @@ pub fn load(
         if error.kind() != std::io::ErrorKind::NotFound {
             return fail(format!("cannot be read: {error}"));
         }
-        let fresh = match config_dir.read_dir() {
-            Ok(mut entries) => entries.next().is_none(),
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        };
-        let hint = if fresh {
+        let hint = if !published(config_dir) {
             "Run heartwood config publish --network <network> to create the configuration."
         } else {
             "Check the selected network and restore .env from backup. Publishing with --force also replaces peers.json, app.json and config.json."
@@ -125,11 +125,10 @@ pub fn load(
         .map_err(|old| refused(&path, old))?;
     let mut unread = Vec::new();
     for (key, value) in pairs {
-        if let Some(how) = names::not_read_from_file(&key) {
-            unread.push(format!("{key} in {} is not read: {how}", path.display()));
-            continue;
+        if let Some((name, how)) = names::unread_in_file(&key) {
+            unread.push(format!("{name} in {} is not read{how}", path.display()));
         }
-        if skipped(&key) || vars.contains_key(&key) {
+        if names::not_read_from_file(&key).is_some() || skipped(&key) || vars.contains_key(&key) {
             continue;
         }
         check_file_key(&key).map_err(fail)?;
@@ -141,6 +140,18 @@ pub fn load(
         vars.insert(key, text);
     }
     Ok(Env { vars, unread })
+}
+
+/// Whether `config_dir` holds one of the files of `config publish` ([`PUBLISHED`]), whatever else is in
+/// it. A link in the place of one, and an entry that cannot be looked at, count as one.
+pub fn published(config_dir: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    PUBLISHED.iter().any(
+        |name| match std::fs::symlink_metadata(config_dir.join(name)) {
+            Ok(_) => true,
+            Err(error) => !matches!(error.kind(), NotFound | NotADirectory),
+        },
+    )
 }
 
 /// Whether the node's load skips `key`, a key of its `.env` file: a dotted part of it names
@@ -220,6 +231,46 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Keys and the chain's files alone are a configuration that was never published: there is no
+    /// `.env` to restore and nothing of `config publish` to write over. Any of its four files, a
+    /// link in the place of one included, is one that was.
+    #[test]
+    fn a_missing_env_beside_keys_alone_asks_for_the_first_publish() {
+        let dir = scratch("keys-alone");
+        fs::create_dir(dir.join("crypto")).unwrap();
+        fs::write(dir.join("node-key.json"), "{}").unwrap();
+        fs::write(dir.join("validators.json"), "{}").unwrap();
+        let detail = || load(&dir, &dir, "heartwood", []).unwrap_err().detail;
+        let first = detail();
+        assert!(
+            first.contains("heartwood config publish --network"),
+            "{first}"
+        );
+        assert!(
+            !first.contains("backup") && !first.contains("--force"),
+            "{first}"
+        );
+        for name in ["app.json", "peers.json", "config.json"] {
+            fs::write(dir.join(name), "").unwrap();
+            let partial = detail();
+            assert!(
+                partial.contains("restore .env from backup"),
+                "{name}: {partial}"
+            );
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        for name in [".env", "app.json", "peers.json", "config.json"] {
+            std::os::unix::fs::symlink(dir.join("nowhere"), dir.join(name)).unwrap();
+            let linked = detail();
+            assert!(
+                linked.contains("restore .env from backup"),
+                "{name}: {linked}"
+            );
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn the_process_wins_over_the_config_file() {
         let dir = scratch("precedence");
@@ -288,6 +339,108 @@ mod tests {
         assert_eq!(error.path, dir.join(".env"));
         fs::write(dir.join(".env"), "").unwrap();
         assert_eq!(load(&dir, &dir, "heartwood", vars(&[])), Ok(Env::default()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A line under a mistyped name of a setting, or under one of the earlier node's that has no
+    /// counterpart, is named with its file and stops nothing; a name that is known, or that has
+    /// not the node's prefix, is not.
+    #[test]
+    fn a_name_the_node_does_not_know_is_named_as_not_read() {
+        let dir = scratch("unknown-name");
+        let path = dir.join(".env");
+        fs::write(
+            &path,
+            "HEARTWOOD_P2P_HOTS=127.0.0.1\nHEARTWOOD_DB_HOST=db\nHEARTWOOD_P2P_PORT=9\nMY_OWN=1\n",
+        )
+        .unwrap();
+        let env = load(&dir, &dir, "heartwood", vars(&[])).unwrap();
+        let at = path.display();
+        assert_eq!(
+            env.unread(),
+            [
+                format!(
+                    "HEARTWOOD_P2P_HOTS in {at} is not read: no setting of the node has this name"
+                ),
+                format!(
+                    "HEARTWOOD_DB_HOST in {at} is not read: the database is a local SQLite file, not a server"
+                ),
+            ]
+        );
+        assert_eq!(env.get("HEARTWOOD_P2P_PORT"), Some("9"));
+        assert_eq!(env.get("MY_OWN"), Some("1"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A line under a name of the API's settings says where in `app.json` the setting is, or, where
+    /// the API has none, only that it is not read; the value is in none of the texts.
+    #[test]
+    fn a_name_of_the_apis_settings_is_named_with_its_place_in_app_json() {
+        let dir = scratch("api-names");
+        let path = dir.join(".env");
+        let at = path.display();
+        let entry = "heartwood-api entry";
+        let lines = [
+            (
+                "HOST",
+                format!(": set server.http.host of the {entry} in app.json"),
+            ),
+            (
+                "PORT",
+                format!(": set server.http.port of the {entry} in app.json"),
+            ),
+            (
+                "DISABLED",
+                format!(": set server.http.enabled to false in the {entry} of app.json"),
+            ),
+            (
+                "TRUST_PROXY",
+                format!(": list the proxies in plugins.trustedProxies of the {entry} in app.json"),
+            ),
+            (
+                "RATE_LIMIT_DISABLED",
+                format!(": set plugins.rateLimit.enabled to false in the {entry} of app.json"),
+            ),
+            ("RATE_LIMIT_WHITELIST", String::new()),
+            ("RATE_LIMIT_BLACKLIST", String::new()),
+            (
+                "RATE_LIMIT_USER_LIMIT",
+                format!(": set plugins.rateLimit.requests of the {entry} in app.json"),
+            ),
+            (
+                "RATE_LIMIT_USER_EXPIRES",
+                format!(": set plugins.rateLimit.windowSeconds of the {entry} in app.json"),
+            ),
+        ];
+        let text = lines
+            .iter()
+            .map(|(name, _)| format!("HEARTWOOD_API_{name}=zq7391\n"));
+        fs::write(&path, text.collect::<String>()).unwrap();
+        let env = load(&dir, &dir, "heartwood", vars(&[])).unwrap();
+        let wanted =
+            lines.map(|(name, how)| format!("HEARTWOOD_API_{name} in {at} is not read{how}"));
+        assert_eq!(env.unread(), wanted);
+        assert!(!env.unread().concat().contains("zq7391"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A line whose sign comes late has a part of its value in its key: the text holds the name at
+    /// its beginning only, whether that name is known or not.
+    #[test]
+    fn the_text_about_a_line_that_is_not_read_holds_no_part_of_its_value() {
+        let dir = scratch("late-sign");
+        let path = dir.join(".env");
+        fs::write(
+            &path,
+            "HEARTWOOD_API_HOST zq7391:4003\nHEARTWOOD_P2P_PORT zq7391=1\n\
+             HEARTWOOD_P2P_HOTS\tzq7391:1\nHEARTWOOD_PATH_DATA-zq7391=1\n",
+        )
+        .unwrap();
+        let env = load(&dir, &dir, "heartwood", vars(&[])).unwrap();
+        let how = "more than a name stands before its `=` or `:`";
+        let wanted = ["API_HOST", "P2P_PORT", "P2P_HOTS", "PATH_DATA"]
+            .map(|name| format!("HEARTWOOD_{name} in {} is not read: {how}", path.display()));
+        assert_eq!(env.unread(), wanted);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -48,6 +48,8 @@ def world(i):
     t = Tally(p['seats'],p['reach'],members=seated)
     pending, sequence = None,0
     resigned, penalties = set(),{}
+    guilty_at = {}    # the height of the last evidence against a validator: the block that opens its round, or the
+                      # tip when the round has none
     log, rounds = [],[]
     last_signed = {}
     final_sets, invariant = seated.copy(),True
@@ -68,6 +70,7 @@ def world(i):
             fresh[v] = tuple(x-ORIGIN for x in penalty(ORIGIN+r,p))
             log.append(['jailed',r,v,*fresh[v]])
         offline = set(changes.get('offline',[]))
+        opener = t.tip+1
         if seated-offline:
             if pending and t.finalized>=pending[0]:
                 _,leave,enter = pending
@@ -78,6 +81,9 @@ def world(i):
             if pending is None and r>0 and (ORIGIN+r)%p['election_check_rounds']==0:
                 jailed = {v for v,(j,w) in penalties.items() if r<j}
                 eligible = set(ranking)-resigned-jailed
+                # Section 9.3, "Must leave": guilty in the seat it still holds, whether or not the jail is over. A seat
+                # taken at this opener starts above every such height.
+                jailed |= {v for v,s in t.validators.items() if guilty_at.get(v,-1)>=s[2]}
                 change = election(seated,ranking,eligible,jailed)
                 if change:
                     pending = [t.tip+1,*change]
@@ -95,6 +101,7 @@ def world(i):
                     invariant &= one_seat(final_sets,seated)
                     final_sets = seated.copy()
         penalties.update(fresh)
+        guilty_at.update(dict.fromkeys(fresh,min(opener,t.tip)))
         rounds.append([r,t.tip,t.finalized,sequence])
     return dict(digest=t.digest(),final_seated=sorted(seated),log=log,one_seat=invariant,rounds=rounds)
 

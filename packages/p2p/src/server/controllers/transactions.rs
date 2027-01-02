@@ -6,6 +6,11 @@
 //! (`devnet.frozen`, devnet builds only) hands no posted transaction to its pool and answers every
 //! post that reads with no accepted id.
 //!
+//! A pool that has more work waiting than it takes blames nobody: a peer's post is answered with no
+//! accepted id and its request with no transaction, and the socket is kept (the session ends one
+//! that has had nothing else for long). The forger's request fails instead, since it would make an
+//! empty block of an empty list.
+//!
 //! The pool's size is the one the collation reads on the node thread, after the collator's
 //! removals; with `countOnly`, the pool's published size.
 //!
@@ -25,8 +30,9 @@ use heartwood_p2p_wire::codecs::transactions::{
 use heartwood_p2p_wire::limits::{self, BlockParams};
 
 use super::{ControllerParts, internal, invalid};
+use crate::node_services::NodeUnavailable;
 use crate::scoring::Source;
-use crate::server::seams::{ServerRefusal, ServerRequest};
+use crate::server::seams::{PoolAnswer, ServerRefusal, ServerRequest};
 
 /// The transactions of `candidates` a reply may hold under `params`: at most the wire's 1,000 and
 /// a block's count, at most a block's payload in all, none above one transaction's limit.
@@ -67,16 +73,27 @@ pub async fn get_unconfirmed(
         }
     } else {
         let exclude = asked.exclude.into_iter().map(TransactionId);
-        let collation = (parts
-            .node
+        match (parts.node)
             .collate(request.from_forger, exclude.collect())
-            .await)
-            .map_err(internal)?;
-        let chain = parts.node.chain();
-        let params = BlockParams::of(chain.milestone_at_tip());
-        UnconfirmedListing {
-            pool_size: u32::try_from(collation.pool_size).unwrap_or(u32::MAX),
-            transactions: within_a_block(collation.transactions, &params),
+            .await
+        {
+            Err(NodeUnavailable::Busy) if !request.from_forger => {
+                request.pool.set(PoolAnswer::BusyRequest);
+                UnconfirmedListing {
+                    pool_size: u32::try_from(parts.node.pool_size()).unwrap_or(u32::MAX),
+                    transactions: Vec::new(),
+                }
+            }
+            collation => {
+                let collation = collation.map_err(internal)?;
+                request.pool.set(PoolAnswer::Served);
+                let chain = parts.node.chain();
+                let params = BlockParams::of(chain.milestone_at_tip());
+                UnconfirmedListing {
+                    pool_size: u32::try_from(collation.pool_size).unwrap_or(u32::MAX),
+                    transactions: within_a_block(collation.transactions, &params),
+                }
+            }
         }
     };
     Ok(get_unconfirmed_transactions_encode_listing(&listing))
@@ -98,11 +115,17 @@ pub async fn post_transactions(
         heartwood_kernel::info!("Devnet freeze: refused transactions from {}", request.ip);
         return Ok(post_transactions_encode_response(&[]));
     }
-    let posted = (parts
-        .node
+    let posted = match (parts.node)
         .post_transactions_from(request.ip, posted.transactions)
-        .await)
-        .map_err(internal)?;
+        .await
+    {
+        Err(NodeUnavailable::Busy) if !request.from_forger => {
+            request.pool.set(PoolAnswer::BusyPost);
+            return Ok(post_transactions_encode_response(&[]));
+        }
+        posted => posted.map_err(internal)?,
+    };
+    request.pool.set(PoolAnswer::Served);
     // The node's forger is never scored, as it is never banned.
     if !posted.failures.is_empty() && !request.from_forger {
         let now = parts.clock.monotonic_ms();

@@ -51,8 +51,8 @@ fn height(value: &Value, lo: u32, key: &str) -> Result<u32, ConfigError> {
 impl Checkpoint {
     /// Read `checkpoint.json`, strictly (the order of the module's description).
     pub fn load(text: &str) -> Result<Checkpoint, ConfigError> {
-        let value: Value = serde_json::from_str(text)
-            .map_err(|error| ConfigError::new(ConfigCode::BadJson, error.to_string()))?;
+        let value = crate::utils::json::parse(text)
+            .map_err(|refusal| ConfigError::new(ConfigCode::BadJson, refusal))?;
         let Value::Object(file) = value else {
             return Err(ConfigError::new(ConfigCode::BadJson, "an object"));
         };

@@ -35,7 +35,13 @@ use heartwood_cli::Role;
 /// A transfer of 1,000 base units from the fixture's plain account `from` to account `to`, its
 /// first transaction (nonce 1), for the block at `height`: the fee is the floor, or `fee` when
 /// one is given.
-fn transfer(tree: &Tree, from: usize, to: usize, height: u32, fee: Option<u128>) -> Vec<u8> {
+pub(super) fn transfer(
+    tree: &Tree,
+    from: usize,
+    to: usize,
+    height: u32,
+    fee: Option<u128>,
+) -> Vec<u8> {
     let genesis = &tree.genesis;
     let seeds = &genesis.seeds.accounts;
     let secret = AnySecretKey::MlDsa65(MlDsaSeed::from_bytes(Zeroizing::new(seeds[from].seed)));
@@ -90,7 +96,7 @@ fn transfer(tree: &Tree, from: usize, to: usize, height: u32, fee: Option<u128>)
     panic!("the fee did not settle");
 }
 
-fn id_of(bytes: &[u8]) -> [u8; 32] {
+pub(super) fn id_of(bytes: &[u8]) -> [u8; 32] {
     heartwood_crypto::transactions::Transaction::<heartwood_crypto::transactions::types::Operation>::decode(
         bytes,
         &heartwood_crypto::transactions::TxRules::default(),
@@ -102,7 +108,7 @@ fn id_of(bytes: &[u8]) -> [u8; 32] {
 
 /// [`serving_at`](super::serving_at) with `extras`, and the node API served on loopback when
 /// `api` is set.
-async fn serving_with(
+pub(super) async fn serving_with(
     config: &RelayConfig,
     ip: Ipv4Addr,
     port: u16,
@@ -197,7 +203,7 @@ async fn pair(name: &str, ips: (u8, u8), tx_poll: Option<Duration>) -> Pair {
 }
 
 /// Whether the pool of `relay` holds the transaction `id`.
-async fn held(relay: &Serving, id: [u8; 32]) -> bool {
+pub(super) async fn held(relay: &Serving, id: [u8; 32]) -> bool {
     relay
         .handle
         .pool_transaction(id)
@@ -208,7 +214,7 @@ async fn held(relay: &Serving, id: [u8; 32]) -> bool {
 
 /// The height of the block that holds the transaction `id` in the store of the relay `config`
 /// describes.
-fn confirmed_at(config: &RelayConfig, id: &[u8; 32]) -> Option<u32> {
+pub(super) fn confirmed_at(config: &RelayConfig, id: &[u8; 32]) -> Option<u32> {
     let settings = heartwood_database::Settings::in_data_dir(&config.paths.data);
     let mut reader = heartwood_database::Reader::open(&settings).expect("a reader");
     let snapshot = reader.snapshot().expect("a snapshot");
@@ -218,7 +224,7 @@ fn confirmed_at(config: &RelayConfig, id: &[u8; 32]) -> Option<u32> {
 }
 
 /// Wait until the node holds no block and runs no job.
-async fn settle(relay: &Serving) {
+pub(super) async fn settle(relay: &Serving) {
     let mut queue = relay.handle.queue_status();
     tokio::time::timeout(
         Duration::from_secs(30),

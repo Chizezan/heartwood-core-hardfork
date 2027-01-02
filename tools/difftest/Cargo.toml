@@ -219,6 +219,10 @@ name = "id_flood_loopback"
 path = "tests/id_flood_loopback.rs"
 
 [[test]]
+name = "id_log_level"
+path = "tests/id_log_level.rs"
+
+[[test]]
 name = "doctor_api_loopback"
 path = "tests/doctor_api_loopback.rs"
 
@@ -281,6 +285,8 @@ heartwood-crypto = { workspace = true, features = ["mldsa-deterministic"] }
 # The doctor's test support (`doctor_checks_loopback`) drives the doctor's clock with the kernel's
 # manual clock, which the kernel offers behind this feature; the cli's own tests enable it alike.
 heartwood-kernel = { workspace = true, features = ["difftest"] }
+# `id_log_level` reads the lines the node writes on a ban and a violation: its logger writes the log.
+heartwood-logger.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "time"] }
 
 # fin41x: the chains across a recovery record, judged by the finality reference.

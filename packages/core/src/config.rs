@@ -13,6 +13,7 @@
 //! knows.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,13 +25,15 @@ use heartwood_kernel::config::{Env, PeersFile, Role, app, env, peers};
 use heartwood_kernel::paths::{Paths, resolve_paths};
 use serde_json::{Map, Value, json};
 
-use heartwood_cli::instance::check_name;
+use heartwood_cli::instance::{check_flags, check_name};
 use heartwood_crypto::transactions::registry::SeedbedFeature;
 use heartwood_p2p::P2pOptions;
+use heartwood_p2p::utils::is_valid_peer;
 
 use crate::app::RelayError;
 use crate::commands::forger::ForgerRun;
 use crate::commands::relay::RelayRun;
+use crate::options;
 use crate::unlock::Unlocker;
 
 /// The feature switches of the asset release whose rules this build does not apply in full: a node
@@ -233,6 +236,17 @@ const UNHONOURED: [&str; 2] = ["HEARTWOOD_ENV", "NODE_ENV"];
 /// The forger's component name in `app.json`.
 pub const FORGER_PACKAGE: &str = "heartwood-forger";
 
+/// What to write in place of an entry of `peers.json` that is no single address.
+pub(crate) const ONE_ADDRESS: &str =
+    "write one address, with no prefix length and no leading zeros";
+
+/// The address of `peer`, an entry of `peers.json`, read as the dial reads it (a part with a leading
+/// zero is octal, an IPv4-mapped address is its IPv4 address); none for an entry that is no single
+/// address, which is never dialled.
+pub(crate) fn seed_ip(peer: &peers::PeerData) -> Option<IpAddr> {
+    is_valid_peer::process(&peer.ip)?.parse().ok()
+}
+
 impl RelayConfig {
     /// The configuration of a relay run with the flags `run`, over the process's variables
     /// `process`, for the user whose home directory is `home`, in the working directory `cwd`.
@@ -281,6 +295,14 @@ impl RelayConfig {
             if let Some(Ok(p2p)) = p2p {
                 warnings.extend(p2p.warnings);
             }
+            // A server that is off reads none of its other options: a wrong one is named here.
+            if package == Package::Indexer && role == Role::Indexer {
+                let off = options::server_off_warnings(options::INDEXER, &plugin.options);
+                warnings.extend(off);
+            } else if package == Package::Api && role != Role::Indexer {
+                let off = options::server_off_warnings(options::API, &plugin.options);
+                warnings.extend(off);
+            }
             // The core role's forger links to the core's own relay on loopback.
             let linked =
                 (role == Role::Core && package == Package::Forger).then_some(&plugin.options);
@@ -328,6 +350,12 @@ impl RelayConfig {
             _ => peers::load_for(&network, &paths.config),
         }
         .map_err(|error| config(error.to_string()))?;
+        for peer in peers.list.iter().filter(|peer| seed_ip(peer).is_none()) {
+            warnings.push(format!(
+                "the entry {:?} of peers.json is no single address and is not dialled: {ONE_ADDRESS}",
+                peer.ip
+            ));
+        }
         heartwood_p2p::seeds::check_sources(&peers.sources)
             .map_err(|error| config(error.to_string()))?;
         let crypto = load_node_crypto(&network, &paths.config).map_err(config)?;
@@ -397,8 +425,8 @@ impl RelayConfig {
 }
 
 /// What both roles read first: the token and the network (the flags, each missing one from
-/// `config.json` in `HEARTWOOD_PATH_CONFIG`, else in the network's configuration directory; the token
-/// `heartwood` by default), the directories, the environment, the role's profile of `app.json`, the
+/// `config.json` in `HEARTWOOD_PATH_CONFIG`, else in the network's configuration directory, as the
+/// commands read it; the token `heartwood` by default), the directories, the environment, the role's profile of `app.json`, the
 /// warnings of what neither role reads or honours.
 #[derive(Debug, Clone)]
 pub struct Base {
@@ -425,29 +453,18 @@ impl Base {
         env_name: Option<&str>,
         (process, home, cwd): (&[(String, String)], &Path, &Path),
     ) -> Result<Base, String> {
+        check_flags((token, network)).map_err(|error| error.to_string())?;
         let lookup = |name: &str| process.iter().find(|(key, _)| key == name).map(|(_, v)| v);
-        let (mut token, mut network) = (token.map(str::to_owned), network.map(str::to_owned));
-        if token.is_none() || network.is_none() {
-            let candidates = heartwood_cli::instance::config_paths(
-                token
-                    .as_deref()
-                    .unwrap_or(heartwood_cli::instance::DEFAULT_TOKEN),
-                network.as_deref(),
-                &|name| lookup(name).cloned(),
-                home,
-                cwd,
-            );
-            // A broken file is refused with its path and reason, as the command line refuses it.
-            let read = heartwood_cli::instance::read_config(&candidates);
-            let (named_token, named_network) = read.map_err(|error| error.to_string())?;
-            token = token.or(named_token);
-            let config = heartwood_cli::instance::config_read(&candidates);
-            let missing = heartwood_cli::errors::InstanceError::MissingNetwork { config };
-            network = Some(network.or(named_network).ok_or(missing.to_string())?);
-        }
+        // A broken file is refused with its path and reason, as the command line refuses it.
+        let vars = |name: &str| lookup(name).cloned();
+        let read = heartwood_cli::instance::config_names((token, network), &vars, home, cwd);
+        let ((named_token, named_network), config) = read.map_err(|error| error.to_string())?;
+        let token = token.map(str::to_owned).or(named_token);
         let token = token.unwrap_or_else(|| "heartwood".into());
-        // Given by its flag, or found above.
-        let network = network.unwrap_or_default();
+        let network = network.map(str::to_owned).or(named_network);
+        let network = network.ok_or_else(|| {
+            heartwood_cli::errors::InstanceError::MissingNetwork { config }.to_string()
+        })?;
         let named = check_name("token", &token).and_then(|()| check_name("network", &network));
         named.map_err(|error| error.to_string())?;
         let paths = resolve_paths(&token, &network, &|name| lookup(name).cloned(), home, cwd);
@@ -477,6 +494,9 @@ impl Base {
         let ignored = app.ignored.iter().map(|what| format!("{what} is not read"));
         let mut warnings: Vec<String> = ignored.collect();
         warnings.extend(env.unread().iter().cloned());
+        let logger = app.plugins.iter().find(|p| p.package == options::LOGGER);
+        let logger = logger.map_or(&Value::Null, |plugin| &plugin.options);
+        warnings.extend(options::logger_warnings(logger, &env));
         // A variable is set as the reference reads it; an environment's name only when `test`.
         let asked = |name: &&str| {
             env.is_set(name) && (!name.ends_with("_ENV") || env.get(name) == Some("test"))
@@ -887,6 +907,48 @@ mod tests {
         );
     }
 
+    /// A log level that names none is said with the default that is used, by the relay and by the
+    /// forger, whether `.env` or `app.json` holds it; a level, `off` and `none` are not.
+    #[test]
+    fn a_text_that_names_no_log_level_is_a_warning_with_the_level_used() {
+        let tree = relay_and_forger_tree("log-level-names");
+        let names = "is not a log level (emergency, alert, critical, error, warning, notice, info, debug; off for none):";
+        let warned = |text: &str| {
+            fs::write(tree.config().join(".env"), text).unwrap();
+            let forger = forger_config(&tree).unwrap().base.warnings;
+            [tree.load().warnings, forger].map(|warnings| {
+                let named = |w: &String| w.contains("log level");
+                warnings.into_iter().filter(named).collect::<Vec<_>>()
+            })
+        };
+        let both = [
+            format!("HEARTWOOD_LOG_LEVEL: \"verbose\" {names} info is used"),
+            format!("HEARTWOOD_LOG_LEVEL_FILE: \"all\" {names} debug is used"),
+        ];
+        let text = "HEARTWOOD_LOG_LEVEL=verbose\nHEARTWOOD_LOG_LEVEL_FILE=all\n";
+        assert_eq!(warned(text), [both.to_vec(), both.to_vec()]);
+        let fine = "HEARTWOOD_LOG_LEVEL=WARN\nHEARTWOOD_LOG_LEVEL_FILE=off\n";
+        assert_eq!(warned(fine), [Vec::<String>::new(), Vec::new()]);
+
+        // The level of `app.json` wins over the variable, so its text is the one that is judged.
+        let path = tree.config().join("app.json");
+        let mut app: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for role in ["relay", "forger"] {
+            for plugin in app[role]["plugins"].as_array_mut().unwrap() {
+                if plugin["package"] == "heartwood-logger" {
+                    plugin["options"] = json!({"levels": {"console": "loud"}});
+                }
+            }
+        }
+        fs::write(&path, app.to_string()).unwrap();
+        let entry =
+            format!("the heartwood-logger option levels.console: \"loud\" {names} info is used");
+        assert_eq!(
+            warned("HEARTWOOD_LOG_LEVEL=verbose\n"),
+            [vec![entry.clone()], vec![entry]]
+        );
+    }
+
     #[test]
     fn an_api_entry_that_holds_the_ws_key_gets_the_unknown_key_warning() {
         let tree = crate::app::testing::Tree::new("api-ws-key");
@@ -927,6 +989,92 @@ mod tests {
         );
         app(serde_json::json!({"server": {}}));
         assert!(warned(&tree.load()).is_empty());
+    }
+
+    /// While the server of the API or of the indexer is off, each wrong value of its entry is one
+    /// warning that names the key, and the process starts with no server as it does without them.
+    #[test]
+    fn a_wrong_value_of_a_server_that_is_off_is_a_warning_and_stops_nothing() {
+        let tree = crate::app::testing::Tree::new("server-off-warnings");
+        let package = |name: &str| json!({"package": format!("heartwood-{name}")});
+        let common = [
+            "logger",
+            "state",
+            "database",
+            "transactions",
+            "pool",
+            "p2p",
+            "blockchain",
+        ];
+        let load = |role: Role, name: &str, options: Value| {
+            let served = json!({"package": format!("heartwood-{name}"), "options": options});
+            let plugins: Vec<_> = common.into_iter().map(package).chain([served]).collect();
+            let none = json!({"plugins": []});
+            let mut app = json!({"core": none, "relay": none, "forger": none});
+            app[role.profile()] = json!({ "plugins": plugins });
+            fs::write(tree.config().join("app.json"), app.to_string()).unwrap();
+            let config = tree.load_as(role);
+            let named = format!("the heartwood-{name} option ");
+            let warnings = config.warnings.iter().filter(|text| text.contains(&named));
+            let warnings: Vec<String> = warnings.cloned().collect();
+            (config, warnings)
+        };
+        let keys = |warnings: &[String], keys: &[&str]| {
+            assert_eq!(warnings.len(), keys.len(), "{warnings:?}");
+            for (text, key) in warnings.iter().zip(keys) {
+                assert!(
+                    text.contains(&format!(" option {key} is not valid: ")),
+                    "{text}"
+                );
+                assert!(text.contains("server.http.enabled is false"), "{text}");
+            }
+        };
+        let (config, warnings) = load(
+            Role::Relay,
+            "api",
+            json!({
+                "server": {"http": {"enabled": false, "port": 70_000}, "https": {"enabled": true}},
+                "plugins": {"trustedProxies": ["a proxy"]},
+                "options": {"edge": {"maxInFlight": 0, "idleSeconds": 9}},
+            }),
+        );
+        let wrong = [
+            "server.http.port",
+            "server.https.enabled",
+            "plugins.trustedProxies",
+            "options.edge.maxInFlight",
+        ];
+        keys(&warnings, &wrong);
+        let entry = config.entry(Package::Api);
+        assert_eq!(crate::options::api(&entry, None), Ok(None));
+        let (config, warnings) = load(
+            Role::Indexer,
+            "indexer",
+            json!({
+                "server": {"http": {"enabled": "false", "host": "a name"}},
+                "options": {"edge": {"maxStreams": "many"}, "clients": {"trustLoopback": 3}},
+            }),
+        );
+        let wrong = [
+            "server.http.host",
+            "options.edge.maxStreams",
+            "options.clients.trustLoopback",
+        ];
+        keys(&warnings, &wrong);
+        let entry = config.entry(Package::Indexer);
+        assert!(crate::options::indexer(&entry, None).unwrap().is_none());
+        // Right values, or none, give no warning, on a network that states no port either; the
+        // values of a server that is on are refused where they are read.
+        let off = json!({"server": {"http": {"enabled": false}}});
+        let good = json!({"server": {"http": {"enabled": false, "port": 8080}}});
+        let on = json!({"server": {"http": {"port": 70_000}}});
+        for (role, name) in [(Role::Relay, "api"), (Role::Indexer, "indexer")] {
+            for options in [off.clone(), good.clone(), on.clone()] {
+                keys(&load(role, name, options).1, &[]);
+            }
+        }
+        let refused = crate::options::api(&on, None).unwrap_err();
+        assert_eq!(refused.key, "server.http.port");
     }
 
     #[test]
@@ -1064,6 +1212,56 @@ mod tests {
         assert_eq!(load().unwrap().network, "devnet");
     }
 
+    /// The start of a role judges its flags before it makes a path of them, as the commands do.
+    #[test]
+    fn a_flag_that_is_no_name_is_refused_before_a_config_json_is_read() {
+        let tree = crate::app::testing::Tree::new("names-first");
+        let root = tree.root.path();
+        fs::create_dir_all(root.join("outside")).unwrap();
+        fs::write(root.join("outside/config.json"), "{ not json").unwrap();
+        for (what, value, flags) in [
+            ("token", "../outside", (Some("../outside"), None)),
+            ("network", "../../outside", (None, Some("../../outside"))),
+        ] {
+            let refused = Base::load(Role::Relay, flags, None, (&[], root, root)).unwrap_err();
+            let wanted = format!("the {what} {value:?} may hold letters, digits, '-' and '_' only");
+            assert_eq!(refused, wanted);
+        }
+    }
+
+    /// The start of a role takes the token as the commands do: with `--network` alone it is the one
+    /// that `config.json` names for the user, unless the network's own names another.
+    #[test]
+    fn the_default_token_of_config_json_holds_for_a_start_with_the_network_flag() {
+        let tree = crate::app::testing::Tree::new("token-with-network");
+        let home = tree.root.path().join("home");
+        let own = home.join(".config/heartwood");
+        for token in ["heartwood", "second", "named"] {
+            let dir = home.join(".config").join(token).join("devnet");
+            fs::create_dir_all(&dir).unwrap();
+            for file in ["app.json", ".env"] {
+                fs::copy(tree.config().join(file), dir.join(file)).unwrap();
+            }
+        }
+        let load = |token, network| {
+            let flags = (token, network);
+            let base = Base::load(Role::Relay, flags, None, (&[], &home, &home))?;
+            assert!(
+                base.paths
+                    .data
+                    .ends_with(format!("{}/{}", base.token, base.network))
+            );
+            Ok::<_, String>((base.token, base.network))
+        };
+        let pair = |token: &str| Ok::<_, String>((token.to_owned(), "devnet".to_owned()));
+        assert_eq!(load(None, Some("devnet")), pair("heartwood"));
+        fs::write(own.join("config.json"), r#"{"token": "second"}"#).unwrap();
+        assert_eq!(load(None, Some("devnet")), pair("second"));
+        assert_eq!(load(Some("heartwood"), Some("devnet")), pair("heartwood"));
+        fs::write(own.join("devnet/config.json"), r#"{"token": "named"}"#).unwrap();
+        assert_eq!(load(None, Some("devnet")), pair("named"));
+    }
+
     /// A directory's variable in `.env` is read nowhere: the start says so and where to set it.
     #[test]
     fn a_directory_variable_in_the_env_file_is_named_in_a_warning_and_moves_nothing() {
@@ -1089,6 +1287,57 @@ mod tests {
         );
         assert!(unread[0].contains("process's environment"), "{}", unread[0]);
         assert!(unread[1].contains("--token"), "{}", unread[1]);
+    }
+
+    /// A tree whose `app.json` lists a forger, so that a relay's and a forger's configuration load.
+    fn relay_and_forger_tree(name: &str) -> crate::app::testing::Tree {
+        let tree = crate::app::testing::Tree::new(name);
+        let path = tree.config().join("app.json");
+        let mut app: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let packages = ["heartwood-logger", "heartwood-transactions", FORGER_PACKAGE];
+        app["forger"]["plugins"] = packages.map(|name| json!({"package": name})).into();
+        fs::write(&path, app.to_string()).unwrap();
+        tree
+    }
+
+    /// A mistyped name in `.env` stops no role, and the start of each says that it is not read, as
+    /// the doctor's `config.load` does, which reads the same warnings.
+    #[test]
+    fn a_mistyped_name_in_the_env_file_is_a_warning_of_every_role() {
+        let tree = relay_and_forger_tree("env-mistyped");
+        let file = tree.config().join(".env");
+        fs::write(
+            &file,
+            "HEARTWOOD_P2P_HOTS=127.0.0.1\nHEARTWOOD_P2P_PORT=46111\n",
+        )
+        .unwrap();
+        let line = format!(
+            "HEARTWOOD_P2P_HOTS in {} is not read: no setting of the node has this name",
+            file.display()
+        );
+        let forger = forger_config(&tree).unwrap().base.warnings;
+        for warnings in [tree.load().warnings, forger] {
+            let named: Vec<_> = warnings.iter().filter(|w| w.contains(".env")).collect();
+            assert_eq!(named, [&line], "{warnings:?}");
+        }
+    }
+
+    /// An `.env` with a line under each name of the API's settings stops no role: each is a warning,
+    /// which holds no value.
+    #[test]
+    fn the_names_of_the_apis_settings_in_the_env_file_are_warnings_of_every_role() {
+        let tree = relay_and_forger_tree("env-api-names");
+        fs::write(
+            tree.config().join(".env"),
+            crate::app::testing::api_lines("zq7391"),
+        )
+        .unwrap();
+        let forger = forger_config(&tree).unwrap().base.warnings;
+        for warnings in [tree.load().warnings, forger] {
+            let named = |w: &&String| w.starts_with("HEARTWOOD_API_") && w.contains(" is not read");
+            assert_eq!(warnings.iter().filter(named).count(), 9, "{warnings:?}");
+            assert!(!warnings.concat().contains("zq7391"), "{warnings:?}");
+        }
     }
 
     #[test]

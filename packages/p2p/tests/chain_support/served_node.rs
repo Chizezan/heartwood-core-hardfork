@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
@@ -79,6 +79,42 @@ pub struct Faults {
     pub swapped: bool,
 }
 
+/// A store whose reads for a getBlocks each keep their thread until the gate is opened, two seconds
+/// at most.
+#[derive(Default)]
+pub struct ReadGate {
+    /// Whether it is open, the reads that wait now, the most at once, those that waited in vain.
+    state: Mutex<(bool, usize, usize, usize)>,
+    opened: Condvar,
+}
+
+impl ReadGate {
+    /// Let every read through from now on.
+    pub fn open(&self) {
+        lock(&self.state).0 = true;
+        self.opened.notify_all();
+    }
+
+    /// The reads that wait now, the most that waited at once, and those that waited in vain.
+    pub fn reads(&self) -> (usize, usize, usize) {
+        let state = lock(&self.state);
+        (state.1, state.2, state.3)
+    }
+
+    fn pass(&self) {
+        let mut state = lock(&self.state);
+        state.1 += 1;
+        state.2 = state.2.max(state.1);
+        let limit = Duration::from_secs(2);
+        let wait = self
+            .opened
+            .wait_timeout_while(state, limit, |state| !state.0);
+        let (mut state, timeout) = wait.unwrap_or_else(PoisonError::into_inner);
+        state.1 -= 1;
+        state.3 += usize::from(timeout.timed_out());
+    }
+}
+
 /// The chain a node stores and serves, and what its pool holds and was posted.
 pub struct ServedNode {
     chain: Mutex<Arc<TestChain>>,
@@ -90,6 +126,8 @@ pub struct ServedNode {
     /// The addresses the posts came from, in order.
     posted_from: Mutex<Vec<IpAddr>>,
     failures: Mutex<Vec<String>>,
+    /// Why the pool takes no work, while it takes none: the answer of every post and collation.
+    no_work: Mutex<Option<NodeUnavailable>>,
     incoming: Mutex<Vec<(ChainBlock, bool)>>,
     /// Who each incoming block came from, in order.
     incoming_from: Mutex<Vec<heartwood_p2p::scoring::Source>>,
@@ -100,6 +138,7 @@ pub struct ServedNode {
     seen: Mutex<Option<Vec<Handed>>>,
     asked: AtomicUsize,
     store_asks: Mutex<Vec<(u32, u32)>>,
+    gate: Mutex<Option<Arc<ReadGate>>>,
     queue: watch::Sender<QueueState>,
 }
 
@@ -120,6 +159,7 @@ impl ServedNode {
             posted: Mutex::default(),
             posted_from: Mutex::default(),
             failures: Mutex::default(),
+            no_work: Mutex::default(),
             incoming: Mutex::default(),
             incoming_from: Mutex::default(),
             incoming_sessions: Mutex::default(),
@@ -127,6 +167,7 @@ impl ServedNode {
             seen: Mutex::default(),
             asked: AtomicUsize::new(0),
             store_asks: Mutex::default(),
+            gate: Mutex::default(),
             queue: watch::Sender::new(QueueState::default()),
         }
     }
@@ -136,6 +177,13 @@ impl ServedNode {
     pub fn keeping_pings(self) -> ServedNode {
         *lock(&self.seen) = Some(Vec::new());
         self
+    }
+
+    /// The reads of the node's store for a getBlocks wait at the gate.
+    pub fn gated(self) -> (ServedNode, Arc<ReadGate>) {
+        let gate = Arc::new(ReadGate::default());
+        *lock(&self.gate) = Some(Arc::clone(&gate));
+        (self, gate)
     }
 
     /// The node's chain as it is now.
@@ -180,6 +228,16 @@ impl ServedNode {
     /// The pool fails these lines on every post of transactions (the pool's attribution rule).
     pub fn failing(&self, lines: Vec<String>) {
         *lock(&self.failures) = lines;
+    }
+
+    /// The pool has more work waiting than it takes, or no longer.
+    pub fn pool_is_busy(&self, busy: bool) {
+        *lock(&self.no_work) = busy.then_some(NodeUnavailable::Busy);
+    }
+
+    /// The node has stopped: its pool takes no more work.
+    pub fn pool_has_stopped(&self) {
+        *lock(&self.no_work) = Some(NodeUnavailable::Stopped);
     }
 
     /// The blocks handed to the node as incoming, and whether each came from the forger.
@@ -289,6 +347,10 @@ impl NodeServices for ServedNode {
         limit: u32,
         _headers_only: bool,
     ) -> Result<Vec<ListedBlock>, LookupError> {
+        let gate = lock(&self.gate).clone();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
         self.asked.fetch_add(1, Ordering::SeqCst);
         lock(&self.store_asks).push((from, limit));
         let faults = lock(&self.faults).clone();
@@ -330,6 +392,9 @@ impl NodeServices for ServedNode {
         exclude: Vec<TransactionId>,
     ) -> BoxFuture<'_, Result<Collation, NodeUnavailable>> {
         lock(&self.collations).push(validate);
+        if let Some(why) = *lock(&self.no_work) {
+            return Box::pin(async move { Err(why) });
+        }
         let pool = lock(&self.pool).clone();
         let chain = self.chain_now();
         Box::pin(async move {
@@ -379,6 +444,9 @@ impl NodeServices for ServedNode {
         transactions: Vec<Vec<u8>>,
     ) -> BoxFuture<'_, Result<PostedTransactions, NodeUnavailable>> {
         lock(&self.posted_from).push(from);
+        if let Some(why) = *lock(&self.no_work) {
+            return Box::pin(async move { Err(why) });
+        }
         self.post_transactions_charged(transactions)
     }
 
@@ -515,6 +583,17 @@ pub fn controllers_with(
     options: P2pOptions,
 ) -> Controllers {
     let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    controllers_at(node, peers, scoring, hidden, (options, clock))
+}
+
+/// [`controllers_with`] by the clock `clock`.
+pub fn controllers_at(
+    node: &Arc<ServedNode>,
+    peers: Arc<dyn PeerSide>,
+    scoring: Arc<Scoring>,
+    hidden: HiddenPeers,
+    (options, clock): (P2pOptions, Arc<ManualClock>),
+) -> Controllers {
     let services: Arc<dyn NodeServices> = node.clone();
     let attestation = Arc::new(AttestationLinks::new(Arc::clone(&services), clock.clone()));
     let status = Arc::new(StatusServer::new(

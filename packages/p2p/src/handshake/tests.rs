@@ -154,7 +154,7 @@ fn two_steps() -> Milestones {
     let text = serde_json::json!({"milestones": [
         {"height": 1, "activeValidators": 53, "blockTime": 8, "protocolVersion": 1},
         {"height": 1000, "protocolVersion": 2},
-        {"height": 1500, "blockTime": 7},
+        {"height": 1500, "validator.revokeDelay": 107},
         {"height": 2000, "protocolVersion": 3},
     ]});
     Milestones::load(&text.to_string(), heartwood_crypto::managers::Hrp::Tice).unwrap()

@@ -29,6 +29,9 @@ fn indexer_tree(
         "ip": relay.0.to_string(), "port": relay.1, "nodeId": relay.2,
     })]);
     let package = |name: &str| serde_json::json!({"package": format!("heartwood-{name}")});
+    // An address no other test listens on: the port is free until the indexer takes it, while on
+    // 127.0.0.1 another test's server could have it by then.
+    let server = Ipv4Addr::new(127, 0, 1, relay.0.octets()[3]);
     let plugins = serde_json::json!([
         package("logger"),
         package("state"),
@@ -38,7 +41,7 @@ fn indexer_tree(
         package("blockchain"),
         // The server of the routes and the event stream, on a free loopback port of its own.
         {"package": "heartwood-indexer", "options": {"server": {"http": {
-            "host": "127.0.0.1", "port": free_port(Ipv4Addr::LOCALHOST),
+            "host": server.to_string(), "port": free_port(server),
         }}}},
     ]);
     let app = serde_json::json!({
@@ -50,14 +53,36 @@ fn indexer_tree(
     (tree, config)
 }
 
-/// The indexer started at `ip:port` on loopback.
-async fn indexing_at(config: &RelayConfig, ip: Ipv4Addr, port: u16) -> Indexing {
+/// The port of the indexer's server is chosen before it is taken: a server of another test that
+/// takes the same port of 127.0.0.1 in between does not stand in the indexer's place.
+#[test]
+fn the_port_of_an_indexers_server_is_free_when_another_test_takes_it_on_the_common_address() {
+    let (_tree, config) = indexer_tree(
+        "indexer-own-address",
+        &iso(now_seconds() - 1),
+        &Shape::default(),
+        (Ipv4Addr::new(127, 0, 0, 33), 1, &"ab".repeat(32)),
+    );
+    let entry = config.entry(crate::config::Package::Indexer);
+    let server = crate::options::indexer(&entry, None).unwrap().unwrap();
+    let _other = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, server.address.port()));
+    let taken = std::net::TcpListener::bind(server.address);
+    assert!(taken.is_ok(), "{}: {taken:?}", server.address);
+}
+
+/// What a start of the indexer at `ip:port` on loopback has prepared.
+fn prepared_at(config: &RelayConfig, ip: Ipv4Addr, port: u16) -> crate::app::relay::Prepared {
     let mut prepared = prepare(config, &RelayRun::default()).expect("an indexer in order");
     prepared.p2p.host = ip.into();
     prepared.p2p.port = port;
     prepared.p2p.addressing = heartwood_p2p::devnet::Addressing::Alias { address: ip.into() };
     prepared.p2p.remote_access = vec!["127.0.0.1".to_owned()];
-    Indexing::start(config, prepared)
+    prepared
+}
+
+/// The indexer started at `ip:port` on loopback.
+async fn indexing_at(config: &RelayConfig, ip: Ipv4Addr, port: u16) -> Indexing {
+    Indexing::start(config, prepared_at(config, ip, port))
         .await
         .expect("an indexer that follows")
 }
@@ -486,6 +511,15 @@ async fn an_indexer_follows_a_relay_from_genesis_restarts_to_the_same_state_and_
         assert_eq!(status.halt.unwrap().code, "behind_store");
     }
     assert!(indexing.health.failure().is_some());
+    // The process stays up with its history: only a signal ends it.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            indexing.wait(std::future::pending())
+        )
+        .await
+        .is_err()
+    );
     // Follow the same path as a live process that stops fetching after a halt.
     // The status service stays up until explicitly asked to exit.
     let mut status = indexing.serving.follower.subscribe();
@@ -507,6 +541,247 @@ async fn an_indexer_follows_a_relay_from_genesis_restarts_to_the_same_state_and_
     indexing.stop(ended).await.expect("a clean stop");
     forger.stop().await;
     a.stop(Ok(())).await.expect("a clean stop");
+}
+
+/// A relay of the core role whose forger makes a chain, and the indexer that follows it.
+struct Followed {
+    _tree_a: Tree,
+    _tree: Tree,
+    a: super::Serving,
+    forger: super::Attached,
+    config: RelayConfig,
+    at: (Ipv4Addr, u16),
+}
+
+/// The relay of `name` at the block 4, with its forger at work, and the indexer that is to follow
+/// it, not started. The addresses end in `octets`; the relay asks its peers for their
+/// transactions every `tx_poll` when that is given.
+async fn followed(name: &str, octets: (u8, u8), tx_poll: Option<Duration>) -> Followed {
+    let epoch = iso(now_seconds() - 1);
+    let shape = Shape {
+        block_time: Some(4),
+        ..Shape::default()
+    };
+    let (tree_a, _) = tree_shaped(&format!("{name}-relay"), &epoch, &shape);
+    let ip = |octet| Ipv4Addr::new(127, 0, 0, octet);
+    let (a_ip, i_ip) = (ip(octets.0), ip(octets.1));
+    let (a_port, i_port) = (free_port(a_ip), free_port(i_ip));
+    let extras = crate::app::relay::Extras {
+        tx_poll,
+        ..Default::default()
+    };
+    let config_a = core_profile(&tree_a);
+    let (a, plan) = super::transactions::serving_with(&config_a, a_ip, a_port, true, extras).await;
+    let forger = attach(plan, &a).await;
+    reach(&a, 4).await;
+    let relay_id = a.relay.transport.node_id.to_hex();
+    let (tree, config) = indexer_tree(name, &epoch, &shape, (a_ip, a_port, &relay_id));
+    Followed {
+        _tree_a: tree_a,
+        _tree: tree,
+        a,
+        forger,
+        config,
+        at: (i_ip, i_port),
+    }
+}
+
+impl Followed {
+    /// The indexer started.
+    async fn start(&self) -> Indexing {
+        indexing_at(&self.config, self.at.0, self.at.1).await
+    }
+
+    /// Wait for the index to hold the relay's tip of now.
+    async fn caught_up(&self, indexing: &Indexing) -> u32 {
+        let tip = self.a.handle.committed().tip.height;
+        until("the index to reach the relay's tip", 60, || {
+            index_height(indexing) >= tip
+        })
+        .await;
+        tip
+    }
+
+    async fn stop(self) {
+        self.forger.stop().await;
+        self.a.stop(Ok(())).await.expect("a clean stop");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_indexer_whose_index_has_no_room_ends_and_follows_again_after_a_start() {
+    let chain = followed("indexer-no-room", (83, 84), None).await;
+    let indexing = chain.start().await;
+    chain.caught_up(&indexing).await;
+    assert_eq!(indexing.health.failure(), None);
+    // The index may not grow: a block to come does not fit.
+    {
+        let index = indexing.index.lock().unwrap();
+        let number = |sql: &str| -> i64 {
+            (index.connection())
+                .query_row(sql, [], |row| row.get(0))
+                .unwrap()
+        };
+        let pages = number("PRAGMA page_count");
+        assert_eq!(number(&format!("PRAGMA max_page_count = {pages}")), pages);
+    }
+    until("a block the index has no room for", 90, || {
+        indexing.health.failure().is_some()
+    })
+    .await;
+    let ended = tokio::time::timeout(
+        Duration::from_secs(10),
+        indexing.wait(std::future::pending()),
+    )
+    .await
+    .expect("an indexer whose index has no room ends, for its service manager to start it again");
+    let error = indexing.stop(ended).await.expect_err("an error");
+    assert!(error.to_string().contains("full"), "{error}");
+
+    // The index has room again: the next start follows, block for block.
+    let indexing = chain.start().await;
+    let later = chain.a.handle.committed().tip.height + 1;
+    reach(&chain.a, later).await;
+    let tip = chain.caught_up(&indexing).await;
+    assert_eq!(indexing.health.failure(), None);
+    until("the relay's store to show its tip", 60, || {
+        super::id_at(&chain.a, tip).is_some()
+    })
+    .await;
+    for height in 1..=tip {
+        assert_eq!(
+            index_id_at(&indexing, height),
+            super::id_at(&chain.a, height),
+            "block {height}"
+        );
+    }
+    indexing.stop(Ok(())).await.expect("a clean stop");
+    chain.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_that_cannot_read_or_write_a_store_ends_and_takes_no_block_back() {
+    use heartwood_blockchain::rollback;
+    let chain = followed("indexer-unread", (85, 86), None).await;
+    let indexing = chain.start().await;
+    reach(&chain.a, 7).await;
+    chain.caught_up(&indexing).await;
+    let store = indexing.serving.view.store.clone();
+    until("the indexer's store to show block 7", 60, || {
+        store.block_id_at(7).unwrap().is_some()
+    })
+    .await;
+    drop(store);
+    indexing.stop(Ok(())).await.expect("a clean stop");
+    let prepared = || prepared_at(&chain.config, chain.at.0, chain.at.1);
+    let height = |prepared: &crate::app::relay::Prepared| prepared.restored.state.height();
+
+    // The node's store is behind the index, and the index does not give the id at the store's tip.
+    let node = {
+        let mut prepared = prepared();
+        let plan = rollback::plan_on(
+            prepared.store.database(),
+            (None, Some(2)),
+            height(&prepared),
+            &chain.config.crypto.milestones,
+        )
+        .expect("a rollback of two blocks");
+        rollback::roll_back(&mut prepared.store, &plan).expect("two blocks back");
+        plan.target
+    };
+    let file = index_path(&chain.config.paths.data);
+    let edit = |id: &[u8]| -> Vec<u8> {
+        let db = rusqlite::Connection::open(&file).unwrap();
+        let held = db
+            .query_row("SELECT id FROM blocks WHERE height = ?1", [node], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let set = "UPDATE blocks SET id = ?1 WHERE height = ?2";
+        assert_eq!(db.execute(set, rusqlite::params![id, node]).unwrap(), 1);
+        held
+    };
+    let id = edit(&[7; 5]);
+    let first = prepared();
+    assert_eq!(height(&first), node);
+    let ended = Indexing::start(&chain.config, first).await.map(drop);
+    let left = prepared();
+    assert_eq!(height(&left), node, "the store went back: {ended:?}");
+    drop(left);
+    let error = ended.expect_err("a start that cannot read the index");
+    assert!(error.to_string().contains("malformed row"), "{error}");
+    edit(&id);
+
+    // The index is behind the store, and another process holds the store.
+    assert!(Index::open(&file).unwrap().revert_to(node - 1).unwrap() >= 1);
+    let second = prepared();
+    let path = chain.config.paths.data.join("database/blockchain.db");
+    let held = rusqlite::Connection::open(path).unwrap();
+    held.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // The way back waits five seconds for the store. Two seconds later it can be written again.
+    let released = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(7));
+        held.execute_batch("ROLLBACK").unwrap();
+    });
+    let ended = Indexing::start(&chain.config, second).await.map(drop);
+    released.join().unwrap();
+    let error = ended.expect_err("a start whose store takes no write");
+    assert!(error.to_string().contains("locked"), "{error}");
+
+    // Both can be used again: the next start follows.
+    let indexing = chain.start().await;
+    chain.caught_up(&indexing).await;
+    assert_eq!(indexing.health.failure(), None);
+    indexing.stop(Ok(())).await.expect("a clean stop");
+    chain.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_that_asks_an_indexer_for_transactions_and_offers_it_one_keeps_its_connection() {
+    use heartwood_p2p::node_services::{NodeServices, NodeUnavailable};
+    let poll = Duration::from_millis(300);
+    let chain = followed("indexer-asked", (87, 88), Some(poll)).await;
+    let indexing = chain.start().await;
+    chain.caught_up(&indexing).await;
+    let server = &indexing.serving.relay.server;
+    let relay = std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 87));
+    let sessions = || server.sessions_of(relay);
+    until("the relay's connection to the indexer", 60, || {
+        !sessions().is_empty()
+    })
+    .await;
+    let before = sessions();
+    // Ten times the interval at which the relay asks.
+    tokio::time::sleep(poll * 10).await;
+    assert_eq!(sessions(), before, "the relay asked for transactions");
+    let next = chain.a.handle.committed().tip.height + 1;
+    let transaction = super::transactions::transfer(&chain._tree_a, 0, 1, next, None);
+    let (status, answer) = super::api_post(
+        chain.a.api_addr().expect("the relay serves its API"),
+        "/api/transaction/submit",
+        &serde_json::json!({
+            "network_identifier": super::network_identifier(&chain.config),
+            "transactions": [{ "signed_transaction": hex::encode(&transaction) }],
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    let offers = &chain.a.relay.services.announce;
+    until("the offer to the indexer", 20, || offers.offered() >= 1).await;
+    tokio::time::sleep(poll * 10).await;
+    assert_eq!(sessions(), before, "the relay offered a transaction");
+    assert_eq!(server.ban_reason(relay), None);
+    let id = chain.a.relay.transport.node_id.0;
+    assert_eq!(server.node_ban_reason(id), None);
+
+    // The question of a forger still fails: it must not read an empty list as an empty pool.
+    let services = &indexing.serving.relay.services;
+    let asked = services.collate(true, Vec::new()).await;
+    assert_eq!(asked.map(drop), Err(NodeUnavailable::Stopped));
+    let asked = services.collate(false, Vec::new()).await.expect("answered");
+    assert_eq!((asked.pool_size, asked.transactions.len()), (0, 0));
+    indexing.stop(Ok(())).await.expect("a clean stop");
+    chain.stop().await;
 }
 
 #[test]
@@ -580,6 +855,108 @@ fn a_start_saves_the_genesis_block_once_and_takes_blocks_the_node_never_kept_bac
     assert_eq!(index.count("block_events").unwrap(), 3);
 }
 
+/// What comes again at each start halts the indexer and does not end the process: the halt is
+/// noted for the status, and the history is still served. An index that is behind the node's store
+/// is in the test of the whole life of an indexer above.
+#[test]
+fn a_halt_that_a_start_finds_again_is_noted_and_does_not_end_the_process() {
+    use heartwood_blockchain::{
+        BlockSink, CommitObserver, IncomingBlock, NoSink, Refused, Verdict,
+    };
+    use heartwood_crypto::genesis::devnet::address_of_seed;
+    use heartwood_indexer::{ChainPin, Health, IndexerObserver, IndexerSink, Ingest};
+    use std::sync::{Arc, OnceLock};
+
+    let genesis = crate::app::testing::genesis(1);
+    let scratch = crate::app::testing::Scratch::new("indexer-halts");
+    let pin = ChainPin {
+        chain_id: genesis.network.chain_id,
+        genesis_hash: genesis.network.genesis_hash.unwrap(),
+        ceremony_id: genesis.ceremony_id,
+    };
+    let milestones = Arc::new(genesis.milestones.clone());
+    let opened = |name: &str| {
+        let file = scratch.path().join(format!("{name}.sqlite"));
+        heartwood_indexer::follower::open(&file, &pin).unwrap()
+    };
+    let halted = |name: &str, index: &heartwood_indexer::Shared, health: &Health| {
+        let failure = health.subscribe().borrow().clone().expect(name);
+        assert!(!failure.storage, "{name}: {}", failure.reason);
+        let noted: Vec<u8> = (index.lock().unwrap().connection())
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'halt_code'",
+                [],
+                |row| row.get(0),
+            )
+            .expect(name);
+        String::from_utf8(noted).unwrap()
+    };
+    // Each change is made in an index that holds nothing or, with `true`, the genesis block.
+    let paid = address_of_seed(&genesis.seeds.accounts[0].seed);
+    let balance = format!(
+        "INSERT INTO balances VALUES (x'{}', zeroblob(32), 0, x'{:032x}')",
+        hex::encode(paid.as_bytes()),
+        1
+    );
+    let refusing = "CREATE TEMP TRIGGER refusing BEFORE INSERT ON main.blocks
+                    BEGIN SELECT RAISE(ABORT, 'refused'); END";
+    for (name, held, change, code) in [
+        ("a broken constraint", false, refusing, "index_error"),
+        ("another balance", false, balance.as_str(), "reconciliation"),
+        (
+            "another block",
+            true,
+            "UPDATE blocks SET id = zeroblob(32)",
+            "diverged",
+        ),
+        (
+            "a malformed row",
+            true,
+            "UPDATE blocks SET id = zeroblob(5)",
+            "index_error",
+        ),
+    ] {
+        let index = opened(name);
+        let observer = |health: &Health| {
+            IndexerObserver::new(
+                Arc::clone(&index),
+                Ingest::new(Arc::clone(&milestones)),
+                genesis.block.bytes.clone(),
+                health.clone(),
+            )
+        };
+        if held {
+            let health = Health::new();
+            observer(&health).restarted(&genesis.state);
+            assert_eq!(health.failure(), None, "{name}");
+        }
+        (index.lock().unwrap().connection().execute_batch(change)).unwrap();
+        let health = Health::new();
+        observer(&health).restarted(&genesis.state);
+        assert_eq!(halted(name, &index, &health), code, "{name}");
+    }
+
+    // A block of the relay that the state rules refuse.
+    let index = opened("refused");
+    let (health, relay) = (Health::new(), Arc::new(OnceLock::new()));
+    let sink = IndexerSink::new(
+        Arc::clone(&index),
+        milestones,
+        health.clone(),
+        Arc::new(NoSink),
+        Arc::clone(&relay),
+    );
+    let _ = relay.set(Arc::new(|_: &[u8]| true) as heartwood_indexer::FromRelay);
+    let bytes = genesis.block.bytes.clone();
+    sink.refused(Refused {
+        block: &IncomingBlock { bytes },
+        from_forger: false,
+        verdict: Verdict::InvalidBlock,
+        code: Some("bad_reward"),
+    });
+    assert_eq!(halted("refused", &index, &health), "bad_reward");
+}
+
 #[test]
 fn an_indexer_follows_exactly_one_relay_with_its_node_id() {
     let epoch = iso(now_seconds() - 1);
@@ -597,6 +974,46 @@ fn an_indexer_follows_exactly_one_relay_with_its_node_id() {
     // A relay with no node id cannot be dialed pinned.
     tree.peers(&[serde_json::json!({"ip": "127.0.0.31", "port": 1})]);
     assert!(check_one_relay(&tree.load_as(ProfileRole::Indexer)).is_err());
+}
+
+/// The indexer knows its relay by the address the dial reads, however the entry writes it, and does
+/// not start with an entry that is no single address, which it could never dial.
+#[test]
+fn an_indexer_knows_its_relay_however_its_address_is_written() {
+    let relay = Ipv4Addr::new(127, 0, 0, 31);
+    let id = "ab".repeat(32);
+    let (tree, _) = indexer_tree(
+        "indexer-spellings",
+        &iso(now_seconds() - 1),
+        &Shape::default(),
+        (relay, 1, &id),
+    );
+    let written = |ip: &str| {
+        tree.peers(&[serde_json::json!({"ip": ip, "port": 1, "nodeId": id})]);
+        tree.load_as(ProfileRole::Indexer)
+    };
+    let mut wrong = Vec::new();
+    for ip in [
+        "127.0.0.31",
+        "127.0.0.037",
+        "127.000.0.31",
+        "::ffff:127.0.0.31",
+        "::127.0.0.31",
+        "::ffff:7f00:1f",
+    ] {
+        let config = written(ip);
+        assert!(check_one_relay(&config).is_ok(), "{ip}");
+        let read = crate::app::indexer::relay_ip(&config);
+        if read != Some(relay.into()) {
+            wrong.push((ip, read));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+    for ip in ["127.0.0.31/32", "127.0.0.08"] {
+        let refused = check_one_relay(&written(ip)).expect_err(ip).to_string();
+        assert!(refused.contains(&format!("{ip:?}")), "{refused}");
+        assert!(refused.contains("write one address"), "{refused}");
+    }
 }
 
 /// The indexer keeps the instance's chain store and its start runs the relay's: the marker that
@@ -711,6 +1128,7 @@ async fn an_indexer_refuses_an_old_history_before_upgrade_and_stops_during_start
         .unwrap()
         .unwrap()
         .address;
+    let p2p = Ipv4Addr::new(127, 0, 2, 31);
     let start = |mode: &str| {
         let mut child = Command::new(std::env::current_exe().unwrap());
         child
@@ -724,11 +1142,8 @@ async fn an_indexer_refuses_an_old_history_before_upgrade_and_stops_during_start
             .env("HEARTWOOD_TEST_INDEXER_CHILD", mode)
             .env("HOME", tree.root.path())
             .env("TMPDIR", tree.root.path())
-            .env("HEARTWOOD_P2P_HOST", "127.0.0.1")
-            .env(
-                "HEARTWOOD_P2P_PORT",
-                free_port(Ipv4Addr::LOCALHOST).to_string(),
-            )
+            .env("HEARTWOOD_P2P_HOST", p2p.to_string())
+            .env("HEARTWOOD_P2P_PORT", free_port(p2p).to_string())
             .env("TOKIO_WORKER_THREADS", "2");
         for kind in ["CONFIG", "DATA", "CACHE", "LOG", "TEMP"] {
             child.env(

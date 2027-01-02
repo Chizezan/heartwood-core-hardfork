@@ -77,6 +77,7 @@ pub struct FakeView {
     pub block_devices: BTreeMap<(u32, u32), Result<BlockDevice, Unknown>>,
     pub fs_stats: BTreeMap<NodeDir, Result<FsStats, Unknown>>,
     pub files: BTreeMap<NodeFile, Result<Option<FileFacts>, Unknown>>,
+    pub sealed_keys: Result<Vec<FileFacts>, Unknown>,
     pub sockets: Result<Vec<SocketRow>, Unknown>,
     pub roles_present: Result<RolePresence, Unknown>,
     pub processes: BTreeMap<Role, Result<ProcessFacts, Unknown>>,
@@ -87,6 +88,8 @@ pub struct FakeView {
     pub relay_config: Result<RelayFacts, Unknown>,
     pub forger_config: Result<ForgerFacts, Unknown>,
     pub floors: BTreeMap<(String, u32), Result<FloorFacts, Unknown>>,
+    /// Whether the node reads the store for the doctor.
+    pub reads_store: bool,
     /// The store window, whatever the usernames and start; each call's arguments are recorded.
     pub store_window: Result<StoreWindow, Unknown>,
     pub store_calls: RefCell<Vec<(Vec<String>, WindowStart)>>,
@@ -132,6 +135,7 @@ impl FakeView {
             block_devices: BTreeMap::new(),
             fs_stats: BTreeMap::new(),
             files: BTreeMap::new(),
+            sealed_keys: unset(Source::KeyFiles),
             sockets: unset(Source::Sockets),
             roles_present: unset(Source::Process),
             processes: BTreeMap::new(),
@@ -142,6 +146,7 @@ impl FakeView {
             relay_config: unset(Source::Config),
             forger_config: unset(Source::Config),
             floors: BTreeMap::new(),
+            reads_store: true,
             store_window: unset(Source::Store),
             store_calls: RefCell::default(),
             signing_record: unset(Source::SigningRecord),
@@ -221,6 +226,9 @@ impl View for FakeView {
     fn file(&self, file: NodeFile) -> Result<Option<FileFacts>, Unknown> {
         keyed(&self.files, &file, Source::Files).cloned()
     }
+    fn sealed_keys(&self) -> Result<Vec<FileFacts>, Unknown> {
+        self.sealed_keys.clone()
+    }
     fn sockets(&self) -> Result<&[SocketRow], Unknown> {
         get(&self.sockets).map(Vec::as_slice)
     }
@@ -253,6 +261,9 @@ impl View for FakeView {
     }
     fn floor(&self, version: &str, height: u32) -> Result<FloorFacts, Unknown> {
         keyed(&self.floors, &(version.to_owned(), height), Source::Config).cloned()
+    }
+    fn reads_store(&self) -> bool {
+        self.reads_store
     }
     fn store_window(&self, names: &[String], start: WindowStart) -> Result<StoreWindow, Unknown> {
         self.store_calls.borrow_mut().push((names.to_vec(), start));
@@ -386,6 +397,45 @@ pub struct FakeApi {
     pub answers: BTreeMap<String, Result<Response, HttpError>>,
     pub requests: RefCell<Vec<(SocketAddr, String)>>,
     pub bodies: RefCell<Vec<String>>,
+    /// The chain's validators, in the list's order: with any, the routes `/name`, `/validator` and
+    /// `/validator/list` (at most 100 a page) answer from them as the relay does.
+    pub validators: Vec<serde_json::Value>,
+}
+
+impl FakeApi {
+    fn of_validators(&self, path: &str, body: &[u8]) -> Option<Response> {
+        use serde_json::{Value, json};
+        let asked: Value = serde_json::from_slice(body).unwrap();
+        let by = |key: &str, id: &Value| self.validators.iter().find(|v| &v[key] == id);
+        let found = match path {
+            _ if self.validators.is_empty() => return None,
+            "/api/name" => by("name", &asked["name"]).map(
+                |v| json!({"name": {"name": v["name"], "validator": true, "holder": v["address"]}}),
+            ),
+            "/api/validator" => {
+                let id = &asked["validator_identifier"];
+                let found = by("name", &id["name"]).or_else(|| by("address", &id["address"]));
+                found.map(|v| json!({ "validator": v }))
+            }
+            "/api/validator/list" => {
+                let read = |key: &str, or| asked[key].as_u64().map_or(or, |n| n as usize);
+                let (from, limit) = (read("offset", 0), read("limit", 100));
+                assert!((1..=100).contains(&limit), "{asked}");
+                let page: Vec<_> = self.validators.iter().skip(from).take(limit).collect();
+                let mut answer = json!({"validators": page, "total_count": self.validators.len()});
+                if from + limit < self.validators.len() {
+                    answer["next_offset"] = json!(from + limit);
+                }
+                Some(answer)
+            }
+            _ => return None,
+        };
+        let (status, body) = found.map_or((404, String::new()), |v| (200, v.to_string()));
+        Some(Response {
+            status,
+            body: body.into_bytes(),
+        })
+    }
 }
 
 impl DoctorApi for FakeApi {
@@ -402,6 +452,9 @@ impl DoctorApi for FakeApi {
             .push(String::from_utf8_lossy(body).into_owned());
         if !address.ip().is_loopback() {
             return Err(HttpError::NotLoopback { address });
+        }
+        if let Some(answer) = self.of_validators(path, body) {
+            return Ok(answer);
         }
         match self.answers.get(path) {
             Some(answer) => answer.clone(),

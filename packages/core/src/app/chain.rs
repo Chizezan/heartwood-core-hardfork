@@ -1041,6 +1041,7 @@ mod tests {
         committed.finality = Some(TipFinality {
             finalized_height: 30,
             expected_max_height_prevoted: 35,
+            anchor: 1,
         });
         let committed = Arc::new(committed);
         let view = |entry: serde_json::Value| {

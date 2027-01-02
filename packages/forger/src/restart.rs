@@ -205,11 +205,11 @@ pub enum RestartRefusal {
         own_latest: u32,
     },
     /// The block's height is further above the record's last block than the slots since it and
-    /// [`FORK_MARGIN_BLOCKS`] allow ([`check_rise`]): the relay's chain has more blocks than any
-    /// chain this validator could have been part of since its last signature, so what the relay
-    /// shows is not trusted.
+    /// [`FORK_MARGIN_BLOCKS`] allow, and further above a confirmed bound than that margin
+    /// ([`check_rise`]): the relay's chain has more blocks than any chain this validator could
+    /// have been part of since its last signature, so what the relay shows is not trusted.
     #[error(
-        "the block's height {height} is above {allowed}, the most the signing record's last block, the slots since it and the fork margin allow"
+        "the block's height {height} is above {allowed}, the most the signing record's last block with the slots since it, or its confirmed bound, and the fork margin allow"
     )]
     FarAboveRecord {
         /// The height of the block that would be signed.
@@ -227,13 +227,17 @@ pub const FORK_MARGIN_BLOCKS: u32 = 106;
 
 /// The most the height of the next block may be, given the record's last block and the slot of
 /// the forger's own clock: the record's height, plus the slots that have passed on the wall clock
-/// since the record's last signed slot (a chain makes at most one block a slot), plus
-/// [`FORK_MARGIN_BLOCKS`]. A clock behind the record's slot counts no slots.
+/// since the record's last signed slot (a chain makes at most one block a slot), or the bound the
+/// operator confirmed where that is higher, plus [`FORK_MARGIN_BLOCKS`]. A clock behind the
+/// record's slot counts no slots. The bound of a record that was never confirmed is its height. A
+/// block signed while the clock was ahead has a slot that counts too few slots, and the
+/// confirmation is the way back.
 pub fn height_allowed(record: &SigningRecordByValidator, own_slot: i64) -> u32 {
     let elapsed = u64::try_from(own_slot.saturating_sub(record.last.slot)).unwrap_or(0);
     let elapsed = u32::try_from(elapsed).unwrap_or(u32::MAX);
     (record.last.height)
         .saturating_add(elapsed)
+        .max(record.height_bound())
         .saturating_add(FORK_MARGIN_BLOCKS)
 }
 

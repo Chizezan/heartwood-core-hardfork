@@ -142,10 +142,16 @@ done
 # ---- 7. the governance workflow ---------------------------------------------------------------
 wf=.github/workflows/governance.yml
 if [ -f "$wf" ]; then
-    if grep -Eq '^[[:space:]]*[A-Za-z-]+:[[:space:]]*write' "$wf"; then bad "$wf: no write permission is allowed"; fi
+    # `write` also in quotes and inside braces.
+    if grep -Eq "(^|[[:space:],{])[\"']?[A-Za-z-]+[\"']?:[[:space:]]*[\"']?write" "$wf"; then
+        bad "$wf: no write permission is allowed"
+    fi
+    if grep -Eq "(^|[[:space:],{])[\"']?permissions[\"']?:[[:space:]]*\{" "$wf"; then
+        bad "$wf: permissions must be a block, one line for each permission"
+    fi
     grep -q '^permissions:' "$wf" || bad "$wf: needs a top-level permissions block"
     if grep -q 'pull_request_target' "$wf"; then bad "$wf: pull_request_target is not allowed"; fi
-    for line in $(grep -E '^[[:space:]]*-?[[:space:]]*uses:' "$wf" | sed 's/^[^:]*:[[:space:]]*//; s/[[:space:]].*$//'); do
+    for line in $(grep -Eo "(^|[[:space:],{-])[\"']?uses[\"']?:[[:space:]]*[^[:space:],}]*" "$wf" | sed 's/^[^:]*:[[:space:]]*//'); do
         printf '%s\n' "$line" | grep -Eq '@[0-9a-f]{40}$' ||
             bad "$wf: action not pinned by a full 40-character commit id: $line"
     done
@@ -156,9 +162,11 @@ if [ "${1:-}" = "--pr" ]; then
     base=${2:-}
     head=${3:-}
     [ -n "$base" ] && [ -n "$head" ] || { echo "usage: $0 --pr BASE_SHA HEAD_SHA" >&2; exit 2; }
-    changed=$(git diff --name-only --no-renames "$base...$head")
+    # Git puts a name with a byte above 127 in quotes unless told not to, and one with a quote, a
+    # backslash or a control character always: a name in quotes counts as protected.
+    changed=$(git -c core.quotePath=false diff --name-only --no-renames "$base...$head")
     protected=$(printf '%s\n' "$changed" | grep -E \
-        '^(AGENTS\.md|CLAUDE\.md|llms\.txt|SECURITY\.md|CONTRIBUTING\.md|VALIDATOR_POLICY\.md)$|^governance/|^\.github/(CODEOWNERS|PULL_REQUEST_TEMPLATE\.md)$|^\.github/ISSUE_TEMPLATE/|^\.github/workflows/|(^|/)AGENTS\.md$|(^|/)CLAUDE\.md$' || true)
+        '^(AGENTS\.md|CLAUDE\.md|llms\.txt|SECURITY\.md|CONTRIBUTING\.md|VALIDATOR_POLICY\.md)$|^governance/|^\.github/(CODEOWNERS|PULL_REQUEST_TEMPLATE\.md)$|^\.github/ISSUE_TEMPLATE/|^\.github/workflows/|(^|/)AGENTS\.md$|(^|/)CLAUDE\.md$|^"' || true)
     if [ -n "$protected" ]; then
         printf 'check-governance: this pull request changes governance files or workflows:\n%s\n' "$protected" >&2
         if [ "${GOVERNANCE_APPROVED:-}" = true ]; then

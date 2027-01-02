@@ -10,7 +10,7 @@ use serde_json::Value;
 /// The counts of the G-VEC rows today. A change in any of them is a decision to take and to
 /// write down, not a side effect: the records held back in particular grow only by
 /// a recorded decision.
-const PASS: usize = 1073;
+const PASS: usize = 1074;
 const PARTIAL: usize = 0;
 const FAIL: usize = 0;
 const NOT_IMPLEMENTED: usize = 0;
@@ -36,7 +36,7 @@ fn no_record_of_the_g_vec_rows_fails() {
     assert_eq!(report.failures.len(), FAIL, "{:#?}", report.failures);
     // Every record of the gate's rows took part, and the full passes are those counted today.
     let totals = report.totals();
-    assert_eq!(totals.total(), 1073);
+    assert_eq!(totals.total(), 1074);
     assert_eq!(
         (
             totals.pass,

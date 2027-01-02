@@ -15,11 +15,13 @@
 //!
 //! `down` takes the binaries the run was started with: from the flags when given, else from the
 //! `run.json` that `run` wrote in the results directory, else from the variables `ID_HEARTWOOD` and
-//! `ID_TXGEN`.
+//! `ID_TXGEN`. Once the devnet is stopped it packs the logs of a run whose record is written; `judge`
+//! reads them packed as well.
 //!
-//! NOT RUN IN THE BUILD. `plan` and `judge` read files and start nothing. `run`, `sync-measure`,
-//! `crash`, `drill` and `down` start or stop processes of a devnet and refuse unless the variable
-//! `ID_DEVNET_GO` is `yes`, which is set only on the word to bring up the one ID devnet.
+//! NOT RUN IN THE BUILD. `plan` and `judge` read files and start nothing (`judge` starts python3
+//! where logs are packed). `run`, `sync-measure`, `crash`, `drill` and `down` start or stop processes
+//! of a devnet and refuse unless the variable `ID_DEVNET_GO` is `yes`, which is set only on the word
+//! to bring up the one ID devnet.
 //!
 //! The runs `id-c` (the flood arm of S-ID-L17 with sentries), `id-d` (the arm without) and `id-e`
 //! (S-ID-L16 run again alone) take the same options; `--genesis` names the genesis the chain starts
@@ -437,8 +439,10 @@ fn judge_dir(dir: &RunDir, spec: &RunSpec) -> Res<record::RunRecord> {
     let mut logs_by_node = BTreeMap::new();
     for c in &chains {
         digests.push(digest::read_node(&dir.digests(c.node), c.node)?);
-        logs_by_node.insert(c.node, logs::read_dir(&dir.logs(c.node))?);
+        let lines = logs::read_with_packed(&mut Process, &dir.logs(c.node))?;
+        logs_by_node.insert(c.node, lines);
     }
+    let log_level = setup::log_level(&dir.devnet());
     let mut record = record::judge(&Inputs {
         spec,
         outcome: &outcome,
@@ -449,6 +453,7 @@ fn judge_dir(dir: &RunDir, spec: &RunSpec) -> Res<record::RunRecord> {
         epoch_ms: epoch,
         digests: &digests,
         logs: &logs_by_node,
+        log_level: log_level.as_deref(),
     });
     if spec.run.is_flood() {
         let ctx = checks::Context {
@@ -625,7 +630,7 @@ fn run(args: &Args) -> Res<Vec<String>> {
     fs::write(dir.record(), record.render()).map_err(|e| e.to_string())?;
     let mut lines = record.lines;
     lines.push(format!(
-        "the relays are left up for the sync measurement; `live-id down --run {}` stops them",
+        "the relays are left up for the sync measurement; `live-id down --run {}` stops them and packs the logs",
         spec.run.name()
     ));
     if record.pass {
@@ -846,7 +851,22 @@ fn down_command(args: &Args) -> Res<Vec<String>> {
     let tools = tools_recorded(args, &read_run_json(&dir)?, |name| std::env::var(name).ok())?;
     let mut live = live_with(tools, spec, dir.devnet())?;
     live.devnet(&["stop"])?;
-    Ok(vec!["the devnet is stopped".to_owned()])
+    let packed = pack_logs(&mut Process, &dir)
+        .map_err(|e| format!("the devnet is stopped, but its logs are not all packed: {e}"))?;
+    Ok(vec![
+        "the devnet is stopped".to_owned(),
+        format!("{packed} log files packed"),
+    ])
+}
+
+/// Pack the logs of the stopped nodes of a run, which stay in the run directory; how many files
+/// were packed. The logs of a run with no record yet are left as they are.
+pub fn pack_logs<S: super::driver::Shell>(shell: &mut S, dir: &RunDir) -> Res<usize> {
+    if !dir.record().is_file() {
+        return Ok(0);
+    }
+    let nodes = (1..).map(|k| dir.logs(k)).take_while(|logs| logs.is_dir());
+    nodes.map(|logs| logs::pack(shell, &logs)).sum()
 }
 
 /// The command `difftest live-id ...`.

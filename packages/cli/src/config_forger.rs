@@ -24,7 +24,10 @@ use std::io::Read;
 use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use heartwood_crypto::utils::json::{given_twice, name_given_twice};
 use heartwood_primitives::address::{Address, Hrp};
 use heartwood_primitives::hex;
 use heartwood_primitives::keyid::KeyId;
@@ -33,7 +36,9 @@ use nix::fcntl::OFlag;
 use serde_json::{Map, Value, json};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::config::{ConfigError, read_private_file, write_key_file};
+use crate::config::{
+    ConfigError, read_private_file, refuse_to_replace_key, refuse_written_file, write_key_file,
+};
 
 /// The name of the validator key file in the configuration directory.
 pub const FILE_NAME: &str = "validators.json";
@@ -110,13 +115,21 @@ fn sealed(config_dir: &Path, name: &str) -> Result<KeyId, ConfigError> {
     Ok(info.key_id)
 }
 
+/// [`sealed`] for a command that writes the name `name` into the validator key file: a key file in
+/// the place of one the configuration commands write is refused ([`refuse_written_file`]). A forger
+/// that runs with such a name still starts.
+fn sealed_to_write(config_dir: &Path, name: &str) -> Result<KeyId, ConfigError> {
+    refuse_written_file(config_dir, &config_dir.join(name))?;
+    sealed(config_dir, name)
+}
+
 /// Describe the configured validators and check their sealed key references without decrypting.
 pub fn describe_for_start(
     config_dir: &Path,
     network: &str,
     token: &str,
 ) -> Result<Vec<ValidatorShown>, ConfigError> {
-    describe_with(config_dir, |address, slot, name, expected| {
+    let validators = describe_with(config_dir, |address, slot, name, expected| {
         let actual = sealed(config_dir, name)?;
         if actual == expected {
             return Ok(());
@@ -124,7 +137,8 @@ pub fn describe_for_start(
         let address = address_text(address)?;
         let file = config_dir.join(name);
         let token = crate::instance::token_option(token);
-        let prefix = format!("heartwood config forger --network {network} --address {address}");
+        let network = crate::instance::flag_option("--network", network);
+        let prefix = format!("heartwood config forger {network} --address {address}");
         let command = if slot == "pendingConsensus" {
             let option = crate::node_key::keystore_option("--next-consensus-keystore", name);
             format!(
@@ -142,7 +156,19 @@ pub fn describe_for_start(
             hex::encode(&actual.0),
             hex::encode(&expected.0),
         )))
-    })
+    })?;
+    // The forger refuses an address that is none, and a validator listed twice, under either prefix.
+    let mut seen: Vec<Address> = Vec::new();
+    for ValidatorShown { address, .. } in &validators {
+        let account = account_of(address).ok_or_else(|| not_an_address(address))?;
+        if seen.contains(&account) {
+            return Err(keys(format!(
+                "{FILE_NAME} lists the validator {address} twice"
+            )));
+        }
+        seen.push(account);
+    }
+    Ok(validators)
 }
 
 fn sealed_consensus_entry(name: &str, id: &KeyId) -> Value {
@@ -184,14 +210,15 @@ pub fn write_for(
     }
     // Every path out of this function drops the document, which overwrites the secrets in it.
     let mut document = Wiped(json!({"format": FORMAT, "validators": []}));
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: Vec<Address> = Vec::new();
     // The forger's loader refuses a key held twice: so does the command, before it writes.
     let mut ids: Vec<KeyId> = Vec::new();
     for flags in validators {
         let given = (flags.address.as_deref())
             .ok_or_else(|| keys("every validator needs its address (--address)"))?;
         let address = address_text(given)?;
-        if seen.contains(&address) {
+        let account = account_of(&address);
+        if account.is_some_and(|account| seen.contains(&account)) {
             return Err(keys(format!("the validator {address} is listed twice")));
         }
         if flags.consensus_seed.is_some() && flags.consensus_keystore.is_some() {
@@ -207,7 +234,7 @@ pub fn write_for(
         entry.insert("address".to_owned(), Value::String(address.clone()));
         let id = match &flags.consensus_keystore {
             Some(name) => {
-                let id = sealed(config_dir, name)?;
+                let id = sealed_to_write(config_dir, name)?;
                 entry.insert("consensus".to_owned(), sealed_consensus_entry(name, &id));
                 id
             }
@@ -227,8 +254,9 @@ pub fn write_for(
         if let Some(list) = document.get_mut("validators").and_then(Value::as_array_mut) {
             list.push(entry);
         }
-        seen.push(address);
+        seen.extend(account);
     }
+    refuse_to_replace_key(&file)?;
     // A forced write replaces a file that `--next-consensus-seed` and `--promote-consensus-seed`
     // read and write back: it takes their lock, or one of them could write the old file over it.
     let _lock = match force {
@@ -279,7 +307,7 @@ pub fn add_next_consensus_keystore(
     name: &str,
 ) -> Result<KeyId, ConfigError> {
     let address = address_text(address)?;
-    let id = sealed(config_dir, name)?;
+    let id = sealed_to_write(config_dir, name)?;
     let file = path(config_dir);
     let _lock = lock(&file)?;
     let mut document = open(&file)?;
@@ -356,16 +384,24 @@ fn promote(document: &mut Value, file: &Path, address: &str) -> Result<KeyId, Co
     Ok(id)
 }
 
-/// The lock of a key file that a command reads and writes back, held until it is dropped: two
+/// How often a command that waits for a lock tries it again.
+const LOCK_POLL: Duration = Duration::from_millis(20);
+
+/// The lock of a key file, or of `.env`, that a command reads and writes back, held until it is dropped: two
 /// commands that each read the whole file and wrote it back would lose the change of the first.
 /// It is the operating system's advisory lock on a file beside the key file, so it is released
 /// when the process ends, however it ends, and there is no stale lock to recover.
-struct Lock(#[allow(dead_code)] File);
+pub(crate) struct Lock(#[allow(dead_code)] File);
 
 /// Take the lock of `file`, or refuse the command when another holds it.
 fn lock(file: &Path) -> Result<Lock, ConfigError> {
+    lock_within(file, Duration::ZERO)
+}
+
+/// Take the lock of `file`, waiting for at most `wait` while another command holds it.
+pub(crate) fn lock_within(file: &Path, wait: Duration) -> Result<Lock, ConfigError> {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
-    let path = file.with_file_name(format!(".{name}.lock"));
+    let path = file.with_file_name(format!(".{}.lock", name.trim_start_matches('.')));
     // Opened without following a link and without waiting on a pipe, and checked once open: the
     // lock is on the file that is there, and a file of someone else's making is not repaired.
     let flags = (OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits();
@@ -386,13 +422,21 @@ fn lock(file: &Path) -> Result<Lock, ConfigError> {
             "is not a regular file that only its user can reach",
         ));
     }
-    match held.try_lock() {
-        Ok(()) => Ok(Lock(held)),
-        Err(TryLockError::WouldBlock) => Err(keys(format!(
-            "another command is changing {}: try again when it has ended",
-            file.display()
-        ))),
-        Err(TryLockError::Error(error)) => Err(crate::config::io(&path, error)),
+    let deadline = Instant::now() + wait;
+    loop {
+        match held.try_lock() {
+            Ok(()) => return Ok(Lock(held)),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(LOCK_POLL);
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(keys(format!(
+                    "another command is changing {}: try again when it has ended",
+                    file.display()
+                )));
+            }
+            Err(TryLockError::Error(error)) => return Err(crate::config::io(&path, error)),
+        }
     }
 }
 
@@ -527,10 +571,7 @@ pub fn load(config_dir: &Path) -> Result<Vec<LoadedValidator>, ConfigError> {
     for entry in list {
         let text = entry.get("address").and_then(Value::as_str);
         let text = text.ok_or_else(invalid)?;
-        let address = [Hrp::Ice, Hrp::Tice]
-            .into_iter()
-            .find_map(|hrp| Address::parse(text, hrp).ok())
-            .ok_or_else(invalid)?;
+        let address = account_of(text).ok_or_else(|| not_an_address(text))?;
         let enacted = key(entry, "consensus")?
             .ok_or_else(|| keys(format!("the validator {text} has no consensus key")))?;
         loaded.push(LoadedValidator {
@@ -540,6 +581,43 @@ pub fn load(config_dir: &Path) -> Result<Vec<LoadedValidator>, ConfigError> {
         });
     }
     Ok(loaded)
+}
+
+/// The names of the key file in `config_dir` that the forger does not know, a line for each. They
+/// stop no start, but a mistyped `pendingConsensus` leaves the forger without that key. No value is
+/// told but the validator's address.
+pub fn unknown_names(config_dir: &Path) -> Result<Vec<String>, ConfigError> {
+    let document = open(&path(config_dir))?;
+    let mut unknown = Vec::new();
+    let mut look = |value: &Value, known: &[&str], of: &str| {
+        for name in value.as_object().into_iter().flat_map(Map::keys) {
+            if !known.contains(&name.as_str()) {
+                unknown.push(format!(
+                    "{FILE_NAME}: the name {name:?}{of} is not known and is not read"
+                ));
+            }
+        }
+    };
+    look(&document, &["format", "validators"], "");
+    let list = document.get("validators").and_then(Value::as_array);
+    for entry in list.into_iter().flatten() {
+        let address = entry.get("address").and_then(Value::as_str);
+        let of = format!(" of the validator {:?}", address.unwrap_or_default());
+        look(entry, &["address", "consensus", "pendingConsensus"], &of);
+        for slot in ["consensus", "pendingConsensus"] {
+            let key = entry.get(slot).unwrap_or(&Value::Null);
+            let of = format!(" in {slot}{of}");
+            look(key, &["seed", "keyId", "keystore"], &of);
+        }
+    }
+    Ok(unknown)
+}
+
+/// The refusal of the address `text` of the key file, which is none or another network's.
+pub fn not_an_address(text: &str) -> ConfigError {
+    keys(format!(
+        "{FILE_NAME} lists {text:?}, which is not an address of this network"
+    ))
 }
 
 fn invalid() -> ConfigError {
@@ -603,6 +681,11 @@ fn open(file: &Path) -> Result<Wiped, ConfigError> {
         read => read.map_err(|error| crate::config::io(file, error))?,
     };
     let document = Wiped(json_document(&text).ok_or_else(invalid)?);
+    // The parser keeps the last: the forger would use, and a command write back, another key than
+    // the one a reader from the top sees.
+    if let Some(name) = name_given_twice(&text) {
+        return Err(keys(format!("{FILE_NAME}: {}", given_twice(&name))));
+    }
     let formatted = document.get("format").and_then(Value::as_str) == Some(FORMAT);
     if !formatted || !document.get("validators").is_some_and(Value::is_array) {
         return Err(invalid());
@@ -610,15 +693,16 @@ fn open(file: &Path) -> Result<Wiped, ConfigError> {
     Ok(document)
 }
 
-/// The entry of the validator at `address` in `document`.
+/// The entry of the validator at `address` in `document`, whichever prefix each is written with.
 fn validator_of<'a>(
     document: &'a mut Value,
     address: &str,
 ) -> Result<&'a mut Map<String, Value>, ConfigError> {
     let list = document.get_mut("validators").and_then(Value::as_array_mut);
+    let account = account_of(address);
+    let listed = |entry: &Value| account_of(entry.get("address")?.as_str()?);
     let found = list.and_then(|list| {
-        (list.iter_mut())
-            .find(|entry| entry.get("address").and_then(Value::as_str) == Some(address))
+        (list.iter_mut()).find(|entry| account.is_some() && listed(entry) == account)
     });
     found
         .and_then(Value::as_object_mut)
@@ -648,6 +732,14 @@ fn json_document(text: &str) -> Option<Value> {
     }
     wipe(&mut value);
     None
+}
+
+/// The account of the address `text`, of either prefix (`ice` or `tice`): two texts of one account
+/// name one validator.
+pub fn account_of(text: &str) -> Option<Address> {
+    [Hrp::Ice, Hrp::Tice]
+        .into_iter()
+        .find_map(|hrp| Address::parse(text, hrp).ok())
 }
 
 /// The canonical text of the address `text`, which must be a Bech32m address of one of the two

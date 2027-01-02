@@ -166,6 +166,92 @@ async fn a_connection_past_its_life_is_closed_between_requests() {
     assert!(text.starts_with("HTTP/1.1 200"), "{text}");
 }
 
+/// A server whose connections have a small send buffer and the longest life `life`, with one
+/// connection to it that has a small receive buffer: an answer waits soon for the client.
+async fn slow_line(fixture: &Fixture, request: Duration, life: Duration) -> TcpStream {
+    let socket = TcpSocket::new_v4().expect("a socket");
+    socket.set_send_buffer_size(4096).expect("a send buffer");
+    socket
+        .bind("127.0.0.1:0".parse().expect("an address"))
+        .expect("a bind");
+    let listener = socket.listen(8).expect("a listener");
+    let address = listener.local_addr().expect("an address");
+    let app = router(
+        Arc::new(fixture.serving_context()),
+        &ServerConfig::new(address),
+    );
+    let edge = Edge::new(listener, 16, Duration::from_secs(30)).with_times(request, life);
+    tokio::spawn(async move {
+        let _ = axum::serve(edge, app.into_make_service_with_connect_info::<Peer>()).await;
+    });
+    let client = TcpSocket::new_v4().expect("a socket");
+    client.set_recv_buffer_size(4096).expect("a receive buffer");
+    let mut client = client.connect(address).await.expect("a connection");
+    let body = network().to_string();
+    let request = format!(
+        "POST /api/search/blocks HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("a request");
+    client
+}
+
+/// A hundred blocks: a search for all of them has a large answer.
+fn many_blocks(name: &str) -> Fixture {
+    let mut fixture = Fixture::new(name);
+    let producer = *actor().address.as_bytes();
+    for height in 1..=100 {
+        fixture.push(&BlockSpec::new(height, producer, Vec::new()));
+    }
+    fixture
+}
+
+/// Read `stream` to its end, `step` bytes every 10 ms: the bytes, and whether the answer in them
+/// is whole.
+async fn read_slowly(stream: &mut TcpStream, step: usize) -> (usize, bool) {
+    let (mut text, mut buffer) = (Vec::new(), vec![0_u8; step]);
+    while let Ok(read @ 1..) = stream.read(&mut buffer).await {
+        text.extend_from_slice(&buffer[..read]);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let body = text.windows(4).position(|window| window == b"\r\n\r\n");
+    let body = body.and_then(|at| serde_json::from_slice::<Value>(&text[at + 4..]).ok());
+    let whole = body.is_some_and(|body| body["blocks"].as_array().map(Vec::len) == Some(100));
+    (text.len(), whole)
+}
+
+#[tokio::test]
+async fn a_connection_that_turns_old_under_an_answer_gives_the_whole_of_it_and_then_closes() {
+    let fixture = many_blocks("edge-old-answer");
+    let life = Duration::from_millis(300);
+    let mut stream = slow_line(&fixture, Duration::from_secs(60), life).await;
+    let started = Instant::now();
+    let read = tokio::time::timeout(Duration::from_secs(20), read_slowly(&mut stream, 512)).await;
+    let (length, whole) = read.expect("an old idle connection stayed open");
+    let took = started.elapsed();
+    assert!(whole, "cut after {length} bytes and {took:?}");
+    assert!(took >= Duration::from_millis(500), "{took:?}");
+}
+
+#[tokio::test]
+async fn an_answer_on_an_old_connection_ends_at_the_latest_one_request_time_past_its_life() {
+    let fixture = many_blocks("edge-old-end");
+    let (request, life) = (Duration::from_millis(500), Duration::from_millis(300));
+    let mut stream = slow_line(&fixture, request, life).await;
+    let started = Instant::now();
+    // The client reads all the time, far inside the idle time.
+    let read = tokio::time::timeout(Duration::from_secs(20), read_slowly(&mut stream, 64)).await;
+    let (length, whole) = read.expect("an answer past the end of the connection's life");
+    let took = started.elapsed();
+    assert!(!whole, "{length}");
+    assert!(took >= Duration::from_millis(700), "{took:?}");
+    assert!(took < Duration::from_secs(8), "{took:?}");
+}
+
 /// A client at `source` (a loopback address) that has sent the head of a valid POST declaring the
 /// largest body and `sent` bytes of it, and then stops.
 async fn stalled_body(address: SocketAddr, source: &str, sent: usize) -> TcpStream {
@@ -343,6 +429,36 @@ async fn an_open_event_stream_that_the_client_reads_slowly_stays_open() {
     let (failed, read) = tokio::join!(stream_to(&mut io, run), reader);
     assert_eq!(failed, None, "a client that reads was cut");
     assert!(read > 40 * 1024, "{read}");
+}
+
+#[tokio::test]
+async fn a_client_that_takes_nothing_of_an_answer_is_cut_whatever_the_age_of_its_connection() {
+    // The answer starts before the end of the connection's life, after it, and after the last time
+    // an answer may be under way at all.
+    for served_for in [0, 250, 700] {
+        let socket = TcpSocket::new_v4().expect("a socket");
+        socket.set_send_buffer_size(4096).expect("a send buffer");
+        socket
+            .bind("127.0.0.1:0".parse().expect("an address"))
+            .expect("a bind");
+        let listener = socket.listen(8).expect("a listener");
+        let address = listener.local_addr().expect("an address");
+        let _client = TcpStream::connect(address).await.expect("a connection");
+        let mut edge = Edge::new(listener, 4, Duration::from_millis(200))
+            .with_times(Duration::from_millis(300), Duration::from_millis(200));
+        let (mut io, _) = Listener::accept(&mut edge).await;
+        let mark = io.busy().enter();
+        let mut buffer = [0_u8; 1];
+        let waited = Duration::from_millis(served_for);
+        let read = tokio::time::timeout(waited, io.read(&mut buffer)).await;
+        assert!(read.is_err(), "a connection serving a request was cut");
+        drop(mark);
+        let answer = vec![b'x'; 16 * 1024 * 1024];
+        let written = tokio::time::timeout(Duration::from_secs(5), io.write_all(&answer)).await;
+        let written = written.unwrap_or_else(|_| panic!("held, served for {served_for} ms"));
+        let kind = written.expect_err("a client that took nothing").kind();
+        assert_eq!(kind, std::io::ErrorKind::TimedOut, "{served_for}");
+    }
 }
 
 /// Write an answer of `length` bytes to a client that reads `step` bytes every 20 ms, on an edge

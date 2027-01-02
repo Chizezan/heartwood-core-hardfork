@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-api"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "axum",
  "futures-util",
@@ -604,7 +604,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-blockchain"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "heartwood-crypto",
  "heartwood-database",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-cli"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "clap",
  "flate2",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "clap",
  "futures-util",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-crypto"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "heartwood-crypto",
  "heartwood-primitives",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-database"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "heartwood-crypto",
  "heartwood-kernel",
@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-difftest"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "heartwood-api",
  "heartwood-blockchain",
@@ -715,6 +715,7 @@ dependencies = [
  "heartwood-finality",
  "heartwood-forger",
  "heartwood-kernel",
+ "heartwood-logger",
  "heartwood-p2p",
  "heartwood-p2p-wire",
  "heartwood-pool",
@@ -733,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-finality"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "heartwood-crypto",
  "heartwood-primitives",
@@ -746,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-forger"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "heartwood-blockchain",
  "heartwood-crypto",
@@ -773,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-indexer"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "axum",
  "futures-util",
@@ -793,7 +794,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-kernel"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "heartwood-crypto",
  "heartwood-primitives",
@@ -806,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-keystore"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -819,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-logger"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "flate2",
  "heartwood-kernel",
@@ -832,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-memlock"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "nix",
  "zeroize",
@@ -840,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-p2p"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "futures-util",
  "heartwood-crypto",
@@ -864,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-p2p-wire"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "heartwood-crypto",
  "heartwood-primitives",
@@ -876,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-pool"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "heartwood-crypto",
  "heartwood-kernel",
@@ -889,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-primitives"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
@@ -916,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-state"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "heartwood-crypto",
  "heartwood-finality",
@@ -932,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-transactions"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "heartwood-crypto",
  "heartwood-primitives",
@@ -945,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-txgen"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "clap",
  "heartwood-cli",
@@ -961,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "heartwood-update"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "flate2",
  "heartwood-primitives",

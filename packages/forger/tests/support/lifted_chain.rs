@@ -212,6 +212,11 @@ impl ManualClock {
         let seconds = i64::from(slot) * i64::from(BLOCK_TIME);
         self.0.store(seconds * 1_000 + 500, Ordering::SeqCst);
     }
+
+    /// The time `ms`, for a test that runs the slot loop on a clock of its own.
+    pub fn set_ms(&self, ms: i64) {
+        self.0.store(ms, Ordering::SeqCst);
+    }
 }
 
 /// A consensus key of the network's validators, signing through the harness's secret.

@@ -175,7 +175,7 @@ impl ChainView for FakeChain {
 
 /// A node: its chain, whether it has booted, its first sync and its queue.
 pub struct FakeNode {
-    chain: Arc<FakeChain>,
+    chain: Mutex<Arc<FakeChain>>,
     booted: AtomicBool,
     first_synced: Mutex<Option<i64>>,
     queue: watch::Sender<QueueState>,
@@ -187,12 +187,17 @@ impl FakeNode {
     /// A booted node over `chain`, never synced, its queue idle.
     pub fn new(chain: FakeChain) -> FakeNode {
         FakeNode {
-            chain: Arc::new(chain),
+            chain: Mutex::new(Arc::new(chain)),
             booted: AtomicBool::new(true),
             first_synced: Mutex::new(None),
             queue: watch::Sender::new(QueueState::default()),
             stored: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The node's chain is `chain` from now on.
+    pub fn set_chain(&self, chain: FakeChain) {
+        *lock(&self.chain) = Arc::new(chain);
     }
 
     /// Serve `blocks` for download: the first has height 2, the next 3, and so on.
@@ -230,11 +235,11 @@ impl NodeServices for FakeNode {
     }
 
     fn chain(&self) -> Arc<dyn ChainView> {
-        Arc::clone(&self.chain) as Arc<dyn ChainView>
+        Arc::clone(&lock(&self.chain)) as Arc<dyn ChainView>
     }
 
     fn last_downloaded_block(&self) -> ChainLink {
-        let last = &self.chain.last;
+        let last = self.chain().last_block();
         ChainLink {
             id: *last.id.as_bytes(),
             previous_block: last.header.previous_block,

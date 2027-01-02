@@ -18,6 +18,7 @@ use heartwood_crypto::genesis::devnet::{
 };
 
 use crate::devnet::check_seat_split;
+use crate::devnet::stage::there;
 use crate::devnet::{CRYPTO_FILES, MANIFEST, MAX_NODES, Manifest, ManifestNode, NETWORK, Release};
 use crate::devnet::{Result, plan};
 use crate::errors::DevnetError;
@@ -83,23 +84,21 @@ pub(crate) fn remove(path: &Path) -> Result<()> {
 }
 
 /// The entries of `root` a devnet writes that exist: the manifest and its temporary file,
-/// `genesis/` and every `node<k>/`.
-fn entries(root: &Path) -> Vec<PathBuf> {
+/// `genesis/` and every `node<k>/`, by name.
+pub(crate) fn entries(root: &Path) -> Vec<PathBuf> {
     let names = [
         MANIFEST.to_owned(),
         format!("{MANIFEST}.tmp"),
         "genesis".into(),
     ];
     let nodes = (1..=MAX_NODES).map(|k| format!("node{k}"));
-    let paths = names.into_iter().chain(nodes).map(|name| root.join(name));
-    paths
-        .filter(|path| fs::symlink_metadata(path).is_ok())
-        .collect()
+    let names = names.into_iter().chain(nodes).map(PathBuf::from);
+    names.filter(|name| there(&root.join(name))).collect()
 }
 
 /// Make room for a new devnet in `root`: nothing to do when it holds no devnet's files; with
 /// `force`, stop the processes the old manifest names and give the files, which the caller
-/// removes once its own checks pass; otherwise refuse.
+/// exchanges once the new ones are whole; otherwise refuse.
 pub(crate) fn clear(root: &Path, force: bool, ops: &dyn ProcessOps) -> Result<Vec<PathBuf>> {
     let existing = entries(root);
     if existing.is_empty() {
@@ -143,13 +142,6 @@ fn refuse_running(root: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Remove the devnet's files from `root` after a failed `init`, as far as that works.
-pub(crate) fn remove_all(root: &Path) {
-    for path in entries(root) {
-        let _ = remove(&path);
-    }
 }
 
 /// The four crypto files of the `crypto` directory `dir`: name and bytes, in [`CRYPTO_FILES`]

@@ -45,7 +45,8 @@ pub enum Step {
 
 /// The step for `request`, given the checked `channel` and what is `installed`. Without `--to` the
 /// channel must not have expired; with it, the tag must still be of the channel's network and not
-/// below its lowest supported release.
+/// below its lowest supported release. An unstamped binary is never reinstalled: which release it is
+/// is not known, and `--yes` confirms no other one.
 pub fn decide(
     channel: &Channel,
     installed: &Installed,
@@ -54,6 +55,9 @@ pub fn decide(
     let target = match (&request.to, installed) {
         (Some(to), _) => to.clone(),
         (None, Installed::Stamped(tag)) if request.reinstall => tag.clone(),
+        (None, Installed::Unstamped) if request.reinstall => {
+            return Err(UpdateError::ReinstallUnstamped);
+        }
         (None, _) => channel.current()?.newest.clone(),
     };
     let target = target.require_for(&channel.network)?;

@@ -75,7 +75,7 @@ otherwise, and `--check` compares the list above record by record.
 
 ## Records that are left out
 
-Of the 922 `apply` and 18 `replay` records of the two classes, 894 have a twin here (876 `apply`, 18 `replay`). The 46
+Of the 922 `apply` and 19 `replay` records of the two classes, 895 have a twin here (876 `apply`, 19 `replay`). The 46
 records that `vectors/ac/README.md` calls model-level have none (25 of `ac-rules`, 21 of `ac-swap`; `manifest.json` lists
 their ids):
 

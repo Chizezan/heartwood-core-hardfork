@@ -340,7 +340,8 @@ impl BanHammer {
     }
 
     /// The socket of `session` was refused with an answer below 499, which ends it: the refusal
-    /// is scored, or banned for, when it is given, and the socket's close adds no ban.
+    /// is scored, or banned for, when it is given, and the socket's close adds no ban. So it is of a
+    /// socket the node ends for a reason of its own, which is nobody's fault.
     ///
     /// A refusal given after the socket closed (AwaitBlock runs on past a close) is not listed:
     /// nothing would remove it.

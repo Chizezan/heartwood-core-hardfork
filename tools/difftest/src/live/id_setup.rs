@@ -22,6 +22,10 @@ pub const EPOCH_DELAY: u32 = 120;
 /// epoch cannot be moved afterwards.
 pub const DIST_EPOCH_DELAY: u32 = 240;
 
+/// The level the nodes log at: a ban and a protocol violation, which the judge of a run reads in
+/// the logs, are lines of the level debug.
+pub const LOG_LEVEL: &str = "debug";
+
 /// What a run is brought up with.
 #[derive(Debug, Clone)]
 pub struct Setup {
@@ -87,7 +91,7 @@ impl Setup {
             }
             .to_string(),
             "--log-level",
-            "info",
+            LOG_LEVEL,
             "--force",
         ]
         .iter()
@@ -218,6 +222,12 @@ pub fn bring_up_at<S: Shell, C: Clock>(shell: &mut S, setup: &Setup, clock: &C) 
     }
     run(shell, devnet_args(&setup.root, &start), &setup.env)?;
     read_manifest(&setup.root)
+}
+
+/// The level the nodes of the devnet in `root` log at, when its `devnet.json` names one.
+pub fn log_level(root: &Path) -> Option<String> {
+    let manifest = read_json(&root.join("devnet.json")).ok()?;
+    manifest.get("logLevel")?.as_str().map(str::to_owned)
 }
 
 /// The manifest of the devnet in `root`.

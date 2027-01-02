@@ -12,6 +12,8 @@
     clippy::missing_panics_doc
 )]
 
+#[path = "../common/described.rs"]
+pub mod described;
 pub mod net;
 
 use std::net::SocketAddr;
@@ -454,6 +456,7 @@ impl Served {
     /// As [`Served::post`] with the network identifier added to `fields`.
     pub async fn ask(&self, path: &str, fields: Value) -> (StatusCode, Value) {
         let (status, _, body) = self.post(path, &self.body(fields)).await;
+        described::check(path, status.as_u16(), &body);
         (status, body)
     }
 

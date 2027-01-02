@@ -25,6 +25,7 @@
 //! its turn and one that passes its work budget answer `Busy`.
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -51,7 +52,7 @@ use heartwood_database::{
     ESCROW_REFUNDED, ESCROW_TIME_LOCK, EscrowFilter, EscrowIndexRow, EscrowRole, ReaderPool,
     Snapshot, StateRead, StoredBlock,
 };
-use heartwood_pool::{BatchResult, Entry, ValidatorVersions, VersionEntry};
+use heartwood_pool::{BatchResult, Entry, Source, ValidatorVersions, VersionEntry};
 use heartwood_primitives::{Address, AssetId, Name};
 use heartwood_state::accounts::Account;
 use heartwood_state::assets::record::AssetRecord;
@@ -65,7 +66,6 @@ use heartwood_state::persist::{
 };
 use heartwood_state::round_state::RoundState;
 use heartwood_state::supply::SupplyCounters;
-use heartwood_state::tally_glue::ANCHOR;
 use heartwood_state::validators::{ValidatorRecord, ValidatorSet};
 use heartwood_transactions::pool_query::OnlineValidators;
 
@@ -303,6 +303,14 @@ impl Drop for PostPlace {
         held.entry(self.1).and_modify(|have| *have -= 1);
         held.retain(|_, have| *have > 0);
     }
+}
+
+/// `client` as the source of its submissions: its IPv4 address, or the first one of its /64.
+fn source_of(client: ClientKey) -> Source {
+    Source::Api(match client {
+        ClientKey::V4(v4) => IpAddr::V4(v4),
+        ClientKey::V6Prefix(prefix) => Ipv6Addr::from(u128::from(prefix) << 64).into(),
+    })
 }
 
 /// The most totals kept for one tip.
@@ -926,8 +934,7 @@ impl FinalityStatusSource for ApiViews {
             tip: committed.tip,
             finalized_height: facts.finalized_height,
             expected_max_height_prevoted: facts.expected_max_height_prevoted,
-            // Every tally of the node is anchored on the genesis block.
-            anchor: ANCHOR,
+            anchor: facts.anchor,
             counters: self.node.shadow_reader().map(|reader| {
                 let seen = reader.counters();
                 ShadowCounters {
@@ -1104,6 +1111,21 @@ impl StateView for ApiViews {
                     .asset_record(asset.as_bytes())?
                     .map(|record| decode_asset_record(asset, &record).map_err(corrupt))
                     .transpose()
+            })
+            .await
+        })
+    }
+
+    fn asset_records(&self, assets: Vec<AssetId>) -> BoxFuture<'_, Read<Vec<AssetRecord>>> {
+        Box::pin(async move {
+            self.at_tip(move |snapshot| {
+                let mut found = Vec::new();
+                for asset in assets.iter().filter(|asset| !asset.is_root()) {
+                    if let Some(record) = snapshot.asset_record(asset.as_bytes())? {
+                        found.push(decode_asset_record(*asset, &record).map_err(corrupt)?);
+                    }
+                }
+                Ok(found)
             })
             .await
         })
@@ -1492,7 +1514,7 @@ impl Submitter for ApiViews {
     fn submit(&self, client: ClientKey, entries: Vec<Entry>) -> BoxFuture<'_, Read<BatchResult>> {
         let node = self.node.clone();
         let sent = entries.clone();
-        let post = async move { node.post_transactions(sent).await };
+        let post = async move { node.post_transactions_from(source_of(client), sent).await };
         Box::pin(queue_post(
             &self.posts,
             client,
@@ -2212,6 +2234,19 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(queued.load(Ordering::SeqCst), API_POSTS);
+    }
+
+    #[test]
+    fn a_submission_has_the_address_its_client_is_limited_by_as_its_source() {
+        use heartwood_api::plugins::rate_limit::client_key;
+        for (client, source) in [
+            ("203.0.113.7", "203.0.113.7"),
+            ("::ffff:203.0.113.7", "203.0.113.7"),
+            ("2001:db8:1:2:3:4:5:6", "2001:db8:1:2::"),
+        ] {
+            let [client, source] = [client, source].map(|text| text.parse::<IpAddr>().unwrap());
+            assert_eq!(source_of(client_key(client)), Source::Api(source));
+        }
     }
 
     #[tokio::test]

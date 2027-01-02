@@ -27,6 +27,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
+use tokio_tungstenite::tungstenite::protocol::frame::{Frame, FrameHeader};
 
 const KIB: usize = 1024;
 const LONG: Duration = Duration::from_secs(60);
@@ -357,6 +359,49 @@ async fn the_frames_the_session_writes_are_the_reference_clients() {
         }
     }
     connected.await.unwrap();
+}
+
+/// The bytes of one binary client frame of `message` with `mask`, as the WebSocket library writes it.
+fn whole_frame(message: Vec<u8>, mask: [u8; 4]) -> Vec<u8> {
+    let header = FrameHeader {
+        opcode: OpCode::Data(Data::Binary),
+        mask: Some(mask),
+        ..FrameHeader::default()
+    };
+    let mut frame = Vec::new();
+    (Frame::from_payload(header, message.into()).format(&mut frame)).unwrap();
+    frame
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_of_any_size_goes_out_as_one_whole_frame() {
+    let (mut peer, session, _) = wire_session().await;
+    // The frame's length takes one, three or nine bytes; a long payload is written in pieces.
+    let around = |n: usize| [n - 1, n, n + 1, n + 2, n + 3];
+    let sizes = [0, 1, 80, 100, 126, 200].into_iter();
+    let long = [64 * KIB, 128 * KIB, 4_170_000]
+        .into_iter()
+        .flat_map(around);
+    for (size, id) in sizes.chain(long).zip(2..) {
+        let payload: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
+        let message = Message::request(id, RouteId::PostBlock, payload.clone());
+        let message = message.encode().unwrap();
+        let session = session.clone();
+        tokio::spawn(async move {
+            let _ = (session.request(RouteId::PostBlock, payload, LONG, 0)).await;
+        });
+        let length = whole_frame(message.clone(), [0; 4]).len();
+        assert!(peer.fill(length).await);
+        let written = peer.take(length);
+        let mask = length - message.len() - 4;
+        let mask = written[mask..mask + 4].try_into().unwrap();
+        assert!(
+            written == whole_frame(message, mask),
+            "a payload of {size} bytes"
+        );
+        sleep(ms(1)).await;
+        assert!(peer.buffer.is_empty());
+    }
 }
 
 #[tokio::test(start_paused = true)]

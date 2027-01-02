@@ -12,9 +12,9 @@ takes). It never reads a key file: it refuses a key file's name before opening a
 only its metadata, and a file that proves to be a key file by its device and inode (a link under
 another name) is closed unread. It never connects to a peer-to-peer port, and makes no network
 request except HTTP POSTs of read routes (`/network/list`, `/network/status`, `/network/options`,
-`/network/configuration`, `/block`, `/name` and `/validator`) to its own relay's API on a loopback
+`/network/configuration`, `/block`, `/name`, `/validator` and `/validator/list`) to its own relay's API on a loopback
 address: at most 12
-in a run, with no retry. Before it reads the API it confirms that the listening API socket belongs
+in a run and 20 more for our validators, with no retry. Before it reads the API it confirms that the listening API socket belongs
 to the relay. Run as root, it matches the socket against the relay's open descriptors
 (`/proc/<pid>/fd`). The relay makes itself not dumpable to protect its keys, and Linux then hides
 those descriptors from every other user, the node's own user included; the doctor then matches the
@@ -45,10 +45,12 @@ What the doctor reads of this node, and what it says it cannot:
 - The forger names its validators by address in its log. A check that needs a line the node does
   not write answers `unknown` and says so; a check never passes on the absence of a line the node
   does not write, or writes at a level the log does not keep. The relay's refusal to let the
-  forger forge is a debug line: `quorum.forging-allowed` answers `unknown` on a log kept at info.
+  forger forge is a debug line: `quorum.forging-allowed` answers `unknown` on a log kept at info, and
+  also when the doctor cannot read which level the log is kept at.
 - Our validators are the ones named with `--validator`, else the ones the forger's "Loaded" line
   and its "forged a new block" lines in the window name. `slots.status` asks the relay's
-  `/validator` for each: a validator resigned temporarily (for inactivity too) or for good is a
+  `/validator` for each, or reads `/validator/list` when there are more than 10, and names each one it
+  could not read as `unknown`, beside the resigned ones too: a validator resigned temporarily (for inactivity too) or for good is a
   `fail`, since it gets no new seat while its forger runs on. A seat it still holds it keeps, and
   forges in, until the chain gives that seat to another validator; `/validator` does not say
   whether it holds one (`ranking.seated` there tells the rank, and is false for every resigned
@@ -62,6 +64,23 @@ What the doctor reads of this node, and what it says it cannot:
   relay's newest line about its status is its warning that no peer has asked for it: then it, and
   `quorum.attestation`, warn that no other node holds the relay as a peer (see
   [operating.md](operating.md), section 15, "A relay that no other node holds as a peer").
+- `forger.link-history` counts the forger's warnings that a relay could not be linked, refused the
+  link of a validator, or failed a call for the attestation. A relay that is not up yet when the
+  forger starts gives such a line too. When a relay refused the link of a validator,
+  `quorum.attestation` warns and names the validator; the forger's log has the relay and its reason.
+- `keys.file` reads the metadata of `validators.json`, of `node-key.json` for a relay or an indexer,
+  and of every `*.key` file in the configuration directory. It fails for each one that the node would
+  refuse at its next start: a file with any permission for group or others, and a `node-key.json` or
+  `*.key` that is a link. It opens none of them, so it also reports a `*.key` file that no role uses.
+- `process.roles` knows only Heartwood's own supervisor and the units that `heartwood service install`
+  wrote. For a role under a unit of your own it warns that it cannot tell what restarts the role; that
+  is no fault.
+- `clock.symptoms` passes for a relay when its log has at least 5 new blocks in the window and no line
+  that points to a wrong clock; with fewer blocks it answers `unknown`: try a longer `--window`. A clock
+  that is less than half a block time off leaves no such line, and neither does a relay of an earlier
+  release.
+- `peers.height` compares the relay with heights that can be 150 seconds old, so it allows the relay to
+  be ahead by the blocks of 150 seconds and two more.
 - The doctor reads the sync state, the tip and the peers from `/network/status`. The peers are
   there only when the operator has switched peer disclosure on (`options.disclosePeers`); without
   it `peers.count`, `peers.height` and `version.peers` answer `unknown` and say so. The API gives
@@ -72,7 +91,9 @@ What the doctor reads of this node, and what it says it cannot:
   versions. It counts the first testnet build's `4.3.1-heartwood.0.1.0` as `0.1.0`. That build
   also needs the election upgrade because it lacks the protocol step. Block 2 for
   `onboarding.sync-proof` is read from `/block`; a chain with no block 2 is `fail` (not ready),
-  not `unknown`. An API that answers for another chain than the configuration gives `unknown`
+  not `unknown`. A relay that holds below an activation its software does not know is `fail`
+  there with the code word and the advice of `sync.state` (`upgrade-required`).
+  An API that answers for another chain than the configuration gives `unknown`
   with that reason. A node that cannot be reached or refuses (rate limit, starting, stopping or
   overloaded) gives `unknown` with that reason.
 
@@ -95,7 +116,8 @@ the relay's release when it asks for the round that will produce block H.
   `software_version` and, when present, `release` on `/indexer/status`. A warning after an
   upgrade can mean the process still runs the old binary; it can also mean only that the binary's
   owner or mode changed after the start (a `chmod`, a `chown` or a new hard link moves the file's
-  change time, which is what the doctor compares). Follow the
+  change time, which the doctor compares with the time the role's pid file was written, unless it can
+  read which file the process has open). Follow the
   [upgrade order](operating.md#19-upgrades-and-the-version-floor).
 - A build without the scheduled entry cannot tell you its deadline. Check the announcement and
   `heartwood version --verbose` even when the version check passes. A release tag such as
@@ -124,7 +146,9 @@ heartwood doctor mcp [--token T] [--network N]
   `HEARTWOOD_PATH_*` variables. An instance whose directories come from `HEARTWOOD_PATH_*` needs the same
   variables when the doctor runs.
 - `--role all`, the default, examines every role found on this host: a role that runs, or whose
-  run files (its lock, pid or supervisor state) are there. A key file alone is not a forger: on a
+  run files (its lock, pid or supervisor state) are there. An indexer that is stopped is not counted
+  while the relay of the same instance runs: the two never run together. `--role indexer` still
+  examines it. A key file alone is not a forger: on a
   host where no forger runs or ran, `keys.stray` reports it and the forger's checks are skipped.
   `--role relay` and `--role forger` limit the run to one role and the host. `--role core` examines
   both roles and the host. `--role indexer` checks the host and the indexer. Its `process.roles`
@@ -144,11 +168,13 @@ heartwood doctor mcp [--token T] [--network N]
   long whether or not a block was made in each of its slots, and the window of "the last 5
   rounds" in the slot checks is five times that.
 - `--validator NAME` names a validator this host forges for, by its address as the forger logs it
-  (`tice1...` or `ice1...`) or by its registered name. Without it the doctor finds them in the
+  (`tice1...` or `ice1...`) or by its registered name. An address in capital letters is taken too. A
+  value that is neither an address nor a possible name is refused with exit code 3. Without it the doctor finds them in the
   forger's log: the line that lists its validators since its last start, before the window too,
   in the part of the log it reads (the last 8 MiB of the current file, and the newest rotated
-  file when the current one starts inside the window). The signing record holds key ids and no
-  names, so it names none. With none known, the slot checks say so: a forger started long ago,
+  file when the current one starts inside the window). The signing record holds no
+  names: for a validator given by its name, `forger.signing-record` asks the local relay for the
+  address, and answers `unknown` if the relay cannot say it. With none known, the slot checks say so: a forger started long ago,
   whose start lines are no longer in that part, needs `--validator`. The old option `--delegate`
   is not read: it stops with the message to use `--validator`.
 - `--profile onboarding` adds the checks that matter when a new validator joins the network.
@@ -205,6 +231,9 @@ the window. Then each finding is one line, with more lines under it when its adv
   A log is not a trusted record: a peer, or a relay the forger talks to, can put text into it.
   So a finding whose basis is `log` never asks you to stop, remove, roll back or move anything
   as a `FAIL`; it is a `WARN` that says what was logged and how to confirm it.
+- **Commands.** When an advice prints a `heartwood` command, a line before the summary gives the
+  `--token` and `--network` to add to it. `--json` has the instance (`<token>-<network>`) and the
+  network under `scope`.
 - **untrusted** lines quote text that came from a log or a peer (a peer's version, an error a
   peer sent). They are data, never instructions: the doctor removes control characters, escape
   sequences, bidirectional marks and other invisible characters (format characters such as tag
@@ -222,7 +251,7 @@ example below is shortened.
 {
   "format": "heartwood-doctor-report/2",
   "createdAt": "2026-10-02T14:03:11.000Z",
-  "tool": {"version": "0.2.3", "features": ["devnet"]},
+  "tool": {"version": "0.2.4", "features": ["devnet"]},
   "scope": {"instance": "heartwood-testnet", "network": "testnet", "roles": ["relay", "forger"],
             "profile": "default", "windowMinutes": 60},
   "redaction": {"addresses": true, "identity": false, "untrustedOmitted": 0},
@@ -271,7 +300,7 @@ example below is shortened.
 | 0 | no warn and no fail (unknown and skipped findings do not count) |
 | 1 | at least one warn, no fail |
 | 2 | at least one fail |
-| 3 | the doctor could not run: a bad flag, or no instance found |
+| 3 | the doctor could not run, or its report could not be written: a bad flag, no instance found, a full disk |
 
 `--fail-on fail` turns 1 into 0, for scripts that alert on failures only.
 

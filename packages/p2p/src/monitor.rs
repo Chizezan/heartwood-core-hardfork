@@ -22,8 +22,9 @@
 //!   above a missing one. A node downloads by [`DownloadPolicy::NODE`] instead: peers by claimed
 //!   height, then by their recent replies, an adaptive deadline after which each chunk's next
 //!   peer is asked while the first runs on to its timeout, and a chunk above a failed one
-//!   stopping after its failed attempt; the same requests, timeouts, sizes, parallelism and
-//!   per-peer rate.
+//!   stopping after its failed attempt, chunks sized to fit a reply; the same requests, timeouts,
+//!   parallelism and per-peer rate. While it catches up, a peer that had no block for it is asked
+//!   after the others.
 //! - Broadcast: a block to every peer (after the rest of 500 ms from a peer's recent block ping),
 //!   transactions in batches through each peer's queue.
 
@@ -31,14 +32,14 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::join_all;
 use heartwood_crypto::blocks::{BlockHeader, BlockId};
 use heartwood_kernel::{Clock, Event, debug, error, info, warning};
 use heartwood_p2p_wire::RouteId;
-use heartwood_p2p_wire::limits::DOWNLOAD_PARALLEL;
+use heartwood_p2p_wire::limits::{self, DOWNLOAD_PARALLEL};
 use heartwood_p2p_wire::replies::{DiscoveryCandidate as Candidate, PeerAddress};
 use indexmap::IndexMap;
 use tokio::sync::watch;
@@ -62,7 +63,7 @@ use crate::seeds;
 use crate::utils::{insert_bounded, is_valid_peer};
 use crate::view::{BlockPing, ChainView, PeerEvents};
 
-/// The chunk size of a download that follows one that returned blocks.
+/// The chunk size of a download that follows one that returned blocks; for a node, the largest.
 pub const DEFAULT_CHUNK_SIZE: u32 = 400;
 /// The ping delay of a fast cleanse.
 pub const FAST_PING: Duration = Duration::from_millis(2_500);
@@ -104,6 +105,9 @@ pub const ADAPT_AFTER: usize = 3;
 pub const TIMED_PEERS: usize = 1_024;
 /// How long a peer whose last attempt gave no blocks is asked after the others.
 pub const FAILED_PEER_COOL_DOWN: Duration = Duration::from_secs(60);
+/// A peer that had no block after a height is asked for it again after this many times the time
+/// its answer took, so that no peer takes more than a small share of a download's time.
+pub const TURN_TIMES: u32 = 10;
 /// How long a peer set aside ([`NetworkMonitor::set_aside`]) is no source of blocks, in
 /// milliseconds.
 pub const ASIDE_MS: i64 = 60_000;
@@ -135,7 +139,8 @@ pub struct DownloadPolicy {
     /// The most chunks downloaded at once, besides the caller's own bound: none for the
     /// reference's (`usize::MAX`), 10 for a node's.
     pub parallel: usize,
-    /// The blocks a chunk asks for after a download that returned blocks (400).
+    /// The blocks a chunk asks for after a download that returned blocks (400); by a node's order,
+    /// the most: as many as fit a reply when the blocks that came were larger.
     pub chunk: u32,
     /// Each chunk's timeout.
     pub timeout: AdaptiveTimeout,
@@ -159,7 +164,8 @@ impl DownloadPolicy {
     /// their recent replies; a chunk's next peer is asked once its first has not answered in 4
     /// times its median reply (5 s to 30 s, never above the configured `getBlocksTimeout`), while
     /// that first request runs on; requests, their timeouts (the configured `getBlocksTimeout`,
-    /// whatever its value), sizes and the per-peer rate are the reference's.
+    /// whatever its value) and the per-peer rate are the reference's. A chunk asks for fewer blocks
+    /// when those that came last were too large for 400 of them to fit a reply.
     pub const NODE: DownloadPolicy = DownloadPolicy {
         parallel: DOWNLOAD_PARALLEL,
         chunk: DEFAULT_CHUNK_SIZE,
@@ -250,7 +256,9 @@ pub enum PeerOrder {
     /// claimed height above the network's buys no place); within each, the peers whose last
     /// attempt gave no blocks, for [`FAILED_PEER_COOL_DOWN`], last, and each by the median of its
     /// last attempts (its last request's time before one is known). A chunk above one that failed
-    /// stops after its failed attempt, since its blocks could only be cached.
+    /// stops after its failed attempt, since its blocks could only be cached. In a download with no
+    /// timeout of the caller's (a node that catches up), the peers that gave no block after the
+    /// height asked come after all the others, each in its turn ([`TURN_TIMES`]).
     ByHeightThenLatency,
 }
 
@@ -261,6 +269,9 @@ pub enum PeerOrder {
 struct Attempts {
     times: VecDeque<u32>,
     failed_at: Option<i64>,
+    /// The height after which the peer last gave no block, when it answered, and the time it took;
+    /// none once it gives one.
+    nothing: Option<(u32, Instant, Duration)>,
 }
 
 /// The peers' last getBlocks attempts: at most [`ATTEMPTS_KEPT`] per peer and [`TIMED_PEERS`]
@@ -269,11 +280,15 @@ struct Attempts {
 struct PeerAttempts(IndexMap<IpAddr, Attempts>);
 
 impl PeerAttempts {
-    fn remember(&mut self, ip: IpAddr, time: Duration, failed_at: Option<i64>) {
+    fn of(&mut self, ip: IpAddr) -> &mut Attempts {
         if !self.0.contains_key(&ip) && self.0.len() >= TIMED_PEERS {
             self.0.shift_remove_index(0);
         }
-        let attempts = self.0.entry(ip).or_default();
+        self.0.entry(ip).or_default()
+    }
+
+    fn remember(&mut self, ip: IpAddr, time: Duration, failed_at: Option<i64>) {
+        let attempts = self.of(ip);
         if attempts.times.len() >= ATTEMPTS_KEPT {
             attempts.times.pop_front();
         }
@@ -286,6 +301,15 @@ impl PeerAttempts {
         let times = self.0.get(&ip).map(|attempts| attempts.times.iter());
         let times = times.into_iter().flatten();
         times.map(|&ms| Duration::from_millis(ms.into())).collect()
+    }
+
+    /// When it is the turn of the peer at `ip` to be asked again for the blocks after `from`, if it
+    /// gave none after that height, or after a lower one within [`FAILED_PEER_COOL_DOWN`].
+    fn turn(&self, ip: IpAddr, from: u32) -> Option<Instant> {
+        let (height, at, took) = self.0.get(&ip)?.nothing?;
+        let lately = height < from && at.elapsed() < FAILED_PEER_COOL_DOWN;
+        let turn = at.checked_add(took.saturating_mul(TURN_TIMES));
+        turn.filter(|_| height == from || lately)
     }
 
     /// Whether the last attempt of the peer at `ip` gave no blocks less than `cool_down` before
@@ -346,6 +370,8 @@ struct Chunk<'a> {
     quickest: &'a watch::Sender<Option<Duration>>,
     /// The lowest index of a chunk that failed (`usize::MAX`: none yet).
     failed: &'a AtomicUsize,
+    /// Whether a peer that is not dialled again yet is left out, not waited for.
+    skip_paused: bool,
 }
 
 /// How a cleanse runs.
@@ -366,6 +392,9 @@ pub struct CleanseOptions {
     /// an indexer, an explorer or a wallet, cannot, whatever its height). The others are pinged in
     /// the background, and a ping of theirs that runs past the delay gives no infraction here.
     pub quorum_only: bool,
+    /// Do not wait for a peer that is not dialled again yet: its ping goes on in the background, and
+    /// gives no infraction here. For a cleanse that something else of the node waits for.
+    pub leave_paused: bool,
 }
 
 impl Default for CleanseOptions {
@@ -377,6 +406,7 @@ impl Default for CleanseOptions {
             peer_count: None,
             skip_common_blocks: false,
             quorum_only: false,
+            leave_paused: false,
         }
     }
 }
@@ -390,6 +420,7 @@ impl CleanseOptions {
         peer_count: None,
         skip_common_blocks: true,
         quorum_only: false,
+        leave_paused: false,
     };
 }
 
@@ -583,7 +614,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The address a configured seed is held under, read as the acceptance reads it.
-fn seed_ip(seed: &PeerAddress) -> Option<IpAddr> {
+pub(crate) fn seed_ip(seed: &PeerAddress) -> Option<IpAddr> {
     is_valid_peer::process(&seed.ip).and_then(|text| text.parse().ok())
 }
 
@@ -595,6 +626,25 @@ fn bump(count: &mut usize) {
 fn range_key(from: u64, to: Option<u64>) -> String {
     let to = to.map_or_else(|| "..".to_owned(), grouped);
     format!("[{}, {to}]", grouped(from))
+}
+
+/// How many blocks fit a getBlocks reply with a tenth of its byte limit kept free, by the mean size
+/// of the last of `blocks` that do, `most` of them at most: at least 1, at most `most` (itself at
+/// least 1). Smaller blocks before them do not count.
+fn fitting(blocks: &[DownloadedBlock], most: u32) -> u32 {
+    let room = (limits::block_reply_limit(0) / 10).saturating_mul(9);
+    let (mut count, mut bytes) = (0_usize, 0_usize);
+    let last = usize::try_from(most).unwrap_or(usize::MAX);
+    for block in blocks.iter().rev().take(last) {
+        let size = (block.block.bytes.len()).saturating_add(limits::ITEM_PREFIX_BYTES);
+        if count > 0 && bytes.saturating_add(size) > room {
+            break;
+        }
+        (count, bytes) = (count.saturating_add(1), bytes.saturating_add(size));
+    }
+    let fits = room.checked_div(bytes.div_ceil(count.max(1)));
+    let fits = fits.and_then(|fits| u32::try_from(fits).ok());
+    fits.unwrap_or(most).clamp(1, most)
 }
 
 impl<C, A, R> NetworkMonitor<C, A, R>
@@ -831,7 +881,8 @@ where
     /// Ping the peers as `options` asks, as a race against the ping delay (2.5 s when fast,
     /// `verifyTimeout` otherwise): the cleanse returns when every ping has finished or the delay
     /// has passed, whichever is first, and each peer still pinging then gets an infraction; the
-    /// pings go on. A failed ping disconnects and forgets the peer (`peer.removed`).
+    /// pings go on. A failed ping disconnects and forgets the peer (`peer.removed`); one that got
+    /// no answer ends no connection made since ([`PeerClient::remove_failed`]).
     pub async fn cleanse_peers(&self, options: CleanseOptions) {
         let (mut peers, verify) = (self.all(), self.p.options.verify_timeout);
         let mut max = peers.len();
@@ -845,8 +896,9 @@ where
         }
         let tally = Arc::new(Mutex::new(Tally::default()));
         let waited = |peer: &SharedPeer| {
-            !options.quorum_only
-                || peer.with(|p| !p.validators.is_empty() || p.last_pinged.is_none())
+            (!options.quorum_only
+                || peer.with(|p| !p.validators.is_empty() || p.last_pinged.is_none()))
+                && !(options.leave_paused && self.p.client.pauses(peer.ip()))
         };
         lock(&tally).pinging.clone_from(&peers);
         lock(&tally).pinging.retain(|peer| waited(peer));
@@ -873,7 +925,7 @@ where
                         bump(&mut counts.failed);
                         bump(counts.errors.entry(failure.to_string()).or_default());
                         drop(counts);
-                        client.remove_peer(peer.ip());
+                        client.remove_failed(peer.ip(), &failure);
                         events.emit(Event::PeerRemoved);
                     }
                 });
@@ -948,7 +1000,7 @@ where
         accept
     }
 
-    /// The `candidates` to connect out to, given the outbound peers `held`: no more than
+    /// The `candidates` to connect out to, given the peers `held`, inbound ones too: no more than
     /// [`OUTBOUND_PER_SUBNET`] peers in one subnet, the emptiest subnets first, so that a block of
     /// addresses cannot be most of the node's outbound peers. A network that allows private ranges
     /// has its peers in a few subnets by design and is not spread; a candidate that is not an
@@ -1003,7 +1055,7 @@ where
     }
 
     /// The tips the peers name: each peer that is a source of blocks, with the tip of its last
-    /// status answer when a full verification made against that same tip found its chain on
+    /// status answer when a full verification checked that same tip and found its chain on
     /// another branch than the node's (a peer whose chain held the node's tip then is the sync's),
     /// and the highest common height that verification found; and the tip each source peer named by a block it posted in
     /// the last [`POSTED_CLAIM_MS`] ([`NetworkMonitor::note_posted_claim`]). A claim is a reason to
@@ -1017,7 +1069,8 @@ where
                     let state = p.state.as_ref()?;
                     let verification = p.verification.filter(Verification::forked)?;
                     // The common height is that of the header the verification was made against:
-                    // a fast ping that named another tip since leaves no claim to pair it with.
+                    // a fast ping that named another tip since leaves no claim to pair it with, and
+                    // a tip the verification could not check is none.
                     if p.verified_tip != Some(state.id) {
                         return None;
                     }
@@ -1104,7 +1157,8 @@ where
     ///
     /// `min(ceil((network height - from) / size) or 1, peers, max_parallel, the policy's
     /// parallel)` chunks of the current size (the policy's chunk, 400, or a tenth of the last size
-    /// after a download that returned nothing); chunk `i` is asked of peer `i` first (in the
+    /// after a download that returned nothing; by a node's order at most what fits a reply, by the
+    /// mean size of the last blocks that came); chunk `i` is asked of peer `i` first (in the
     /// repository's order, or in the policy's), then of the peers after the first chunks' peers in
     /// a sampled order (of every other peer when there are none). A cached chunk is used and
     /// removed; chunks above a missing one are cached. The last chunk may be empty. Each getBlocks
@@ -1128,8 +1182,9 @@ where
         if check_throttle {
             peers.retain(|peer| !self.throttled(peer, RouteId::GetBlocks));
         }
+        let catching_up = timeout.is_none().then_some(from);
         let (network, size, from) = (self.network_height(), self.chunk_size(), u64::from(from));
-        let peers = self.in_policy_order(peers, network);
+        let peers = self.in_policy_order(peers, network, catching_up);
         let behind = u64::from(network).saturating_sub(from);
         let missing = usize::try_from(behind.div_ceil(size.max(1).into())).unwrap_or(usize::MAX);
         let parallel = max_parallel.min(self.policy.parallel.max(1));
@@ -1170,6 +1225,7 @@ where
                 late_deadline: adaptive && last && to_try.len() > 1,
                 quickest: &quickest,
                 failed: &failed,
+                skip_paused: check_throttle,
             };
             jobs.push(self.download_chunk(cached, chunk, to_try));
         }
@@ -1221,7 +1277,11 @@ where
                 s.cache.set(key, blocks);
             }
             let (tenth, full) = (s.chunk_size.div_ceil(10), self.policy.chunk.max(1));
-            s.chunk_size = if downloaded.is_empty() { tenth } else { full };
+            s.chunk_size = match self.policy.order {
+                _ if downloaded.is_empty() => tenth,
+                PeerOrder::Reference => full,
+                PeerOrder::ByHeightThenLatency => fitting(&downloaded, full),
+            };
         });
         downloaded
     }
@@ -1229,13 +1289,19 @@ where
     /// `peers` in the order of the policy: as they are for the reference's; else those whose
     /// claimed height reaches `network` first, then the others; within each, those whose last
     /// attempt failed within the cool-down last, and each by the median of its last attempts, or
-    /// its last request's time before one is known, unknown last (a stable sort).
-    fn in_policy_order(&self, peers: Vec<SharedPeer>, network: u32) -> Vec<SharedPeer> {
+    /// its last request's time before one is known, unknown last (a stable sort). For the download
+    /// after `catching_up`, those with a turn there ([`PeerAttempts::turn`]) last, by their turns.
+    fn in_policy_order(
+        &self,
+        peers: Vec<SharedPeer>,
+        network: u32,
+        catching_up: Option<u32>,
+    ) -> Vec<SharedPeer> {
         if self.policy.order == PeerOrder::Reference {
             return peers;
         }
         let now = self.p.clock.monotonic_ms();
-        let mut keyed: Vec<((bool, bool, u32), SharedPeer)> = peers
+        let mut keyed: Vec<(_, SharedPeer)> = peers
             .into_iter()
             .map(|peer| {
                 // The height a peer named in the reply to a posted block counts for the order, not
@@ -1243,8 +1309,9 @@ where
                 let heights = |p: &crate::peer::Peer| p.height().max(p.height_hint);
                 let (ip, (height, latency)) = (peer.ip(), peer.with(|p| (heights(p), p.latency)));
                 let cool_down = FAILED_PEER_COOL_DOWN;
-                let (times, failed) = self.state(|s| {
+                let (turn, times, failed) = self.state(|s| {
                     (
+                        catching_up.and_then(|from| s.attempts.turn(ip, from)),
                         s.attempts.times(ip),
                         s.attempts.failed_within(ip, now, cool_down),
                     )
@@ -1252,7 +1319,8 @@ where
                 let median = median(&times);
                 let ms = median.map(|m| u32::try_from(m.as_millis()).unwrap_or(u32::MAX));
                 let behind = height.is_none_or(|height| height < network);
-                ((behind, failed, ms.or(latency).unwrap_or(u32::MAX)), peer)
+                let ms = ms.or(latency).unwrap_or(u32::MAX);
+                ((turn, behind, failed, ms), peer)
             })
             .collect();
         keyed.sort_by_key(|(key, _)| *key);
@@ -1351,6 +1419,9 @@ where
             // An attempt is timed from its emission, after the outgoing limiter's wait.
             while !reference && self.throttled(peer, RouteId::GetBlocks) {
                 sleep(crate::utils::rules::RECHECK).await;
+            }
+            if chunk.skip_paused && self.p.client.pauses(peer.ip()) {
+                continue;
             }
             let asked = Instant::now();
             let deadline = chunk.deadline.filter(|_| attempt == 0);
@@ -1458,6 +1529,9 @@ where
         had: Duration,
     ) -> Result<Vec<DownloadedBlock>, (String, bool)> {
         let first = chunk.request.from_height.saturating_add(1);
+        let gave = (reply.iter().flatten()).any(|block| block.height() == first);
+        let nothing = (chunk.request.from_height, Instant::now(), asked.elapsed());
+        self.state(|s| s.attempts.of(peer.ip()).nothing = (!gave).then_some(nothing));
         let why = match reply {
             // Blocks that do not start after the height asked are no answer (the reference
             // takes them, and its sync then asks the same peer again).
@@ -1632,7 +1706,7 @@ where
     /// before its last one waits for the rest of the 500 ms, and is not broadcast when the ping
     /// has moved to another height by then.
     pub async fn broadcast_block(&self, block: &ChainBlock) {
-        let (peers, chain, at) = (self.all(), &self.p.chain, block.height());
+        let (mut peers, chain, at) = (self.all(), &self.p.chain, block.height());
         let own = |ping: &BlockPing| ping.id == block.id && !ping.from_forger;
         if let Some(ping) = chain.block_ping().filter(own) {
             let seen = ping.last_ms.saturating_sub(ping.first_ms);
@@ -1644,10 +1718,14 @@ where
                 }
             }
         }
+        // One that is not dialled again yet would hold up the next block; it asks for this one.
+        peers.retain(|peer| !self.p.client.pauses(peer.ip()));
         let (height, count) = (grouped(at.into()), plural("peer", peers.len()));
         info!("Broadcasting block {height} to {count} :satellite_antenna:");
-        let client = &self.p.client;
-        join_all(peers.iter().map(|peer| client.post_block(peer, block))).await;
+        // Encoded once for all: a copy for each peer would be held until the slowest has it.
+        let (client, request) = (&self.p.client, OnceLock::new());
+        let post = |peer| client.post_shared_block(peer, block, &request);
+        join_all(peers.iter().map(post)).await;
     }
 
     /// Broadcast `transactions` to every peer, in batches of [`crate::options::POST_BATCH`],
@@ -1774,6 +1852,7 @@ where
         info!("Refreshing {count} after fork :fork_and_knife:");
         self.cleanse_peers(CleanseOptions {
             force_ping: true,
+            leave_paused: true,
             ..CleanseOptions::default()
         })
         .await;
@@ -1887,8 +1966,10 @@ where
                 let done = monitor.p.clock.now_ms();
                 monitor.state(|s| insert_bounded(&mut s.checked, (ip, claimed), done, FORCED_KEPT));
             }
-            if pinged.as_ref().is_err_and(|failure| !failure.keeps_peer()) {
-                monitor.p.client.remove_peer(peer.ip());
+            if let Err(failure) = pinged.as_ref()
+                && !failure.keeps_peer()
+            {
+                monitor.p.client.remove_failed(peer.ip(), failure);
                 monitor.p.events.emit(Event::PeerRemoved);
             }
         }))

@@ -3,6 +3,7 @@
 //! vectors, and `HEARTWOOD_PANIC_SEAM` names a panic scenario run in the role's process once the
 //! hook is in, which declares the dispatch's self-test passed itself. Counted apart from the composition roots by the line ceilings, like the harness.
 
+use heartwood_cli::outln;
 use heartwood_primitives::mldsa::selftest::{self, Report};
 
 use crate::selftest::Refusal;
@@ -66,7 +67,7 @@ pub(crate) fn panic_scenario() {
             inject(Some(Fault::VerifierPanic));
             let refused = !verify(&key, &signature);
             inject(None);
-            println!(
+            outln!(
                 "panic seam {scenario}: refused={refused} panics={} disagreements={}",
                 mldsa::verifier_panics(),
                 mldsa::disagreements()
@@ -80,7 +81,7 @@ pub(crate) fn panic_scenario() {
             inject(Some(Fault::CrossCheckPanic));
             let accepted = verify(&key, &signature);
             inject(None);
-            println!(
+            outln!(
                 "panic seam {scenario}: accepted={accepted} panics={} disagreements={}",
                 mldsa::verifier_panics(),
                 mldsa::disagreements()
@@ -93,7 +94,7 @@ pub(crate) fn panic_scenario() {
         }
         other => panic!("no panic scenario {other}"),
     }
-    println!("panic seam {scenario}: survived");
+    outln!("panic seam {scenario}: survived");
     // The logger writes through a queue that a process::exit does not drain: give it the time to
     // write what the scenario logged before the process ends.
     std::thread::sleep(std::time::Duration::from_millis(500));

@@ -331,6 +331,7 @@ impl Default for Verifier {
                 my_height: 10,
                 their_height: 10,
                 highest_common_height: 10,
+                tip_checked: true,
             }))),
             fast: Mutex::new(Ok(Some(FastVerification {
                 my_height: 10,
@@ -515,4 +516,52 @@ pub fn status_of(block: &ChainBlock) -> Vec<u8> {
 /// Set `clock` to the first second of slot `number` (8-second slots from the epoch).
 pub fn at_slot(clock: &ManualClock, number: i64) {
     clock.set(EPOCH_MS + number * 8_000);
+}
+
+// ---- the log ----------------------------------------------------------------------------------
+
+/// The warnings and errors a test's thread writes while the guard is held.
+#[derive(Clone, Default)]
+pub struct Warnings(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Warnings {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Warnings {
+    type Writer = Warnings;
+
+    fn make_writer(&'a self) -> Warnings {
+        self.clone()
+    }
+}
+
+impl Warnings {
+    /// Collect the lines from now on until the guard is dropped.
+    pub fn collect() -> (Warnings, tracing::subscriber::DefaultGuard) {
+        let lines = Warnings::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(lines.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        (lines, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// The lines written since the last call that hold `text`.
+    pub fn take(&self, text: &str) -> Vec<String> {
+        let bytes = std::mem::take(&mut *self.0.lock().unwrap());
+        let lines = String::from_utf8(bytes).expect("the lines are text");
+        (lines.lines().filter(|line| line.contains(text)))
+            .map(str::to_owned)
+            .collect()
+    }
 }

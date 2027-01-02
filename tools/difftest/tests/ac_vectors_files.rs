@@ -75,13 +75,13 @@ const EXPECTED: &[(&str, &[(&str, usize)])] = &[
             ("fee.units", 6),
         ],
     ),
-    ("ac-rules", &[("apply", 794), ("replay", 14)]),
+    ("ac-rules", &[("apply", 794), ("replay", 15)]),
     (
         "ac-swap",
         &[
             ("apply", 128),
             ("offer.file", 3),
-            ("offer.file_parse", 70),
+            ("offer.file_parse", 74),
             ("replay", 4),
         ],
     ),
@@ -113,7 +113,7 @@ fn the_stored_files_match_the_manifest_and_the_counts_written_down() {
         .map(|(class, ops)| (*class, ops.to_vec()))
         .collect();
     assert_eq!(found, expected);
-    assert_eq!(vectors.records().count(), 3_402);
+    assert_eq!(vectors.records().count(), 3_407);
     assert_eq!(vectors.setups.len(), 67);
     for class in &vectors.classes {
         assert!(class.records.len() >= class.minimum, "{}", class.name);
@@ -214,7 +214,7 @@ fn the_rule_records_by_milestone_and_the_records_with_a_milestones_member() {
             (("ac-rules", "apply", ac(2)), 106),
             (("ac-rules", "apply", ac(3)), 367),
             (("ac-rules", "apply", ac(4)), 21),
-            (("ac-rules", "replay", ac(1)), 8),
+            (("ac-rules", "replay", ac(1)), 9),
             (("ac-rules", "replay", ac(2)), 3),
             (("ac-rules", "replay", ac(3)), 3),
             (("ac-swap", "apply", ac(4)), 128),

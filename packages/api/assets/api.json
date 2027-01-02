@@ -1691,6 +1691,57 @@
         }
       }
     },
+    "/validator/sharing/voters": {
+      "post": {
+        "summary": "Served by the indexer",
+        "tags": [
+          "Indexer"
+        ],
+        "description": "Served by the indexer. The voters of one ended interval of a validator, ordered by the bytes of their addresses: every account with an expected share, also one that has left since. Every route is an HTTP POST of a JSON object (`docs/spec/api.md`).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IndexerValidatorSharingVotersRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexerValidatorSharingVotersResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "The error (Mesh `Error`; the HTTP status follows the code)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "On the relay: `not_supported` with `details.served_by` `indexer`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/validator/declarations": {
       "post": {
         "summary": "Served by the indexer",
@@ -1971,11 +2022,104 @@
                 "schema": {
                   "type": "object",
                   "properties": {
+                    "chain_id": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "genesis_hash": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    },
+                    "ceremony_id": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    },
                     "software_version": {
                       "type": "string"
                     },
                     "release": {
                       "$ref": "#/components/schemas/ReleaseLabel"
+                    },
+                    "indexed_block_identifier": {
+                      "$ref": "#/components/schemas/BlockIdentifier"
+                    },
+                    "indexed_timestamp": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "catching_up",
+                        "following",
+                        "chain_mismatch",
+                        "halted"
+                      ]
+                    },
+                    "relay": {
+                      "type": "object",
+                      "description": "What the indexer last saw of its relay.",
+                      "properties": {
+                        "tip_index": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "synced": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "tip_index",
+                        "synced"
+                      ]
+                    },
+                    "halt": {
+                      "type": "object",
+                      "description": "Only when the index has stopped at a block it refuses.",
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "block_identifier": {
+                          "type": "object",
+                          "properties": {
+                            "index": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "hash": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}$"
+                            }
+                          },
+                          "required": [
+                            "index",
+                            "hash"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "block_identifier"
+                      ]
+                    },
+                    "events": {
+                      "type": "object",
+                      "description": "The events the stream still holds.",
+                      "properties": {
+                        "oldest_id": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "newest_id": {
+                          "type": "integer",
+                          "minimum": 1
+                        }
+                      },
+                      "required": [
+                        "oldest_id",
+                        "newest_id"
+                      ]
                     },
                     "sealing": {
                       "type": "object",
@@ -2003,7 +2147,14 @@
                         "lag"
                       ]
                     }
-                  }
+                  },
+                  "required": [
+                    "chain_id",
+                    "genesis_hash",
+                    "ceremony_id",
+                    "software_version",
+                    "state"
+                  ]
                 }
               }
             }
@@ -2738,6 +2889,85 @@
                 "type": "integer",
                 "minimum": 0
               },
+              "format": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "The format of the transaction bytes."
+              },
+              "type_group": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "type": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "type_name": {
+                "type": "string"
+              },
+              "nonce": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "sender": {
+                "type": "string"
+              },
+              "fee": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "memo": {
+                "type": "string"
+              },
+              "body": {
+                "type": "object",
+                "description": "The fields of the operation in view form (`docs/spec/api.md`, section 6.2)."
+              },
+              "confirmations": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Only for a transaction in a block."
+              },
+              "asset_totals": {
+                "type": "array",
+                "description": "Only where the asset release is in force.",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "currency": {
+                      "$ref": "#/components/schemas/Currency"
+                    },
+                    "issued": {
+                      "type": "string",
+                      "pattern": "^(0|[1-9][0-9]*)$"
+                    },
+                    "burned": {
+                      "type": "string",
+                      "pattern": "^(0|[1-9][0-9]*)$"
+                    },
+                    "exited": {
+                      "type": "string",
+                      "pattern": "^(0|[1-9][0-9]*)$"
+                    },
+                    "outflow": {
+                      "type": "string",
+                      "pattern": "^(0|[1-9][0-9]*)$"
+                    },
+                    "inflow": {
+                      "type": "string",
+                      "pattern": "^(0|[1-9][0-9]*)$"
+                    }
+                  },
+                  "required": [
+                    "currency",
+                    "issued",
+                    "burned",
+                    "exited",
+                    "outflow",
+                    "inflow"
+                  ]
+                }
+              },
               "witness_status": {
                 "type": "string",
                 "enum": [
@@ -3074,6 +3304,52 @@
               "field": {
                 "type": "string",
                 "description": "Field name or dotted path when a field caused the refusal."
+              },
+              "served_by": {
+                "type": "string",
+                "enum": [
+                  "relay",
+                  "indexer"
+                ],
+                "description": "With `not_supported`: the process that serves the route."
+              },
+              "allow": {
+                "type": "string",
+                "description": "With `method_not_allowed`: the method of the route."
+              },
+              "retry_after_seconds": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "With `rate_limited`: the seconds until the next request is served."
+              },
+              "current_round": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "With `round_not_found`."
+              },
+              "dropped": {
+                "type": "string",
+                "description": "With `transaction_not_found`: the refusal code with which the pool dropped the transaction."
+              },
+              "height": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "With `proof_crosses_milestone` and `segment_over_limit`."
+              },
+              "round": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "With `proof_crosses_recovery`."
+              },
+              "silent": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "With `too_many_silent_seats`."
+              },
+              "margin": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "With `too_many_silent_seats`."
               }
             }
           }
@@ -3554,6 +3830,11 @@
                 "minimum": 1,
                 "description": "On a network that enforces finality: the finalized height of the answering process at the tip; absent on every other network."
               },
+              "indexed_lag": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Only from an indexer that knows the tip of its relay: the blocks it is behind."
+              },
               "release": {
                 "$ref": "#/components/schemas/ReleaseLabel"
               },
@@ -3630,6 +3911,10 @@
               },
               "node_version": {
                 "type": "string"
+              },
+              "middleware_version": {
+                "type": "string",
+                "description": "Only from an indexer."
               }
             },
             "required": [
@@ -3741,6 +4026,30 @@
           },
           "milestone": {
             "type": "object"
+          },
+          "seedbed": {
+            "type": "object",
+            "description": "Only where a feature of the asset release is in force.",
+            "properties": {
+              "assets": {
+                "type": "boolean"
+              },
+              "time_locks": {
+                "type": "boolean"
+              },
+              "htlc": {
+                "type": "boolean"
+              },
+              "swaps": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "assets",
+              "time_locks",
+              "htlc",
+              "swaps"
+            ]
           }
         },
         "required": [
@@ -3822,6 +4131,11 @@
                 "signatures": {
                   "type": "integer",
                   "minimum": 0
+                },
+                "units": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Only when the request names it."
                 },
                 "fee_units": {
                   "type": "integer",
@@ -4032,6 +4346,87 @@
           },
           "ever_validator": {
             "type": "boolean"
+          },
+          "balances": {
+            "type": "array",
+            "description": "The spendable balance in each asset. Only where the asset release is in force.",
+            "items": {
+              "$ref": "#/components/schemas/Amount"
+            }
+          },
+          "locks": {
+            "type": "object",
+            "description": "The first open locks of the account and how many there are. Only where the asset release is in force.",
+            "properties": {
+              "as_recipient": {
+                "type": "array",
+                "maxItems": 100,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "lock_id": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    },
+                    "currency": {
+                      "$ref": "#/components/schemas/Currency"
+                    },
+                    "amount": {
+                      "type": "string",
+                      "pattern": "^(0|[1-9][0-9]*)$"
+                    },
+                    "claimable_now": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "lock_id",
+                    "currency",
+                    "amount",
+                    "claimable_now"
+                  ]
+                }
+              },
+              "as_sender": {
+                "type": "array",
+                "maxItems": 100,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "lock_id": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    },
+                    "currency": {
+                      "$ref": "#/components/schemas/Currency"
+                    },
+                    "amount": {
+                      "type": "string",
+                      "pattern": "^(0|[1-9][0-9]*)$"
+                    }
+                  },
+                  "required": [
+                    "lock_id",
+                    "currency",
+                    "amount"
+                  ]
+                }
+              },
+              "recipient_count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "sender_count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "as_recipient",
+              "as_sender",
+              "recipient_count",
+              "sender_count"
+            ]
           }
         },
         "required": [
@@ -5959,6 +6354,232 @@
           "validator_identifier"
         ]
       },
+      "IndexerValidatorSharingVotersRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "network_identifier": {
+            "$ref": "#/components/schemas/NetworkIdentifier"
+          },
+          "validator_identifier": {
+            "$ref": "#/components/schemas/ValidatorIdentifier"
+          },
+          "block_identifier": {
+            "$ref": "#/components/schemas/PartialBlockIdentifier"
+          },
+          "start_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "description": "The start of an ended interval, as `/validator/sharing` answers it. The newest one when absent."
+          },
+          "only_owed": {
+            "type": "boolean",
+            "description": "Only the voters with a shortfall above 0."
+          },
+          "min_shortfall": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "description": "Only the voters with at least this shortfall, in base units."
+          },
+          "after": {
+            "type": "string",
+            "description": "The voters behind this address: `next_after` of the page before."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "network_identifier",
+          "validator_identifier"
+        ]
+      },
+      "IndexerValidatorSharingVotersResponse": {
+        "type": "object",
+        "properties": {
+          "block_identifier": {
+            "$ref": "#/components/schemas/BlockIdentifier"
+          },
+          "timestamp": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "interval": {
+            "type": "object",
+            "description": "The interval as `/validator/sharing` answers it: `expected`, `credited` and `shortfall` are the sums over all its voters. Absent when no interval has ended.",
+            "properties": {
+              "start_seconds": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "end_seconds": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "start_ms": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "end_ms": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "state": {
+                "type": "string",
+                "enum": [
+                  "settling",
+                  "closed"
+                ]
+              },
+              "terms": {
+                "type": "object",
+                "properties": {
+                  "share_basis_points": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "interval_days": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "payout_address": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "share_basis_points",
+                  "interval_days",
+                  "payout_address"
+                ]
+              },
+              "pool": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "owed": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "expected": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "credited": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "shortfall": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "paid_total": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              },
+              "ratio_ppm": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "shows_shortfall": {
+                "type": "boolean",
+                "description": "Only in a closed interval."
+              },
+              "snapshots": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "start_seconds",
+              "end_seconds",
+              "start_ms",
+              "end_ms",
+              "state",
+              "terms",
+              "pool",
+              "owed",
+              "expected",
+              "credited",
+              "shortfall",
+              "paid_total",
+              "ratio_ppm",
+              "snapshots"
+            ]
+          },
+          "voters": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "properties": {
+                "address": {
+                  "type": "string"
+                },
+                "expected": {
+                  "type": "string",
+                  "pattern": "^(0|[1-9][0-9]*)$"
+                },
+                "credited": {
+                  "type": "string",
+                  "pattern": "^(0|[1-9][0-9]*)$"
+                },
+                "shortfall": {
+                  "type": "string",
+                  "pattern": "^(0|[1-9][0-9]*)$"
+                }
+              },
+              "required": [
+                "address",
+                "expected",
+                "credited",
+                "shortfall"
+              ]
+            }
+          },
+          "voter_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "All voters of the interval."
+          },
+          "total_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The voters the request asks for, on all pages."
+          },
+          "below_min": {
+            "type": "object",
+            "description": "Only with `min_shortfall`: the voters with a shortfall above 0 and below it, and the sum of their shortfalls.",
+            "properties": {
+              "voters": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "shortfall": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]*)$"
+              }
+            },
+            "required": [
+              "voters",
+              "shortfall"
+            ]
+          },
+          "next_after": {
+            "type": "string",
+            "description": "The last address of the page. Present only when more voters remain."
+          }
+        },
+        "required": [
+          "block_identifier",
+          "timestamp",
+          "voters",
+          "voter_count",
+          "total_count"
+        ]
+      },
       "IndexerValidatorDeclarationsRequest": {
         "type": "object",
         "additionalProperties": false,
@@ -6451,17 +7072,41 @@
           "timestamp": {
             "type": "integer"
           },
+          "asset_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "migrated_out": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)$"
+          },
           "exits": {
             "type": "array",
             "items": {
               "type": "object"
             }
+          },
+          "total_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "next_offset": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Present only when more entries remain."
+          },
+          "note": {
+            "type": "string"
           }
         },
         "required": [
           "block_identifier",
           "timestamp",
-          "exits"
+          "exits",
+          "asset_id",
+          "migrated_out",
+          "total_count",
+          "note"
         ]
       },
       "LockResponse": {
@@ -6497,12 +7142,22 @@
             "items": {
               "type": "object"
             }
+          },
+          "total_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "next_offset": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Present only when more entries remain."
           }
         },
         "required": [
           "block_identifier",
           "timestamp",
-          "locks"
+          "locks",
+          "total_count"
         ]
       },
       "IndexerAssetTransactionsResponse": {
@@ -6514,17 +7169,32 @@
           "timestamp": {
             "type": "integer"
           },
+          "asset_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
           "transactions": {
             "type": "array",
             "items": {
               "type": "object"
             }
+          },
+          "total_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "next_offset": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Present only when more entries remain."
           }
         },
         "required": [
           "block_identifier",
           "timestamp",
-          "transactions"
+          "transactions",
+          "asset_id",
+          "total_count"
         ]
       },
       "IndexerAssetHoldersResponse": {
@@ -6536,17 +7206,32 @@
           "timestamp": {
             "type": "integer"
           },
+          "asset_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
           "holders": {
             "type": "array",
             "items": {
               "type": "object"
             }
+          },
+          "total_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "next_offset": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Present only when more entries remain."
           }
         },
         "required": [
           "block_identifier",
           "timestamp",
-          "holders"
+          "holders",
+          "asset_id",
+          "total_count"
         ]
       },
       "IndexerLockListResponse": {
@@ -6563,12 +7248,22 @@
             "items": {
               "type": "object"
             }
+          },
+          "total_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "next_offset": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Present only when more entries remain."
           }
         },
         "required": [
           "block_identifier",
           "timestamp",
-          "locks"
+          "locks",
+          "total_count"
         ]
       },
       "IndexerSwapListResponse": {
@@ -6585,12 +7280,22 @@
             "items": {
               "type": "object"
             }
+          },
+          "total_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "next_offset": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Present only when more entries remain."
           }
         },
         "required": [
           "block_identifier",
           "timestamp",
-          "swaps"
+          "swaps",
+          "total_count"
         ]
       },
       "AssetExitsRequest": {

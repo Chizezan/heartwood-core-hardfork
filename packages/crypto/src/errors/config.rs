@@ -25,8 +25,8 @@ pub enum ConfigCode {
     /// An entry sets an `activeValidators` that differs from the first entry's in a file whose
     /// rounds are by slot: the round length of a chain by slot is the first entry's.
     ActiveValidatorsChanged,
-    /// An entry sets a `blockTime` that differs from the first entry's in a file whose rounds are
-    /// by slot: the block time of a chain by slot is the first entry's.
+    /// An entry sets a `blockTime` that differs from the first entry's, whatever counts the
+    /// rounds: the block time of a chain is the first entry's.
     BlockTimeChanged,
     /// An entry sets `finality.fieldsFrom` to `false` after an earlier entry set it to `true`: the
     /// lift of the header's finality fields is one way.

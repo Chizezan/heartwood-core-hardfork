@@ -111,9 +111,13 @@ pub enum ProtocolError {
 /// it.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PingError {
-    /// The peer did not answer getStatus, or its answer was refused.
+    /// The peer's answer to getStatus was refused, or was an error.
     #[error("PeerStatusResponseError: Failed to retrieve status from peer {0}")]
     StatusResponse(IpAddr),
+    /// The peer did not answer getStatus. With the number of the connection the request was on
+    /// ([`crate::seams::PeerTransport::emit_on`]), the only one that this failure ends.
+    #[error("PeerStatusResponseError: Failed to retrieve status from peer {0}")]
+    Unanswered(IpAddr, Option<u64>),
     /// The peer's network, version or chain did not pass verification.
     #[error("PeerVerificationFailedError: Peer verification failed")]
     VerificationFailed,

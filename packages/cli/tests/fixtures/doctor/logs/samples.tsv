@@ -16,7 +16,9 @@ relay	info	DownloadFailed	Giving up on trying to download blocks 1,201-1,300: an
 relay	info	FallingBackToSeeds	Couldn't find enough peers. Falling back to seed peers
 relay	info	NotEnoughPeersForHealth	Not enough peers available to check network health
 relay	info	NoVerifiedPeersForHealth	No verified peers available to check network health
+relay	warning	StatusUnasked	No peer has asked this relay for its status for 25 minutes, so the attestations of its 2 linked validators reach no other node: other relays count them offline and refuse their revokes as validator_offline. Make the relay's P2P port reachable so that other nodes hold it as a peer, or list a reachable relay in the forgers' relays as well (docs/operating.md, section 15)
 relay	warning	StatusUnasked	No peer has asked this relay for its status for 25 minutes, so the attestations of its 2 linked validators reach no other node: other relays count them offline and refuse their revokes as validator_offline. Make the relay's P2P port reachable so that other nodes hold it as a peer, or list a reachable relay first in the forgers' relays, which also moves their block calls to it (docs/operating.md, section 15)
+relay	warning	PoolBusy	The pool had no room for 12 post(s) and 3 request(s) of peers and 0 request(s) of the forger since the last such line
 relay	info	StatusAskedAgain	A peer asked this relay for its status again: attestations leave it again
 relay	info	MedianNetworkHeight	Median Network Height: 1,300
 relay	info	NetworkMissingBlocks	Network keeps missing blocks
@@ -32,6 +34,8 @@ relay	warning	DoubleForgingDetected	Detected double forging by alice
 relay	warning	AttestationSessionReplaced	A new attestation session from 192.0.2.4 replaces the session from 192.0.2.5
 relay	warning	AttestationKeysRepeated	The attestation session from 192.0.2.4 declares 2 keys again; each copy counts as a validator on this node
 relay	info	BlockReceived	Received new block forged by validator alice (#12) at height 1,301 with 3 TOKEN reward on devnet
+relay	warning	ClockApart	This host's clock and the chain are about 12 s apart: the middle one of the last 5 new blocks of peers came that much too late for its slot. The clock of this host may be wrong, or those of the hosts that forge. Check it (heartwood doctor, clock.sync): a validator whose clock is wrong loses its blocks
+relay	warning	ClockApart	This host's clock and the chain are about 4 s apart: the middle one of the last 5 new blocks of peers came that much too early for its slot. The clock of this host may be wrong, or those of the hosts that forge. Check it (heartwood doctor, clock.sync): a validator whose clock is wrong loses its blocks
 relay	warning	RemoteAccessNoMatch	The remoteAccess entry 198.51.100.0/24 matches no address: it admits no forger
 relay	warning	RemoteAccessEmpty	remoteAccess admits no address: no forger can reach this relay's internal routes
 relay	warning	RemoteAccessEmpty	remoteAccess is empty: no forger can reach this relay's internal routes
@@ -59,6 +63,11 @@ forger	info	WaitingForRelayReady	Waiting for relay to become ready
 forger	debug	NoOpenSocket	No open socket connection to any host: 192.0.2.7
 forger	warning	RelayRequestFailed	Request to 192.0.2.7 failed, because of 'timeout'
 forger	warning	HostsDidNotRespond	192.0.2.7 didn't respond. Trying again later
+forger	warning	RelayNotLinked	The relay at 192.0.2.7:4002 could not be linked: Connection refused (os error 111)
+forger	warning	RelayNotLinked	The relay at 192.0.2.7:4002 was not linked: bad_hello
+forger	warning	LinkRefused	The relay at 192.0.2.7:4002 refused the link of validator tice1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sfws6vj: validator_key_mismatch
+forger	warning	AttestationCallFailed	Attestation: Request to 192.0.2.7:4002<p2p.internal.getAttestationRequest> failed, because of 'Request failed - server disconnected' ‼️
+forger	warning	AttestationCallFailed	Attestation: 192.0.2.7 didn't respond. Trying again later 🎇
 forger	error	SyncCheckFailed	Could not sync check: timeout
 forger	error	BroadcastFailed	Broadcast block failed: timeout
 forger	error	EmitFailed	Failed to emit "block.forged" to "192.0.2.7"

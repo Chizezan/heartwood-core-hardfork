@@ -307,6 +307,20 @@ pub const ROUTES: &[RouteSpec] = &[
         [VALIDATOR],
         sharing::sharing
     ),
+    post!(
+        "/validator/sharing/voters",
+        [
+            VALIDATOR,
+            BLOCK,
+            "start_seconds",
+            "only_owed",
+            "min_shortfall",
+            "after",
+            "limit"
+        ],
+        [VALIDATOR],
+        sharing::sharing_voters
+    ),
     paged!(
         "/validator/declarations",
         [VALIDATOR, BLOCK],
@@ -511,6 +525,7 @@ const ALWAYS_HEAVY: &[&str] = &[
     "/asset/holders",
     "/validator/snapshot",
     "/validator/sharing",
+    "/validator/sharing/voters",
     "/validator/funding",
     "/validator/reliability",
 ];

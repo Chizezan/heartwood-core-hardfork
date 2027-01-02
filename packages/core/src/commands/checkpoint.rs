@@ -4,7 +4,7 @@
 //! - `show` prints the checkpoint the release carries for the instance's network, or the one a
 //!   development network's crypto directory holds: its height, block id, finalized height and
 //!   source (`embedded`, or the file's path); `no checkpoint` when there is none. Exit 0; a
-//!   checkpoint file that is refused is an error (exit 2).
+//!   checkpoint file that is refused is an error (exit 1).
 //! - `verify` opens the relay's store read-only and reads the block at the checkpoint's height:
 //!   `match` and `not reached` exit 0, `mismatch` exits 1; no checkpoint, no store or a store that
 //!   cannot be read exits 2. It changes nothing and starts nothing.
@@ -14,6 +14,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Subcommand};
 use heartwood_cli::instance::{InstanceFlags, resolve};
+use heartwood_cli::{errln, outln};
 use heartwood_crypto::Checkpoint;
 use heartwood_crypto::blocks::BlockId;
 use heartwood_crypto::managers::CHECKPOINT_FILE;
@@ -180,12 +181,15 @@ pub fn run(command: CheckpointCommand) -> ExitCode {
     });
     match answer {
         Ok((text, status)) => {
-            println!("{text}");
+            outln!("{text}");
             ExitCode::from(status)
         }
         Err(error) => {
-            eprintln!("{error}");
-            ExitCode::from(2)
+            errln!("{error}");
+            ExitCode::from(match command {
+                CheckpointCommand::Show(_) => 1,
+                CheckpointCommand::Verify(_) => 2,
+            })
         }
     }
 }

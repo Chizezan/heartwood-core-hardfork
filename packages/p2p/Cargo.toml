@@ -177,6 +177,11 @@ name = "limits"
 [[test]]
 name = "limits_wss"
 
+# The budget of the received bytes: unfinished messages and unanswered requests of all sockets.
+[[test]]
+name = "received_bytes"
+required-features = ["node", "difftest"]
+
 [[test]]
 name = "reference_clients"
 
@@ -259,6 +264,16 @@ required-features = ["node"]
 name = "controller_blocks"
 required-features = ["node", "difftest"]
 
+# How getBlocks are answered beside the other requests, and how many at once.
+[[test]]
+name = "block_reads"
+required-features = ["node", "difftest"]
+
+# The warning of a relay whose clock and chain do not fit together, by when its peers' blocks come.
+[[test]]
+name = "block_arrival"
+required-features = ["node", "difftest"]
+
 # The hello of a node over its chain, and the judgement of a peer's hello and validator claim.
 [[test]]
 name = "hello_judge"
@@ -296,6 +311,12 @@ required-features = ["node", "difftest"]
 name = "forger_link_slot"
 required-features = ["node", "difftest"]
 
+# What a node holds while it posts one block to many peers, at the allocator. Alone in its file: the
+# allocator is the process's.
+[[test]]
+name = "block_copies"
+required-features = ["node", "difftest"]
+
 # The block head reader over signed blocks above the genesis.
 [[test]]
 name = "block_head"
@@ -313,8 +334,20 @@ required-features = ["node", "difftest"]
 name = "finality_sanction"
 required-features = ["node", "difftest"]
 
+# The tips the peers name, as the follower is given them, over the real client and the production
+# server with real signatures.
+[[test]]
+name = "tip_claims"
+required-features = ["node", "difftest"]
+
 [[test]]
 name = "client_rules"
+required-features = ["node", "difftest"]
+
+# What a peer and the forger get from a node whose pool has more work than it takes, over TLS, and
+# how long a socket lives on such answers.
+[[test]]
+name = "busy_pool"
 required-features = ["node", "difftest"]
 
 # The server's controllers over a node that stores a chain of ID blocks: the answers, the limits of

@@ -3,9 +3,10 @@
 //! one peer and not as many.
 
 use std::collections::HashSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use heartwood_p2p::processor::SeedWarnings;
 use heartwood_p2p::seams::{PeerAcceptor, VerifiedKeys};
 use heartwood_p2p::tls::NodeId;
 use heartwood_p2p::{AcceptOptions, PeerRepository};
@@ -19,13 +20,15 @@ use super::services::proven_node_id;
 /// another address under the same id is replaced by the repository, and nothing is evicted. An
 /// address whose handshake proved the node's own id is the node itself (behind an address on none
 /// of its interfaces, such as a NAT's outside address): its peer is forgotten, and the address is
-/// never taken as a peer again while the node runs.
+/// never taken as a peer again while the node runs. A seed is named in a warning then, since a
+/// host that runs with a copy of this node's key looks the same.
 pub struct IdentifyingAcceptor<A> {
     inner: Arc<A>,
     repository: Arc<PeerRepository>,
     keys: Arc<dyn VerifiedKeys>,
     own: Option<NodeId>,
     itself: Mutex<HashSet<IpAddr>>,
+    warnings: SeedWarnings,
 }
 
 impl<A> IdentifyingAcceptor<A> {
@@ -41,6 +44,7 @@ impl<A> IdentifyingAcceptor<A> {
             keys,
             own: None,
             itself: Mutex::new(HashSet::new()),
+            warnings: SeedWarnings::default(),
         }
     }
 
@@ -70,6 +74,22 @@ impl<A> IdentifyingAcceptor<A> {
         ip.parse::<IpAddr>()
             .is_ok_and(|ip| itself.contains(&ip.to_canonical()))
     }
+
+    /// Warn that `peer` has the node's own id, when it does and is a seed.
+    fn warn_of_itself(&self, peer: &PeerAddress, options: AcceptOptions) {
+        if !options.seed || !self.is_itself(&peer.ip) {
+            return;
+        }
+        let Ok(ip) = peer.ip.parse() else {
+            return;
+        };
+        if self.warnings.due(ip, "itself") {
+            heartwood_kernel::warning!(
+                "The seed {} did not become a peer: it has this node's own node id. It is this node behind another address, or another host runs with a copy of this node's node-key.json :bangbang:",
+                SocketAddr::new(ip, peer.port)
+            );
+        }
+    }
 }
 
 impl<A: PeerAcceptor> PeerAcceptor for IdentifyingAcceptor<A> {
@@ -79,12 +99,15 @@ impl<A: PeerAcceptor> PeerAcceptor for IdentifyingAcceptor<A> {
 
     async fn validate_and_accept(&self, peer: PeerAddress, options: AcceptOptions) {
         if self.is_itself(&peer.ip) {
+            self.warn_of_itself(&peer, options);
             return;
         }
         let ip = peer.ip.parse::<IpAddr>();
+        let named = peer.clone();
         self.inner.validate_and_accept(peer, options).await;
         if let Ok(ip) = ip {
             self.identify(ip);
+            self.warn_of_itself(&named, options);
         }
     }
 }
@@ -92,6 +115,7 @@ impl<A: PeerAcceptor> PeerAcceptor for IdentifyingAcceptor<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use heartwood_kernel::log::__private::tracing;
     use heartwood_p2p::tls::{PeerKey, PeerKeys, Standing};
     use heartwood_p2p::{Peer, SharedPeer};
 
@@ -203,5 +227,76 @@ mod tests {
             .validate_and_accept(other.clone(), AcceptOptions::default())
             .await;
         assert_eq!(repository.node_id_of(ip(&other)), Some(NodeId([6; 32])));
+    }
+
+    /// The warnings written on this thread while it is the default subscriber.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::field::Visit for Warnings {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0.lock().unwrap().push(format!("{value:?}"));
+            }
+        }
+    }
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut self.clone());
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_seed_with_the_node_s_own_id_is_named_once_in_ten_minutes() {
+        let warnings = Warnings::default();
+        let _guard = tracing::subscriber::set_default(warnings.clone());
+        let take = || std::mem::take(&mut *warnings.0.lock().unwrap());
+        let repository = Arc::new(PeerRepository::new());
+        let keys = Arc::new(PeerKeys::new());
+        let acceptor = IdentifyingAcceptor::new(
+            Arc::new(Storing(Arc::clone(&repository))),
+            Arc::clone(&repository),
+            Arc::clone(&keys) as Arc<dyn VerifiedKeys>,
+        )
+        .with_own_id(NodeId([5; 32]));
+        for (peer, id) in [(address(1), 5), (address(2), 6), (address(3), 5)] {
+            keys.record(peer.ip.parse().unwrap(), key(id));
+        }
+        let seed = AcceptOptions {
+            seed: true,
+            ..AcceptOptions::default()
+        };
+        // Another node, and an address with the own id that is no seed: no line.
+        acceptor.validate_and_accept(address(2), seed).await;
+        for _ in 0..3 {
+            let how = AcceptOptions::default();
+            acceptor.validate_and_accept(address(3), how).await;
+        }
+        assert_eq!(take(), [""; 0]);
+        // The seed, asked each minute.
+        for minute in 0..=20 {
+            acceptor.validate_and_accept(address(1), seed).await;
+            let lines = take();
+            assert_eq!(lines.len(), usize::from(minute % 10 == 0), "{lines:?}");
+            for line in lines {
+                let named = "The seed 203.0.113.1:27668 did not become a peer: ";
+                assert!(line.starts_with(named), "{line}");
+                assert!(line.contains("this node's own node id"), "{line}");
+                assert!(line.contains("node-key.json"), "{line}");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+        assert_eq!(repository.len(), 1);
     }
 }

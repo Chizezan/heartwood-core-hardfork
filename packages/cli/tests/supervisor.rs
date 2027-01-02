@@ -327,6 +327,40 @@ fn five_unstable_runs_in_the_first_seconds_mark_the_role_errored() {
     process::stop(&node.0).unwrap();
 }
 
+/// The start time is taken before the node runs: a node that fails at once has written its error by
+/// the time its start is over, and the doctor reads only what was written since the start. Many
+/// supervisors at once, since the order of the two shows only now and then.
+#[test]
+fn the_start_time_is_never_after_the_nodes_own_first_look_at_the_clock() {
+    let nodes: Vec<Node> = (0..24).map(|n| Node::new(&format!("clock-{n}"))).collect();
+    let instances: Vec<Instance> = nodes.iter().map(|node| node.0.clone()).collect();
+    thread::scope(|scope| {
+        for instance in &instances {
+            scope.spawn(|| process::start(instance, &argv(&["clock"]), &Default::default(), true));
+        }
+    });
+    let mut late = Vec::new();
+    for node in &nodes {
+        wait_for("the supervisor's exit", Duration::from_secs(20), || {
+            !is_locked(&node.0.supervisor_lock_path()).unwrap()
+        });
+        let out = node.out();
+        let mut looks = out
+            .lines()
+            .filter_map(|line| line.strip_prefix("test-child: started at "));
+        let last: i64 = looks
+            .next_back()
+            .expect("a look at the clock")
+            .parse()
+            .unwrap();
+        let started = node.state().started_at_ms.expect("a start time");
+        if started > last {
+            late.push(started - last);
+        }
+    }
+    assert!(late.is_empty(), "started after the node by {late:?} ms");
+}
+
 #[test]
 fn a_stop_sends_sigint_and_the_state_file_follows_every_change() {
     let node = Node::new("stop");
@@ -538,6 +572,45 @@ fn the_node_runs_with_the_callers_environment_and_the_instance_directories() {
         node.0.paths.log.display()
     )));
     process::stop(&node.0).unwrap();
+}
+
+#[test]
+fn the_node_is_told_to_keep_sqlites_temporary_files_with_its_data_unless_the_caller_says_where() {
+    use heartwood_cli::supervisor::SuperviseArgs;
+    let data = |node: &Node| node.0.paths.data.display().to_string();
+    // What the node sees with `set` in the caller's environment, which has neither variable
+    // besides. An empty value is the caller's word too: SQLite then takes the system's folder.
+    let seen = |test: &str, set: &[(&str, &str)]| {
+        let node = Node::new(test);
+        let child = argv(&["env", "SQLITE_TMPDIR", "TMPDIR", "HEARTWOOD_PATH_DATA"]);
+        let mut supervisor = Command::new(CHILD)
+            .args(SuperviseArgs::command_line(&node.0, &child, false))
+            .env_remove("SQLITE_TMPDIR")
+            .env_remove("TMPDIR")
+            .envs(process::path_env(&node.0))
+            .envs(set.iter().copied())
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for("the environment lines", Duration::from_secs(10), || {
+            node.out().contains("HEARTWOOD_PATH_DATA=")
+        });
+        let out = node.out();
+        process::stop(&node.0).unwrap();
+        supervisor.wait().unwrap();
+        let line = out.lines().find_map(|l| l.strip_prefix("SQLITE_TMPDIR="));
+        (line.unwrap().to_owned(), data(&node))
+    };
+    let (folder, data) = seen("sqlite-folder", &[]);
+    assert_eq!(folder, data);
+    for (test, set, wanted) in [
+        ("sqlite-folder-own", ("SQLITE_TMPDIR", "/own"), "/own"),
+        ("sqlite-folder-empty", ("SQLITE_TMPDIR", ""), ""),
+        ("sqlite-folder-tmpdir", ("TMPDIR", "/own"), ""),
+        ("sqlite-folder-tmpdir-empty", ("TMPDIR", ""), ""),
+    ] {
+        assert_eq!(seen(test, &[set]).0, wanted, "{set:?}");
+    }
 }
 
 #[test]

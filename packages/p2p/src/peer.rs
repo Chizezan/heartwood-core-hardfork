@@ -57,6 +57,10 @@ pub struct Verification {
     pub their_height: u32,
     /// The height of the highest block both chains have.
     pub highest_common_height: u32,
+    /// Whether the tip the peer named was checked: it is our block at its height, or, on a fork,
+    /// it is one of the blocks judged or carries the signature of a validator the node knows as
+    /// seated. Not looked at for a peer that is ahead on our chain.
+    pub tip_checked: bool,
 }
 
 impl Verification {
@@ -132,7 +136,8 @@ pub struct Peer {
     /// The result of the last full verification.
     pub verification: Option<Verification>,
     /// The id of the status header the last full verification was made against: the tip the peer
-    /// named in the ping that made it. A later fast ping refreshes `state` and leaves this and
+    /// named in the ping that made it, when the verification checked that tip
+    /// ([`Verification::tip_checked`]). A later fast ping refreshes `state` and leaves this and
     /// `verification` as they were, so `verification` speaks of the peer's current tip only while
     /// this is the id of `state`'s header.
     pub verified_tip: Option<BlockId>,
@@ -140,6 +145,8 @@ pub struct Peer {
     pub fast_verification: Option<FastVerification>,
     /// The last hello refused at this address, until a request to the peer is answered.
     pub hello_refused: Option<HelloRefused>,
+    /// Why the last request to the peer had no answer, in this node's own words, for the operator.
+    pub failure: Option<String>,
     /// The height the peer named in the reply to a block posted to it, bounded by the posted
     /// block's height plus one: a hint the download order may use, which no median counts and no
     /// ping proved.
@@ -168,6 +175,7 @@ impl Peer {
             verified_tip: None,
             fast_verification: None,
             hello_refused: None,
+            failure: None,
             dialled: false,
             height_hint: None,
         }
@@ -355,6 +363,7 @@ mod tests {
             my_height: 10,
             their_height: 12,
             highest_common_height: common,
+            tip_checked: true,
         };
         assert!(!result(10).forked());
         assert!(!result(12).forked());

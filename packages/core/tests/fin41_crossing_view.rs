@@ -44,11 +44,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{LATE, Net, Scratch};
+use heartwood_api::views::{FinalityStatusSource, FinalityTally};
 use heartwood_blockchain::{
     BlockProcessor, IncomingBlock, Node, NodeConfig, NodeHandle, NodeParts, QueueLimits, Verdict,
     restore,
 };
 use heartwood_core::app::announce::Announcements;
+use heartwood_core::app::api_views::{ApiViews, NoPeers, ViewParts};
 use heartwood_core::app::chain::{NodeView, Published};
 use heartwood_core::app::own_latest::{finality_view, finality_view_in_slot};
 use heartwood_core::app::posted_codes::needs_no_local_state;
@@ -213,7 +215,11 @@ struct Relay {
 
 impl Relay {
     fn start(net: &Arc<Net>, name: &str) -> Relay {
-        let scratch = Scratch::new(name);
+        Relay::start_on(net, Scratch::new(name))
+    }
+
+    /// A relay's node on the store of `scratch`, as its last stop left it.
+    fn start_on(net: &Arc<Net>, scratch: Scratch) -> Relay {
         let config = NodeConfig {
             rules: Rules(Arc::clone(net)),
             pinned: net.pinned.clone(),
@@ -239,6 +245,20 @@ impl Relay {
 
     fn height(&self) -> u32 {
         self.handle.status().expect("a status").height
+    }
+
+    /// What the relay's API reads for `/finality/status`, over the node's own published view.
+    fn status(&self) -> FinalityTally {
+        let views = ApiViews::new(ViewParts {
+            committed: self.handle.subscribe(),
+            node: self.handle.clone(),
+            readers: Arc::clone(&self.readers),
+            online: Arc::default(),
+            max_per_request: 40,
+            peers: Arc::new(NoPeers),
+            announce: Arc::new(Announcements::new(self.clock.clone(), 40)),
+        });
+        views.finality_status().expect("a read").expect("a tally")
     }
 
     /// Hand the node `bytes` with the clock in the block's slot, and wait until it judged them.
@@ -557,6 +577,48 @@ async fn the_view_of_a_crossing_slot_carries_the_anchor_and_the_forger_s_block_c
         ),
         (5, 2, true, before + 1)
     );
+}
+
+/// The figures of `/finality/status` name the height the tally is anchored at: the genesis block
+/// until a block applies a record, the record's anchor from that block on, after further blocks and
+/// after a restart on the same store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_finality_status_names_the_record_s_anchor_from_the_crossing_block_on() {
+    let (net, blocks, anchor) = released(Anchor::TipPrevoted);
+    assert!(anchor > 1);
+    let relay = Relay::start(&net, "fin41-crossing-status");
+    let mut chain = Lifted::new(&net);
+    for (index, bytes) in blocks.iter().enumerate() {
+        relay.hand(index as u32 + 1, bytes).await;
+        chain.apply(bytes.clone()).expect("a block of the chain");
+    }
+    let before = relay.status();
+    assert_eq!((before.tip.height, before.anchor), (relay.height(), 1));
+
+    // The crossing block, then blocks that extend the finalized height past the anchor.
+    for slot in LAST_OF_ROUND_FOUR + 1..=LAST_OF_ROUND_FOUR + 8 {
+        let bytes = chain.accept(slot, &[]);
+        relay.hand(slot, &bytes).await;
+        assert_eq!(relay.height(), chain.state.height());
+        assert_eq!(relay.status().anchor, anchor, "slot {slot}");
+    }
+    let after = relay.status();
+    assert!(after.finalized_height > anchor);
+
+    let Relay {
+        node,
+        handle,
+        readers,
+        scratch,
+        ..
+    } = relay;
+    drop((handle, readers));
+    node.stop().expect("a clean stop");
+    let again = Relay::start_on(&net, scratch);
+    assert_eq!(again.status(), after);
+    let Relay { node, readers, .. } = again;
+    drop(readers);
+    node.stop().expect("a clean stop");
 }
 
 /// A record that anchors below the prevoted height a validator last signed: the relay's services

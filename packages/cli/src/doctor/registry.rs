@@ -190,11 +190,12 @@ const ONBOARDING: &[DoctorProfile] = &[DoctorProfile::Onboarding];
 
 /// Every check, in the report's order.
 #[rustfmt::skip]
-pub static ENTRIES: [CheckEntry; 49] = [
+pub static ENTRIES: [CheckEntry; 50] = [
     // Processes.
     CheckEntry { id: "process.roles", area: Area::Process, subjects: &[RELAY, FORGER, Subject::Indexer], sources: &[S::Process, S::Files], statuses: &[P, W, F, U], profiles: DEFAULT, run: checks::process::roles },
     CheckEntry { id: "process.core-role", area: Area::Process, subjects: &[HOST], sources: &[S::Process], statuses: &[K], profiles: DEFAULT, run: checks::process::core_role },
     CheckEntry { id: "relay.start-errors", area: Area::Process, subjects: &[RELAY], sources: &[S::ErrorCapture, S::RelayLog, S::Process], statuses: &[P, F, U, K], profiles: DEFAULT, run: checks::process::relay_start_errors },
+    CheckEntry { id: "relay.pool-busy", area: Area::Process, subjects: &[RELAY], sources: &[S::RelayLog], statuses: &[P, W, U, K], profiles: DEFAULT, run: checks::process::relay_pool_busy },
     // Peers and sync.
     CheckEntry { id: "peers.count", area: Area::Peers, subjects: &[RELAY], sources: &[S::Api, S::Config], statuses: &[P, W, F, U, K], profiles: DEFAULT, run: checks::peers::count },
     CheckEntry { id: "peers.height", area: Area::Peers, subjects: &[RELAY], sources: &[S::Api, S::RelayLog], statuses: &[P, W, F, U, K], profiles: DEFAULT, run: checks::peers::height },
@@ -210,7 +211,7 @@ pub static ENTRIES: [CheckEntry; 49] = [
     CheckEntry { id: "forger.link", area: Area::Forger, subjects: &[FORGER], sources: &[S::Sockets, S::Config], statuses: &[P, W, F, U, K], profiles: DEFAULT, run: checks::forger::link },
     CheckEntry { id: "forger.link-history", area: Area::Forger, subjects: &[FORGER], sources: &[S::ForgerLog, S::Sockets], statuses: &[P, W, F, U, K], profiles: DEFAULT, run: checks::forger::link_history },
     CheckEntry { id: "forger.one-key-one-forger", area: Area::Forger, subjects: &[FORGER], sources: &[S::ForgerLog, S::Config], statuses: &[U, K], profiles: DEFAULT, run: checks::forger::one_key_one_forger },
-    CheckEntry { id: "forger.signing-record", area: Area::Forger, subjects: &[FORGER], sources: &[S::SigningRecord, S::Files, S::ForgerLog], statuses: &[P, W, F, U, K], profiles: DEFAULT, run: checks::forger::signing_record },
+    CheckEntry { id: "forger.signing-record", area: Area::Forger, subjects: &[FORGER], sources: &[S::SigningRecord, S::Files, S::ForgerLog, S::Api], statuses: &[P, W, F, U, K], profiles: DEFAULT, run: checks::forger::signing_record },
     CheckEntry { id: "forger.start-errors", area: Area::Forger, subjects: &[FORGER], sources: &[S::ErrorCapture, S::ForgerLog, S::Process], statuses: &[P, F, U, K], profiles: DEFAULT, run: checks::forger::start_errors },
     // Attestation and quorum.
     CheckEntry { id: "quorum.forging-allowed", area: Area::Quorum, subjects: &[FORGER], sources: &[S::ForgerLog, S::Config, S::Process], statuses: &[P, W, F, U, K], profiles: DEFAULT, run: checks::quorum::forging_allowed },
@@ -237,7 +238,7 @@ pub static ENTRIES: [CheckEntry; 49] = [
     CheckEntry { id: "config.load", area: Area::Config, subjects: &[RELAY, FORGER, Subject::Indexer], sources: &[S::Config], statuses: &[P, W, F, U, K], profiles: DEFAULT, run: checks::config::load },
     CheckEntry { id: "config.log-level", area: Area::Config, subjects: &[RELAY, FORGER], sources: &[S::Config], statuses: &[P, W, U, K], profiles: DEFAULT, run: checks::config::log_level },
     CheckEntry { id: "config.run-dir", area: Area::Config, subjects: &[HOST], sources: &[S::Files, S::Proc], statuses: &[P, W, F, U], profiles: DEFAULT, run: checks::config::run_dir },
-    CheckEntry { id: "keys.file", area: Area::Config, subjects: &[FORGER], sources: &[S::KeyFiles, S::Proc], statuses: &[P, W, F, U, K], profiles: DEFAULT, run: checks::config::keys_file },
+    CheckEntry { id: "keys.file", area: Area::Config, subjects: &[RELAY, FORGER, Subject::Indexer, HOST], sources: &[S::KeyFiles, S::Proc], statuses: &[P, W, F, U, K], profiles: DEFAULT, run: checks::config::keys_file },
     CheckEntry { id: "keys.dir", area: Area::Config, subjects: &[HOST], sources: &[S::Files, S::Proc], statuses: &[P, F, U], profiles: DEFAULT, run: checks::config::keys_dir },
     CheckEntry { id: "keys.stray", area: Area::Config, subjects: &[RELAY], sources: &[S::KeyFiles, S::Process, S::Files], statuses: &[P, W, U, K], profiles: DEFAULT, run: checks::config::keys_stray },
     // Versions.

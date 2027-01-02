@@ -16,7 +16,8 @@
 //! manager restarts it, stops it with SIGINT and gives it 30 s. It names the five directories of
 //! the instance as `service install` resolved them (`HEARTWOOD_PATH_*`), so the node under the unit
 //! and the commands run where `service install` ran use one data directory, one lock and one
-//! signing record, whatever the manager's own environment holds. A system unit runs as the
+//! signing record, whatever the manager's own environment holds. It also sets the variables of
+//! `start_vars`, such as the folder of SQLite's temporary files. A system unit runs as the
 //! account that ran `service install` (`User=`), whose directories those are. With
 //! `--passphrase-file`, the unit's command carries it, for a node whose key files are sealed: the
 //! path must be absolute (the unit runs in another directory), and it is quoted as systemd reads
@@ -30,15 +31,21 @@
 //! `service uninstall` keeps a unit that is enabled (its link in the target's `.wants` directory
 //! of the manager's unit directory, or of `--out`'s) or whose node runs (its lock held and its
 //! start's record naming the unit), and says to disable it first: `systemctl disable` fails on a
-//! unit whose file is gone, which would leave the node running and the unit enabled.
+//! unit whose file is gone, which would leave the node running and the unit enabled. A copy in
+//! `--out` that the manager does not use, as it has a file of its own, is kept too, but the command
+//! to remove only that copy is said instead: nothing has to be disabled for it.
 
 use std::fs;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use nix::fcntl::OFlag;
 use thiserror::Error;
 
 use crate::config::{ConfigError, io, write_atomic};
 use crate::errors::ProcessError;
+use crate::instance::instance_options;
 use crate::seams::{Instance, Role};
 use crate::supervisor::manager::{ManagerRecord, SCOPE_VARIABLE, UNIT_VARIABLE};
 use crate::supervisor::signals::is_locked;
@@ -88,6 +95,8 @@ pub struct Installed {
     pub path: PathBuf,
     /// The unit's name.
     pub unit: String,
+    /// The copy of the unit that was there with other lines.
+    pub kept: Option<PathBuf>,
 }
 
 /// A service command failed.
@@ -107,8 +116,12 @@ pub enum ServiceError {
         /// Why it is refused.
         why: String,
     },
-    /// The first-signature assertion is only available for a forger.
-    #[error("--never-signed requires --role forger and valid validator addresses")]
+    /// The first-signature assertion is only available for a role that runs a forger. Whether a core
+    /// does is in its `app.json`, which the caller reads.
+    #[error(
+        "--never-signed requires --role forger, or --role core with a forger in its app.json, and \
+         valid validator addresses"
+    )]
     NeverSigned,
     /// `service uninstall` of a unit that is enabled or whose node runs: the file is kept.
     #[error(
@@ -123,11 +136,35 @@ pub enum ServiceError {
         /// The commands to run, one per line.
         steps: String,
     },
+    /// `service uninstall` of a copy that the manager does not use, of a unit that is enabled or
+    /// whose node runs: the file is kept, and the unit in use needs no stop for it to go.
+    #[error(
+        "{unit} is {why} and runs from {}, so nothing was removed: {} is a copy the service \
+         manager does not use; to remove only that copy, run:\nrm {}",
+        used.display(), copy.display(), shell_word(copy)
+    )]
+    Copy {
+        /// The unit's name.
+        unit: String,
+        /// What it is: enabled (and where) or running.
+        why: String,
+        /// The file the manager uses.
+        used: PathBuf,
+        /// The copy.
+        copy: PathBuf,
+    },
 }
 
 /// The unit's name for `role` of `instance`: `<token>-<network>-<role>.service`.
 fn unit_name(instance: &Instance, role: Role) -> String {
     format!("{}-{}-{role}.service", instance.token, instance.network)
+}
+
+/// The words that name `unit` at the end of a `systemctl` command: a unit that begins with a dash,
+/// its token's, comes after the `--` that ends the options.
+pub(crate) fn unit_words(unit: &str) -> Vec<String> {
+    let end = unit.starts_with('-').then(|| "--".to_owned());
+    end.into_iter().chain([unit.to_owned()]).collect()
 }
 
 /// The unit file of `instance`'s role, when one is installed in the user manager's unit directory
@@ -199,6 +236,23 @@ fn host_version() -> Option<u32> {
             .ok()
     };
     names.filter_map(version).max()
+}
+
+/// How a manager whose systemd has `version` starts a node again: the starts it may make within
+/// `StartLimitIntervalSec=`, and the lines of the pause before each. From 254 on the pause grows as
+/// the supervisor's does (1 s, 2 s, 4 s, up to 60 s). An older one ignores the two lines for that,
+/// with a warning, and its pause would stay at 1 s: it gets a pause of 5 s, as does a systemd that
+/// is not known. Either way a node that ends within a second or two of each start is given up after
+/// a quarter of an hour or more, as by the supervisor, and one that runs for longer each time is
+/// not: the interval has room for the longest pauses and runs of 2 s to 3 s.
+fn restarts(version: Option<u32>) -> (u32, &'static str) {
+    match version.is_some_and(|v| v >= 254) {
+        true => (
+            20,
+            "RestartSec=1s\nRestartSteps=6\nRestartMaxDelaySec=60s\n",
+        ),
+        false => (180, "RestartSec=5s\n"),
+    }
 }
 
 /// A word of an `ExecStart=` line: quoted where systemd would otherwise split it, and with the
@@ -332,6 +386,13 @@ fn render_with(
     if !binary.is_absolute() || text.chars().any(char::is_control) {
         return Err(io(binary, "not an absolute UTF-8 path without control codes").into());
     }
+    // systemd undoes no `$$` in a program's path, only in the words behind it, and refuses a unit
+    // whose program has a quote or a backslash in its path, escaped or not.
+    if text.contains(['$', '"', '\'', '\\']) {
+        let why = "a unit cannot run a program with a `$`, a quote or a backslash in its path: \
+                   put it into a folder without them, such as /usr/local/bin";
+        return Err(io(binary, why).into());
+    }
     let clean = |text: &str| text.chars().filter(|c| !c.is_control()).collect::<String>();
     let (token, network) = (clean(&instance.token), clean(&instance.network));
     let user = manager == Manager::SystemdUser;
@@ -342,7 +403,7 @@ fn render_with(
     }
     if let Some(addresses) = options.never_signed {
         use heartwood_primitives::address::{Address, Hrp};
-        if role != Role::Forger
+        if !matches!(role, Role::Forger | Role::Core)
             || addresses.iter().any(|text| {
                 [Hrp::Ice, Hrp::Tice]
                     .into_iter()
@@ -357,10 +418,11 @@ fn render_with(
             exec.push_str(&word(&addresses.join(",")));
         }
     }
+    let (starts, pause) = restarts(version);
     let mut unit = format!(
         "[Unit]\nDescription=Heartwood {role} of {token} on {network}\n\
-         StartLimitIntervalSec=10\nStartLimitBurst=5\n{}\n[Service]\nType=exec\n\
-         ExecStart={}\nRestart=always\nKillSignal=SIGINT\nTimeoutStopSec=30\nUMask=0077\n\
+         StartLimitIntervalSec=1260\nStartLimitBurst={starts}\n{}\n[Service]\nType=exec\n\
+         ExecStart={}\nRestart=always\n{pause}KillSignal=SIGINT\nTimeoutStopSec=30\nUMask=0077\n\
          NoNewPrivileges=yes\nLimitNOFILE={}\nEnvironment=HEARTWOOD_SERVICE_MANAGER=systemd\n\
          Environment={UNIT_VARIABLE}=%n\nEnvironment={SCOPE_VARIABLE}={}\n",
         if user {
@@ -374,6 +436,11 @@ fn render_with(
     );
     for (name, dir) in crate::instance::path_vars(&instance.paths) {
         unit += &environment(name, dir)?;
+    }
+    // Whatever this command's own environment holds, which is not the unit's: an operator's own
+    // value goes into a drop-in, whose line for the same name wins.
+    for (name, value, _) in crate::instance::start_vars(&instance.paths) {
+        unit += &environment(name, value)?;
     }
     if !user {
         // A name of letters, digits and `._-` only, or the account's uid: nothing to quote.
@@ -443,8 +510,58 @@ fn write_unit(
     let unit = unit_name(instance, role);
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
     let path = dir.join(&unit);
+    let kept = keep_edited(&path, text.as_bytes())?;
     write_atomic(&path, text.as_bytes(), 0o644)?;
-    Ok(Installed { path, unit })
+    Ok(Installed { path, unit, kept })
+}
+
+/// Keep the unit at `path` when it holds other bytes than `text`, which replaces it: a copy beside
+/// it, `<unit>.old`, or `<unit>.old.1` and so on where that name is taken, so that no older copy is
+/// written over and no link followed. The copy is its owner's alone, and read-only when the unit
+/// is, as a unit may name credentials. A link in the unit's place is left for the write to refuse,
+/// and a unit that cannot be read or copied is not replaced.
+fn keep_edited(path: &Path, text: &[u8]) -> Result<Option<PathBuf>, ServiceError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(io(path, e).into()),
+        _ => return Ok(None),
+    }
+    let (mut old, mut mode) = (Vec::new(), 0);
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlag::O_NOFOLLOW.bits())
+        .open(path)
+        .and_then(|mut file| {
+            mode = file.metadata()?.permissions().mode() & 0o600;
+            file.read_to_end(&mut old)
+        })
+        .map_err(|e| io(path, e))?;
+    if old == text {
+        return Ok(None);
+    }
+    let mut create = fs::OpenOptions::new();
+    create.write(true).create_new(true).mode(mode);
+    let mut taken = 0_u32;
+    loop {
+        let mut copy = path.as_os_str().to_owned();
+        copy.push(".old");
+        if taken > 0 {
+            copy.push(format!(".{taken}"));
+        }
+        let copy = PathBuf::from(copy);
+        match create.open(&copy) {
+            Ok(mut file) => {
+                let written = file.write_all(&old).and_then(|()| file.sync_all());
+                written.map_err(|e| {
+                    let _ = fs::remove_file(&copy);
+                    io(&copy, e)
+                })?;
+                return Ok(Some(copy));
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => taken = taken.saturating_add(1),
+            Err(e) => return Err(io(&copy, e).into()),
+        }
+    }
 }
 
 /// The runtime unit directory of `manager`, where `systemctl enable --runtime` links a unit:
@@ -484,6 +601,21 @@ fn in_use(
     Ok(record
         .filter(|record| record.unit == unit)
         .map(|_| "running under the service manager".to_owned()))
+}
+
+/// The file `manager` uses for `unit` when the one in `dir` is only a copy: the manager's own
+/// directory is another one and holds a file of its own (a link there may lead into `dir`), and
+/// `dir` has no enable link of the unit. `None` for all else.
+fn used_instead(manager: Manager, unit: &str, dir: &Path) -> Result<Option<PathBuf>, ServiceError> {
+    let own = unit_dir(manager, None)?;
+    let used = own.join(unit);
+    let link = dir.join(format!("{}.wants", target(manager))).join(unit);
+    let other = match (fs::canonicalize(&own), fs::canonicalize(dir)) {
+        (Ok(own), Ok(dir)) => own != dir,
+        _ => false,
+    };
+    let regular = fs::symlink_metadata(&used).is_ok_and(|meta| meta.is_file());
+    Ok((other && regular && fs::symlink_metadata(link).is_err()).then_some(used))
 }
 
 /// Remove the unit of `role` of `instance` from `dir`, or the manager's own unit directory.
@@ -554,7 +686,10 @@ pub fn install_text_with(
     } else {
         "systemctl"
     };
-    let steps = format!("{ctl} daemon-reload\n{ctl} enable --now {unit}");
+    let steps = format!(
+        "{ctl} daemon-reload\n{ctl} enable --now {}",
+        unit_words(&unit).join(" ")
+    );
     if !user && dir.is_none() {
         let text = match relay_after(instance, role, Path::new(SYSTEM_DIR)) {
             Some(relay) => ordered_after(&text, &relay),
@@ -565,9 +700,16 @@ pub fn install_text_with(
             "{text}\n# Save this as {SYSTEM_DIR}/{unit}, then run:\n# {steps}\n"
         ));
     }
-    let path = write_unit(instance, role, manager, &text, dir)?.path;
+    let Installed { path, kept, .. } = write_unit(instance, role, manager, &text, dir)?;
+    let kept = kept.map_or_else(String::new, |kept| {
+        format!(
+            "The unit that was there had other lines and is kept as {}: put any changes of your \
+             own into the new unit again, or into a drop-in, before you reload the manager\n",
+            kept.display()
+        )
+    });
     Ok(format!(
-        "Wrote {}\nTo enable it from the manager's unit directory, run:\n{steps}\n",
+        "Wrote {}\n{kept}To enable it from the manager's unit directory, run:\n{steps}\n",
         path.display()
     ))
 }
@@ -575,7 +717,8 @@ pub fn install_text_with(
 /// What `service uninstall` prints: the unit removed and the reload that follows; for a system
 /// unit with no `dir`, the steps alone, in their order, as nothing was written to `/etc`. A unit
 /// that is enabled or whose node runs is kept ([`ServiceError::InUse`]), with the steps that
-/// disable it first. With `dir`, a copy placed in the manager's unit directory is named, as it
+/// disable it first, or, when the one in `dir` is a copy the manager does not use, with the command
+/// that removes only that ([`ServiceError::Copy`]). With `dir`, a copy placed in the manager's unit directory is named, as it
 /// stays.
 pub fn uninstall_text(
     instance: &Instance,
@@ -590,7 +733,7 @@ pub fn uninstall_text(
         "systemctl"
     };
     let (disable, reload) = (
-        format!("{ctl} disable --now {unit}"),
+        format!("{ctl} disable --now {}", unit_words(&unit).join(" ")),
         format!("{ctl} daemon-reload"),
     );
     if !user && dir.is_none() {
@@ -599,13 +742,23 @@ pub fn uninstall_text(
         ));
     }
     if let Some(why) = in_use(instance, role, manager, dir)? {
+        if let Some(dir) = dir
+            && let Some(used) = used_instead(manager, &unit, dir)?
+        {
+            let copy = dir.join(&unit);
+            return Err(ServiceError::Copy {
+                unit,
+                why,
+                used,
+                copy,
+            });
+        }
         let options = [("--system", !user), ("--out", dir.is_some())];
         let flags = options.iter().filter(|(_, on)| *on).map(|(flag, _)| *flag);
         let flags: String = flags.map(|flag| format!(" {flag}")).collect();
         let again = format!(
-            "heartwood service uninstall --role {role} --token {} --network {}{flags}{}",
-            instance.token,
-            instance.network,
+            "heartwood service uninstall --role {role}{}{flags}{}",
+            instance_options(&instance.token, &instance.network),
             dir.map_or_else(String::new, |dir| format!(" {}", shell_word(dir))),
         );
         let steps = format!("{disable}\n{again}\n{reload}");

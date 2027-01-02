@@ -294,7 +294,7 @@ pub fn relay_pids(status: &Value) -> Vec<(u32, u32)> {
     out
 }
 
-/// The transactions each block accepted, from the lines `soak-mix` printed
+/// The transactions the pool took of each batch, from the lines `soak-mix` printed
 /// (`soak<TAB>tip N<TAB>slot S<TAB>posted P<TAB>accepted A ...`), in order.
 pub fn soak_accepted(output: &str) -> Vec<u32> {
     output
@@ -306,6 +306,18 @@ pub fn soak_accepted(output: &str) -> Vec<u32> {
                 .and_then(|n| n.parse().ok())
         })
         .collect()
+}
+
+/// The transactions of each block of `chain` from height 2 to `end`, and the operations they are.
+pub fn soak_blocks(chain: &super::checks::ChainView, end: u32) -> (Vec<u32>, BTreeSet<String>) {
+    let blocks = chain
+        .blocks
+        .values()
+        .filter(|b| (2..=end).contains(&b.height));
+    (
+        blocks.clone().map(|b| b.types.len() as u32).collect(),
+        blocks.flat_map(|b| b.types.iter().cloned()).collect(),
+    )
 }
 
 /// The memory series of `memory-sampler`'s file (`height TAB name TAB pid TAB rss TAB store`),
@@ -419,6 +431,8 @@ pub struct StageDriver {
     sampler_file: PathBuf,
     in_hook: bool,
     tips_before: Option<bool>,
+    /// The finalized height node 1 gave just after the activation (AC-UPG).
+    finalized_at_activation: Option<u32>,
     /// The recipe turns a time-lock or hash-lock switch on: `ac2-escrow` is due at the activation.
     escrow_expected: bool,
 }
@@ -806,9 +820,28 @@ impl StageDriver {
             }
             // Read at the end of the run by the judge: the upgraded node's logs name the two
             // migrations, and its chain is the others' to the last block.
-            "activation-rows" | "refusals" => Ok(()),
+            "refusals" => Ok(()),
+            // The rows are read at the end too; the finalized height that must have risen by then
+            // is read here.
+            "activation-rows" => {
+                self.finalized_at_activation = Some(self.finalized()?);
+                Ok(())
+            }
             other => Err(format!("the upgrade has no driver step {other:?}")),
         }
+    }
+
+    /// The finalized height of node 1.
+    fn finalized(&self) -> Res<u32> {
+        let mut index = TxIndex::default();
+        ApiReads::new(
+            &self.ac.live.api,
+            self.ac.network(),
+            vec![1],
+            self.ac.live.root.clone(),
+            &mut index,
+        )
+        .finalized_height(1)
     }
 
     /// The text each finality-release follower's relay logged.
@@ -1388,6 +1421,7 @@ pub fn execute(
         sampler_file: cfg.out.join("memory-sampler.tsv"),
         in_hook: false,
         tips_before: None,
+        finalized_at_activation: None,
         escrow_expected: recipe
             .init
             .iter()
@@ -1633,6 +1667,7 @@ fn judge_upg(driver: &mut StageDriver, collected: &super::driver::Collected) -> 
         use super::ac_checks::AcReads;
         reads.stall(1).ok()
     };
+    let finalized = driver.finalized().ok();
     let facts = ac_upg::UpgradeFacts {
         tips_equal_before: driver.tips_before.unwrap_or(false),
         fin_forger_forged_before: produced_before,
@@ -1653,7 +1688,12 @@ fn judge_upg(driver: &mut StageDriver, collected: &super::driver::Collected) -> 
         follower_refusals: driver.follower_logs(),
         forger_refusal: driver.forger_refusal(),
         ac_nodes_forked: forked,
-        finality_advanced_after: reads.is_some_and(|(_, level)| level == "none"),
+        // The stall rule's level alone says little: it changes only after rounds without progress.
+        finality_advanced_after: reads.is_some_and(|(_, level)| level == "none")
+            && driver
+                .finalized_at_activation
+                .zip(finalized)
+                .is_some_and(|(at_activation, at_end)| at_end > at_activation),
         seats_forging_after: u32::try_from(producers_after.len()).unwrap_or(0),
     };
     ac_upg::judge(&facts)
@@ -1696,8 +1736,16 @@ fn judge_soak(driver: &mut StageDriver, collected: &super::driver::Collected) ->
         .and_then(|l| l.split('\t').find_map(|f| f.strip_prefix("open ")))
         .and_then(|f| f.split_whitespace().next().and_then(|n| n.parse().ok()))
         .unwrap_or(0);
+    // Every node's chain is the same up to `low`, or the run fails as forked.
+    let (tx_per_block, operations) = collected
+        .chains
+        .first()
+        .map(|chain| soak_blocks(chain, low))
+        .unwrap_or_default();
     let facts = ac_soak::SoakFacts {
-        tx_per_block: soak_accepted(&output),
+        tx_per_block,
+        operations,
+        taken_per_batch: soak_accepted(&output),
         forked,
         invariant_stop,
         // Every restarted process is on the others' chain at the end and attested again.
@@ -1967,6 +2015,247 @@ mod tests {
         assert_eq!(relay_pids(&status), vec![(1, 11), (2, 21)]);
         let out = "soak\ttip 5\tslot 9\tposted 24\taccepted 22\trefused 2\topen 3 locks 1 hash locks\tvotes off\nrefused\tx\ny\nsoak\ttip 6\tslot 10\tposted 24\taccepted 24\trefused 0\topen 4 locks 1 hash locks\tvotes on\nsoak-summary\tblocks 2";
         assert_eq!(soak_accepted(out), vec![22, 24]);
+    }
+
+    /// A stage driver over one node whose API is `api`, with its run directory in `out`.
+    fn stage_driver(run: StageRun, out: &Path, api: Http) -> StageDriver {
+        let manifest = crate::live_id::driver::Manifest::parse(
+            r#"{"addressPrefix":"127.0.0","epoch":"2026-11-01T10:00:00Z","genesisHash":"ab","nodes":[
+                {"node":1,"address":"127.0.0.11","validators":["va"],"nodeId":"n1"}]}"#,
+        )
+        .unwrap();
+        let cfg = Config {
+            run: proxy(run),
+            heartwood: "/nonexistent/heartwood".into(),
+            txgen: "/nonexistent/txgen".into(),
+            out: out.to_owned(),
+            malicious: None,
+            build: false,
+            recipes: PathBuf::new(),
+            scenarios: PathBuf::new(),
+        };
+        let network = cfg.root().join("genesis").join("crypto");
+        fs::create_dir_all(&network).unwrap();
+        fs::write(network.join("network.json"), r#"{"name":"devnet"}"#).unwrap();
+        StageDriver {
+            ac: AcLive::new(cfg, Process, api, SystemClock, manifest, &[]).unwrap(),
+            run,
+            ctx: StageCtx::default(),
+            findings: Vec::new(),
+            claims: Vec::new(),
+            watches: Vec::new(),
+            attested: Vec::new(),
+            restarts: BTreeMap::new(),
+            background: Vec::new(),
+            soak_log: out.join("soak-mix.log"),
+            sampler_file: out.join("memory-sampler.tsv"),
+            in_hook: false,
+            tips_before: None,
+            finalized_at_activation: None,
+            escrow_expected: false,
+        }
+    }
+
+    fn found(findings: Vec<Finding>, name: &str) -> Finding {
+        findings.into_iter().find(|f| f.name == name).unwrap()
+    }
+
+    /// The operations of a block that holds one batch of the soak's mix.
+    const BATCH: [&str; 24] = [
+        "TRANSFER",
+        "TIME_LOCK_TRANSFER",
+        "TRANSFER",
+        "BURN",
+        "HTLC_LOCK",
+        "TIME_LOCK_CLAIM",
+        "TRANSFER",
+        "SWAP",
+        "TRANSFER",
+        "VOTE",
+        "HTLC_CLAIM",
+        "TRANSFER",
+        "TIME_LOCK_TRANSFER",
+        "BURN",
+        "BURN",
+        "TIME_LOCK_CLAIM",
+        "TRANSFER",
+        "HTLC_LOCK",
+        "TRANSFER",
+        "ASSET_METADATA_UPDATE",
+        "SWAP",
+        "HTLC_CLAIM",
+        "TRANSFER",
+        "TIME_LOCK_CLAIM",
+    ];
+
+    /// The rate finding of a soak of 265 blocks: `types` gives the operations of each height, and
+    /// `taken` what the pool took of each batch, as the generator printed it.
+    fn soak_rate(types: impl Fn(u32) -> Vec<&'static str>, taken: &[u32]) -> Finding {
+        let dir = crate::scratch::ScratchDir::new("soak-rate").unwrap();
+        let nobody = Http {
+            nodes: BTreeMap::new(),
+            timeout: Duration::from_secs(1),
+        };
+        let mut driver = stage_driver(StageRun::Soak, dir.path(), nobody);
+        let printed: String = (5..)
+            .zip(taken)
+            .map(|(tip, n)| format!("soak\ttip {tip}\tslot {tip}\tposted 24\taccepted {n}\n"))
+            .collect();
+        fs::write(&driver.soak_log, printed).unwrap();
+        let blocks = (1..=265)
+            .map(|height| {
+                let block = api::BlockRecord {
+                    height,
+                    id: format!("b{height}"),
+                    parent: format!("b{}", height - 1),
+                    timestamp: u64::from(height - 1) * 8,
+                    producer: "p".to_owned(),
+                    round: rules::round_of(height, SEATS),
+                    reward: 0,
+                    total_fee: 0,
+                    burned_fees: 0,
+                    forger_payout: 0,
+                    economics_hash: String::new(),
+                    types: types(height).into_iter().map(str::to_owned).collect(),
+                    burned_by_burns: 0,
+                };
+                (height, block)
+            })
+            .collect();
+        let collected = crate::live_id::driver::Collected {
+            chains: vec![crate::live_id::checks::ChainView { node: 1, blocks }],
+            missing: Vec::new(),
+        };
+        found(judge_soak(&mut driver, &collected), "soak-rate")
+    }
+
+    #[test]
+    fn a_soak_whose_blocks_are_empty_has_no_rate_whatever_the_pool_took() {
+        let rate = soak_rate(|_| Vec::new(), &[24; 260]);
+        assert!(!rate.ok, "{}", rate.detail);
+        // The genesis block's operations are none of the mix.
+        let genesis = |h: u32| vec!["TRANSFER"; if h == 1 { 10_000 } else { 0 }];
+        let rate = soak_rate(genesis, &[24; 260]);
+        assert!(!rate.ok, "{}", rate.detail);
+    }
+
+    #[test]
+    fn a_soak_whose_generator_stopped_after_a_batch_has_no_rate() {
+        let one = |h: u32| if h == 6 { BATCH.to_vec() } else { Vec::new() };
+        let rate = soak_rate(one, &[24]);
+        assert!(!rate.ok, "{}", rate.detail);
+    }
+
+    #[test]
+    fn a_soak_in_whose_blocks_an_operation_of_the_mix_is_missing_fails_and_names_it() {
+        for missing in [
+            "TRANSFER",
+            "BURN",
+            "VOTE",
+            "ASSET_METADATA_UPDATE",
+            "TIME_LOCK_TRANSFER",
+            "TIME_LOCK_CLAIM",
+            "HTLC_LOCK",
+            "HTLC_CLAIM",
+            "SWAP",
+        ] {
+            let other = if missing == "BURN" { "VOTE" } else { "BURN" };
+            let without = BATCH.map(|t| if t == missing { other } else { t });
+            let rate = soak_rate(|_| without.to_vec(), &[24; 260]);
+            assert!(!rate.ok, "{missing}: {}", rate.detail);
+            assert!(
+                rate.detail.contains(&format!("in no block: {missing}")),
+                "{}",
+                rate.detail
+            );
+        }
+    }
+
+    #[test]
+    fn a_soak_holds_its_rate_with_full_blocks_and_a_pool_that_took_the_batches() {
+        let rate = soak_rate(|_| BATCH.to_vec(), &[24; 260]);
+        assert!(rate.ok, "{}", rate.detail);
+        // What the pool took below the rate fails the run as before, whatever the blocks hold.
+        let rate = soak_rate(|_| BATCH.to_vec(), &[19; 260]);
+        assert!(!rate.ok, "{}", rate.detail);
+    }
+
+    /// A node on loopback whose API gives `finalized` as its finalized height and `level` as the
+    /// level of its stall rule.
+    fn finality_node(
+        finalized: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        level: &'static str,
+    ) -> Http {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in socket.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let (mut route, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    if let Some(rest) = line.strip_prefix("POST /api") {
+                        route = rest.split(' ').next().unwrap().to_owned();
+                    } else if let Some(n) = line.strip_prefix("Content-Length: ") {
+                        length = n.trim().parse().unwrap();
+                    } else if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                stream.read_exact(&mut vec![0; length]).unwrap();
+                let height = finalized.load(std::sync::atomic::Ordering::SeqCst);
+                let body = match route.as_str() {
+                    "/network/status" => json!({
+                        "current_block_identifier": { "index": 106, "hash": "aa" },
+                        "metadata": { "round": 2, "seats": 53, "finalized_height": height } }),
+                    "/finality/stall" => json!({ "enforced": true, "level": level }),
+                    _ => json!({ "validators": [], "total_count": 0 }),
+                }
+                .to_string();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}", body.len());
+                write!(stream.get_mut(), "{head}\r\n\r\n{body}").unwrap();
+            }
+        });
+        Http {
+            nodes: BTreeMap::from([(1, addr)]),
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// The finality finding of an upgrade whose finalized height is `before` at the step after the
+    /// activation (`None`: the step did not run) and `after` at the end.
+    fn upgrade_finality(before: Option<u32>, after: u32, level: &'static str) -> Finding {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let dir = crate::scratch::ScratchDir::new("upg-finality").unwrap();
+        let height = std::sync::Arc::new(AtomicU32::new(before.unwrap_or(after)));
+        let api = finality_node(std::sync::Arc::clone(&height), level);
+        let mut driver = stage_driver(StageRun::Upg, dir.path(), api);
+        if before.is_some() {
+            let moment = Moment {
+                effective: Some(54),
+                tip: 55,
+                slot: None,
+            };
+            driver.upg_step("activation-rows", &moment).unwrap();
+        }
+        height.store(after, Ordering::SeqCst);
+        found(judge_upg(&mut driver, &Default::default()), "upg-finality")
+    }
+
+    #[test]
+    fn finality_that_stands_still_after_the_activation_did_not_move() {
+        assert!(!upgrade_finality(Some(1), 1, "ok").ok);
+        assert!(!upgrade_finality(Some(6), 5, "ok").ok);
+    }
+
+    #[test]
+    fn finality_is_judged_from_the_height_read_at_the_activation() {
+        assert!(upgrade_finality(Some(1), 2, "ok").ok);
+        assert!(!upgrade_finality(None, 6, "ok").ok, "never read");
+        // The level of the stall rule fails the run as before.
+        assert!(!upgrade_finality(Some(1), 2, "paused").ok);
     }
 
     #[test]

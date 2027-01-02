@@ -309,6 +309,58 @@ async fn the_pool_of_a_peer_is_fetched_and_the_node_posts_its_own() {
     assert_eq!(bench.violations(&peer), 0);
 }
 
+/// A peer whose pool has more work than it takes keeps the connection of the node that asks for its
+/// transactions: the block posted after it arrives on the socket of the block posted before it.
+#[tokio::test(start_paused = true)]
+async fn a_peer_with_a_busy_pool_keeps_the_socket_of_a_request() {
+    let blocks = chain(12, 0);
+    let node = Arc::new(ServedNode::new(chain(9, 0)));
+    let bench = bench(chain(9, 0), servers(&[(1, &node, vec![])]).await);
+    let peer = bench.known(1);
+    bench.client.post_block(&peer, &blocks[9]).await;
+    node.reorg(chain(10, 0));
+    node.pool_is_busy(true);
+    let got = bench.client.get_unconfirmed_transactions(&peer, &[]).await;
+    assert!(got.is_empty());
+    assert_eq!(node.collations(), [false], "the request reached the pool");
+    bench.client.post_block(&peer, &blocks[10]).await;
+    let sockets = node.incoming_sessions();
+    assert_eq!(sockets.len(), 2, "both blocks arrived");
+    assert_eq!(sockets[0], sockets[1], "on one socket");
+    assert_eq!(bench.violations(&peer), 0);
+}
+
+/// Posts that meet a busy pool one after the other, with no other request in between, cost the
+/// peer neither its socket nor its place among the peers of the node that posts.
+#[tokio::test(start_paused = true)]
+async fn a_peer_with_a_busy_pool_keeps_the_socket_and_the_place_of_a_node_that_posts() {
+    let blocks = chain(12, 0);
+    let node = Arc::new(ServedNode::new(chain(9, 0)));
+    let bench = bench(chain(9, 0), servers(&[(1, &node, vec![])]).await);
+    let peer = bench.known(1);
+    bench.client.post_block(&peer, &blocks[9]).await;
+    node.reorg(chain(10, 0));
+    node.pool_is_busy(true);
+    // One more than the failures in a row for which a node drops a peer.
+    let posts = bench.options.max_peer_sequential_errors + 1;
+    for n in 0..posts {
+        let own = Arc::new(vec![vec![u8::try_from(n).unwrap() + 1; 200]]);
+        bench.client.post_transactions(&peer, own);
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let reached = u32::try_from(node.posted_from().len()).unwrap();
+    assert_eq!(reached, posts, "every post reached the pool");
+    assert!(node.posted().is_empty(), "and none was taken");
+    assert!(bench.repository.has(at(1)), "the peer keeps its place");
+    // The pool takes work again: so does the socket.
+    node.pool_is_busy(false);
+    bench.client.post_block(&peer, &blocks[10]).await;
+    let sockets = node.incoming_sessions();
+    assert_eq!(sockets.len(), 2, "both blocks arrived");
+    assert_eq!(sockets[0], sockets[1], "on one socket");
+    assert_eq!(bench.violations(&peer), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_pool_with_a_transaction_no_block_can_hold_is_discarded_and_scored() {
     let node = Arc::new(ServedNode::new(chain(9, 0)));

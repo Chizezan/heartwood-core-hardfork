@@ -1,7 +1,8 @@
 //! The forger's attestations: on request of a relay, over a validator's authenticated link, the
 //! forger signs an attestation (`docs/spec/wire.md`, "Online attestation, version 2") with the
 //! consensus key that is active for the round. The relay asks once a round, per hosted validator,
-//! on the link of the validator's key, so an [`Attester`] serves one key.
+//! on the link of the validator's key, so an [`Attester`] serves one key. Each relay of the forger's
+//! list asks for itself, so the attester serves the key's link to every one of them side by side.
 //!
 //! The object is [`heartwood_p2p_wire::attestation`]'s: the validator's address, the round and the
 //! software version, signed under the attestation tag with the chain's id and genesis hash, so a
@@ -15,7 +16,8 @@
 //! the relay asks for the round of its tip, and after a standstill of more than a round that round
 //! is behind the forger's clock for as long as no block comes.
 //! Nothing here depends on the signing record: an attestation is not a block, and a second one for
-//! the same round is harmless.
+//! the same round is harmless: it signs the same validator, round and version for the same chain,
+//! whichever relay asked.
 //!
 //! The relay asks each link once a round and does not ask again in that round. The attester
 //! therefore takes no request until the forger's schedule has seen the chain's round: a request
@@ -24,10 +26,13 @@
 //! for the round of its tip before the forger has looked at that tip. The kept round is judged
 //! again, by [`Attester::attest`] unchanged, after each poll that asks for nothing, and signed
 //! once that judgement passes; a new request replaces it, and any other refusal or a failed call
-//! drops it.
+//! drops it. Each link has its own.
 
+use std::future::poll_fn;
+use std::iter::{once, successors};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use heartwood_kernel::{debug, warning};
@@ -144,13 +149,12 @@ pub struct Attester<L> {
     shutdown: ShutdownSignal,
     /// When the operator was last told of a refusal.
     told: Mutex<Option<Instant>>,
-    /// The round last asked for, when it was refused only for its window.
-    kept: Mutex<Option<u32>>,
 }
 
 impl<L: AttestLink> Attester<L> {
     /// An attester over `link`, the link of `signer`'s key, which is the consensus key of
-    /// `validator`: it signs for `chain` with the software `version`, in the rounds `schedule`
+    /// `validator`, and over that key's links to the relays after it ([`AttestLink::next_relay`]):
+    /// it signs for `chain` with the software `version`, in the rounds `schedule`
     /// gives, and ends with `shutdown`. [`AttestError::WrongKey`] when the signer's key is not the
     /// key the link presents.
     pub fn new(
@@ -174,7 +178,6 @@ impl<L: AttestLink> Attester<L> {
             schedule,
             shutdown,
             told: Mutex::new(None),
-            kept: Mutex::new(None),
         })
     }
 
@@ -205,24 +208,38 @@ impl<L: AttestLink> Attester<L> {
         Ok(attestation::encode(&Attestation { body, signature })?)
     }
 
-    /// Serve attestation requests until the shutdown: select a relay for the key, poll for the
+    /// Serve the attestation requests of every relay until the shutdown, each for itself: wait for
+    /// the key's link to it, poll for the
     /// round to attest (or judge the kept round again), sign it and post the object. A failed call
     /// is logged (the same failure at most once a minute) and asked again after a pause; a poll
     /// answered "nothing" is asked again at once, never faster than [`POLL_FLOOR`].
     pub async fn run(&mut self) {
         let mut shutdown = self.shutdown.clone();
+        let next: Vec<L> = successors(self.link.next_relay(), L::next_relay).collect();
+        let mut served: Vec<_> = (once(&self.link).chain(&next))
+            .map(|link| Box::pin(self.serve(link)))
+            .collect();
+        // None of them ends by itself.
+        let serving = poll_fn(|cx| {
+            for link in &mut served {
+                let _ = link.as_mut().poll(cx);
+            }
+            Poll::<()>::Pending
+        });
         tokio::select! {
             () = shutdown.requested() => {}
-            () = self.serve() => {}
+            () = serving => {}
         }
     }
 
     /// A failure is told when its text is new, or after [`TELL_EVERY`] of the same one.
-    async fn serve(&self) {
+    async fn serve(&self, link: &L) {
         let mut last: Option<(String, Instant)> = None;
+        // The round last asked for on the link, when it was refused only for its window.
+        let mut kept = None;
         loop {
             let started = Instant::now();
-            if let Err(failure) = self.once().await {
+            if let Err(failure) = self.once(link, &mut kept).await {
                 if (last.as_ref()).is_none_or(|(t, at)| *t != failure || at.elapsed() >= TELL_EVERY)
                 {
                     warning!("Attestation: {failure}");
@@ -242,24 +259,20 @@ impl<L: AttestLink> Attester<L> {
     /// nothing, the kept round's, when the same judgement now signs it. The poll is not made before
     /// the forger has seen the chain's round. A failed call on the link tells the link, which
     /// passes the relay over; a failed selection does not.
-    async fn once(&self) -> Result<(), String> {
+    async fn once(&self, link: &L, kept: &mut Option<u32>) -> Result<(), String> {
         // The relay asks a link once a round: a request answered while the forger has seen no round
         // would be declined and not asked again until the next round, so none is taken before it
         // has.
         self.schedule.seen_once().await;
         // Taken before the calls: a failed one drops it and a new request replaces it.
-        let kept = self
-            .kept
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        self.link.select().await.map_err(|e| e.to_string())?;
+        let held = kept.take();
+        link.select().await.map_err(|e| e.to_string())?;
         let linked = |failure: crate::errors::RelayError| {
-            self.link.failed();
+            link.failed();
             failure.to_string()
         };
-        let (round, asked) = match self.link.attestation_request().await.map_err(linked)? {
-            AttestationRequest::Idle => match kept {
+        let (round, asked) = match link.attestation_request().await.map_err(linked)? {
+            AttestationRequest::Idle => match held {
                 Some(round) => (round, false),
                 None => return Ok(()),
             },
@@ -273,7 +286,7 @@ impl<L: AttestLink> Attester<L> {
             // that never attests misses its validator's mark.
             Err(refusal) => {
                 if matches!(refusal, AttestError::Window { .. }) {
-                    *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(round);
+                    *kept = Some(round);
                 }
                 if asked {
                     self.refused(round, &refusal);
@@ -281,7 +294,7 @@ impl<L: AttestLink> Attester<L> {
                 return Ok(());
             }
         };
-        self.link.post_attestation(object).await.map_err(linked)
+        link.post_attestation(object).await.map_err(linked)
     }
 
     fn refused(&self, round: u32, refusal: &AttestError) {

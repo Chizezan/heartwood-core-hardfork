@@ -21,9 +21,9 @@ use heartwood_primitives::{hex, keyid::KeyId};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::config::{ConfigError, io, write_key_file};
+use crate::config::{ConfigError, io, refuse_to_replace_key, refuse_written_file, write_key_file};
 use crate::config_forger::{Wiped, consensus_entry, random32};
-use crate::instance::{DEFAULT_TOKEN, token_option};
+use crate::instance::{flag_option, token_option};
 use crate::key::KeyError;
 
 /// The name of the node key file in a relay's configuration directory.
@@ -41,9 +41,11 @@ pub struct NodeKeyWritten {
     pub public: AnyPublicKey,
 }
 
-/// Write a new node key file in `config_dir`. An existing file is replaced only with `force`.
+/// Write a new node key file in `config_dir`. An existing file is replaced only with `force`, and an
+/// encrypted key file in its place never.
 pub fn generate(config_dir: &Path, force: bool) -> Result<NodeKeyWritten, ConfigError> {
     let file = config_dir.join(FILE_NAME);
+    refuse_to_replace_key(&file)?;
     fs::create_dir_all(config_dir).map_err(|error| io(config_dir, error))?;
     let bytes = random32()?;
     let public = MlDsaSeed::from_bytes(bytes.clone()).public_key();
@@ -63,7 +65,9 @@ pub fn generate(config_dir: &Path, force: bool) -> Result<NodeKeyWritten, Config
 /// Write the node key file in `config_dir` in its second form: it names the encrypted key file
 /// `name` of the same directory and the id its header states. The key file must be a key file of
 /// an ML-DSA-65 seed, read through the checked descriptor; it is not opened. An existing node key
-/// file is replaced only with `force`. Gives the id.
+/// file is replaced only with `force`, and a key file in the place of one the configuration
+/// commands write is refused ([`refuse_written_file`]); an encrypted key file in its place is never
+/// replaced. Gives the id.
 pub fn name_key_file(config_dir: &Path, name: &str, force: bool) -> Result<KeyId, ConfigError> {
     let keys = |message: String| ConfigError::Keys(message);
     if !heartwood_keystore::file::plain_name(name) {
@@ -71,6 +75,8 @@ pub fn name_key_file(config_dir: &Path, name: &str, force: bool) -> Result<KeyId
             "{name:?} is not a plain file name: the key file is named by its name in the configuration directory"
         )));
     }
+    refuse_written_file(config_dir, &config_dir.join(name))?;
+    refuse_to_replace_key(&config_dir.join(FILE_NAME))?;
     let store = heartwood_keystore::file::read(&config_dir.join(name))
         .map_err(|error| keys(error.to_string()))?;
     let info = store.info();
@@ -101,7 +107,7 @@ pub fn open_sealed(
     named: &KeyId,
     passphrase: &Passphrase,
 ) -> Result<Zeroizing<[u8; 32]>, KeyError> {
-    let store = read_sealed(config_dir, name, named, "<net>", DEFAULT_TOKEN)?;
+    let store = read_sealed(config_dir, name, named, "<net>", "<token>")?;
     let opened = store
         .open(passphrase)
         .map_err(|error| KeyError::Input(format!("the key file {name}: {error}")))?;
@@ -135,8 +141,9 @@ pub fn read_sealed(
     if info.key_id != *named {
         let file = config_dir.join(name);
         let option = keystore_option("--keystore", name);
+        let network = flag_option("--network", network);
         return Err(wrong(format!(
-            "the key file {} holds key id {}, but {FILE_NAME} expects {}. If this replacement is intentional, run `heartwood config node-key --network {network} {option} --force{}`",
+            "the key file {} holds key id {}, but {FILE_NAME} expects {}. If this replacement is intentional, run `heartwood config node-key {network} {option} --force{}`",
             file.display(),
             hex::encode(&info.key_id.0),
             hex::encode(&named.0),
@@ -148,6 +155,5 @@ pub fn read_sealed(
 
 /// The option for a verified plain keystore name. A leading dash needs the equals spelling.
 pub(crate) fn keystore_option(flag: &str, name: &str) -> String {
-    let separator = if name.starts_with('-') { "=" } else { " " };
-    format!("{flag}{separator}{name}")
+    flag_option(flag, name)
 }

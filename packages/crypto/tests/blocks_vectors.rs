@@ -177,7 +177,7 @@ fn i04_header_encode_and_decode_equal_the_reference() {
     println!(
         "I04 header: {encoded} encoded, {decoded} decoded, {refused} refused, {not_run} not run"
     );
-    assert_eq!((encoded, decoded, refused, not_run), (26, 25, 3, 13));
+    assert_eq!((encoded, decoded, refused, not_run), (26, 25, 4, 13));
 }
 
 #[test]

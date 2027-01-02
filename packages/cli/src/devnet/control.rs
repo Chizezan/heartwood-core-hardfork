@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::devnet::manifest::{crypto_files, hashes, io, remove, write};
 use crate::devnet::release::replay;
 use crate::devnet::report::node_env;
+use crate::devnet::stage::{Stage, files_below, recover};
 use crate::devnet::{InitOptions, Manifest, ManifestNode, NodeSelection, Result, Tools, chain};
 use crate::devnet::{epoch_after, init_with, test_bind};
 use crate::errors::{DevnetError, HttpError, ProcessError};
@@ -229,9 +230,11 @@ pub fn wait(
     Err(DevnetError::Timeout { what, seconds })
 }
 
-/// The devnet's absolute directory and its manifest.
+/// The devnet's absolute directory and its manifest, after an exchange of its files that a killed
+/// command left half done is brought to its end.
 fn open(root: &Path) -> Result<(PathBuf, Manifest)> {
     let root = std::path::absolute(root).map_err(io(root))?;
+    recover(&root)?;
     let manifest = Manifest::read(&root)?;
     Ok((root, manifest))
 }
@@ -516,14 +519,15 @@ fn never_ran(m: &Manifest, ops: &dyn ProcessOps) -> Result<bool> {
 }
 
 /// Make the chain again with its epoch `epoch_delay` seconds after the clock's time: the
-/// generator writes `genesis/` over the old chain (the keys are the fixture's and stay), the new
-/// crypto files go to every node, every forger's signing record is removed (it is bound to the
-/// old genesis hash), the releases of `milestone-append` are made again on the new files, and then
-/// the manifest records the new epoch, genesis hash, file hashes and releases. A crash in the
-/// middle, or a release refused, leaves files that differ from the manifest, which `start` refuses.
+/// generator writes the chain beside the old one (the keys are the fixture's and stay), with the
+/// crypto files of every node, the releases of `milestone-append` are made again on the new files,
+/// and the manifest records the new epoch, genesis hash, file hashes and releases. Only then do
+/// these files take the place of the old ones, and every forger's signing record is removed (it is
+/// bound to the old genesis hash). A failure, or a release refused, leaves the devnet as it was.
 fn restamp(root: &Path, manifest: &mut Manifest, tools: &Tools<'_>) -> Result<()> {
     let epoch = epoch_after(tools.clock.now_ms(), manifest.epoch_delay)?;
-    let genesis = root.join("genesis");
+    let (stage, new) = (Stage::open(root)?, Stage::new_files(root));
+    let genesis = new.join("genesis");
     let seed = manifest.seed.clone();
     let shape = manifest.shape();
     let made = chain::generate(
@@ -535,21 +539,30 @@ fn restamp(root: &Path, manifest: &mut Manifest, tools: &Tools<'_>) -> Result<()
         tools.generator,
         tools.clock,
     )?;
-    for node in &manifest.nodes {
+    let mut staged = manifest.clone().below(&new);
+    for node in &staged.nodes {
         let paths = node.paths();
+        let crypto = paths.config.join("crypto");
+        fs::create_dir_all(&crypto).map_err(io(&crypto))?;
         for (name, bytes) in &made.files {
-            write(&paths.config.join("crypto").join(name), bytes)?;
+            write(&crypto.join(name), bytes)?;
         }
         write(&paths.config.join(chain::MANIFEST), &made.manifest)?;
-        remove(&paths.data.join(RECORD_DIR))?;
     }
-    manifest.crypto_hashes = hashes(&crypto_files(&genesis.join("crypto"))?);
-    manifest.genesis_hash = made.genesis_hash;
-    manifest.epoch = made.epoch;
+    staged.crypto_hashes = hashes(&crypto_files(&genesis.join("crypto"))?);
+    staged.genesis_hash = made.genesis_hash;
+    staged.epoch = made.epoch;
     // The new milestones files hold no release: the releases are made again, as `regenerate` does.
-    let releases = std::mem::take(&mut manifest.releases);
-    replay(manifest, &releases)?;
-    manifest.write(root)
+    let releases = std::mem::take(&mut staged.releases);
+    replay(&mut staged, &releases)?;
+    staged.write(&new)?;
+    let files = files_below(&new)?;
+    let records = (manifest.nodes.iter())
+        .map(|node| Path::new(&format!("node{}/data", node.index)).join(RECORD_DIR));
+    let out: Vec<PathBuf> = files.iter().cloned().chain(records).collect();
+    stage.exchange(&out, &files)?;
+    *manifest = staged.below(root);
+    Ok(())
 }
 
 #[cfg(test)]

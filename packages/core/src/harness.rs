@@ -27,6 +27,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
 use heartwood_blockchain::CommitObserver;
+use heartwood_cli::errln;
 use heartwood_kernel::config::Env;
 use heartwood_primitives::{AssetId, hex};
 use heartwood_state::State;
@@ -234,7 +235,7 @@ fn read_past(text: &str) -> Result<Vec<Past>, String> {
 /// Stop the process with the reason: a harness whose lines are not written is a failed run.
 fn must(result: Result<(), String>) {
     if let Err(reason) = result {
-        eprintln!("the harness cannot write its digest ({DIR_VARIABLE}): {reason}");
+        errln!("the harness cannot write its digest ({DIR_VARIABLE}): {reason}");
         std::process::exit(70);
     }
 }

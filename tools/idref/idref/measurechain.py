@@ -12,6 +12,7 @@ Script keys
     name, about            text
     seats                  activeValidators (the genesis registers this many validators, labels v0, v1, ...)
     block_time             seconds per slot
+    rounds_by_slot         true, optional: `finality.roundsBySlot` from height 1
     donations              [[address hex, basis points]], optional
     accounts               {label: genesis balance in base units}; the rest of the supply goes to `treasury`
     events                 [{at, kind, ...}], times in seconds since the epoch; an event enters the first block
@@ -104,7 +105,7 @@ def _short_map(w: W.World, spec: dict) -> Dict[bytes, str]:
     return out
 
 
-def _snap_state(w: W.World, st: M.State, shorts: Dict[bytes, str]) -> MS.SnapState:
+def _snap_state(w: W.World, st: M.State, shorts: Dict[bytes, str], seats: List[bytes]) -> MS.SnapState:
     def short(a: bytes) -> str:
         return shorts.get(a, a.hex()[:16])
 
@@ -112,8 +113,9 @@ def _snap_state(w: W.World, st: M.State, shorts: Dict[bytes, str]) -> MS.SnapSta
     votes = {short(a): [(n.decode("ascii"), bp) for n, bp in acct.vote] for a, acct in st.accounts.items() if acct.vote}
     validators = {short(a): (v.name.decode("ascii"), v.status, a) for a, v in st.validators.items()}
     names = {n.decode("ascii"): short(rec.holder) for n, rec in st.names.items() if rec.holder in st.validators}
+    seated = frozenset(short(a) for a in seats)
     return MS.SnapState(M.supply_now(st), w.cfg.supply_threshold_bp, w.cfg.active_validators, balances, votes, validators,
-                        names)
+                        names, seated)
 
 
 def _fresh(spec: dict) -> Tuple[W.World, ScriptSigner]:
@@ -122,7 +124,8 @@ def _fresh(spec: dict) -> Tuple[W.World, ScriptSigner]:
     signer = ScriptSigner(seats + extra)
     cfg = M.Config(block_time=spec["block_time"], vote_min_entries=1, vote_max_bp=10_000, revoke_delay=2 * seats,
                    banned_roots=tuple(BANNED.load_list()),
-                   donations=sorted((bytes.fromhex(a), bp) for a, bp in spec.get("donations", [])))
+                   donations=sorted((bytes.fromhex(a), bp) for a, bp in spec.get("donations", [])),
+                   rounds_by_slot=spec.get("rounds_by_slot", False))
     cfg.validate()
     lines = {world_label(k): v for k, v in spec.get("accounts", {}).items()}
     w = W.World(signer, spec["name"], seats=seats, cfg=cfg, allocations=(1,), extra_lines=lines)
@@ -244,15 +247,31 @@ def _facts(w: W.World, spec: dict, produced: list) -> Built:
     snaps: List[MS.Snap] = []
     orders: Dict[int, List[str]] = {}
     r = 1
-    while r == 1 or (r - 1) * seats <= top:
+    while not cfg.rounds_by_slot and (r == 1 or (r - 1) * seats <= top):
         h = 1 if r == 1 else (r - 1) * seats
         st = w.states[h - 1]
         time = 0 if h == 1 else produced[h - 2][1]
-        snaps.append(MS.snapshot_of(_snap_state(w, st, shorts), r, h, time))
+        snaps.append(MS.snapshot_of(_snap_state(w, st, shorts, st.round.seated), r, h, time))
         orders[r] = [short(a) for a in st.round.order]
         r += 1
+    # By slot the first block of a round opens it, on the state after the block before.  A round that no block opened
+    # has no snapshot; its missed slots follow the shuffle of its number over the seats of the block after the gap.
+    for h in range(1, top + 1) if cfg.rounds_by_slot else ():
+        opened = w.states[h - 1].round
+        if opened.number < r:
+            continue
+        for empty in range(r, opened.number):
+            orders[empty] = [short(opened.seated[i]) for i in M.forging_order(seats, empty)]
+        at = max(1, h - 1)
+        time = 0 if at == 1 else produced[at - 2][1]
+        snap = MS.snapshot_of(_snap_state(w, w.states[at - 1], shorts, opened.seated), opened.number, at, time)
+        snap.opener = (h, 0 if h == 1 else produced[h - 2][1])
+        snaps.append(snap)
+        orders[opened.number] = [short(a) for a in opened.order]
+        r = opened.number + 1
     # the validators registered later are ranked from their registration; registered keeps the height
-    chain = MS.Chain(seats, cfg.block_time, validators, blocks, snaps, transfers, decls, memos, orders)
+    chain = MS.Chain(seats, cfg.block_time, validators, blocks, snaps, transfers, decls, memos, orders,
+                     by_slot=cfg.rounds_by_slot)
     heights_at = {}
     for t in spec.get("asof", []):
         heights_at[t] = max([1] + [b.height for b in blocks if b.time <= t])

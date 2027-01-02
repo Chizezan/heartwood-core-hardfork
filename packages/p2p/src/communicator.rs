@@ -33,7 +33,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use heartwood_crypto::Params;
@@ -154,6 +154,16 @@ struct Shared<T, S, R> {
 /// refusal when there is one.
 type Failure = (&'static str, Option<Violation>, Option<ReplyRefused>);
 
+/// Whether a request that failed with `error` got no answer: its connection did not open or ended,
+/// or its time ran out. An answer that is an error or a refused hello is one, and so is what no
+/// honest peer sends.
+fn no_answer(error: &SessionError) -> bool {
+    match error {
+        SessionError::Server { .. } | SessionError::HelloRefusedByPeer(_) => false,
+        other => Violation::of_session(other).is_none(),
+    }
+}
+
 /// The state a getStatus reply claims, and its attestation objects: the tip header must decode
 /// (header version 1, the layout of the block specification), and there are at most `seats`
 /// attestations, one for each validator the round seats.
@@ -272,27 +282,53 @@ where
         peer.with(|peer| peer.has_violation(now))
     }
 
-    /// One request: the throttle, the codec, the session, the decode, the counter and latency,
-    /// the reply check. `None` after a failure, which is counted.
-    ///
-    /// An amount beyond 128 bits fails at our decode; the reference decodes it, resets the
-    /// counter and records the latency, and refuses it at its reply schema, so that order is kept.
+    /// [`Shared::ask`], for a caller that does not look at the failure.
     async fn emit<D, V>(
         &self,
         peer: &SharedPeer,
         request: ClientRequest,
-        (timeout, limit): (Duration, usize),
+        within: (Duration, usize),
         decode: impl FnOnce(&[u8]) -> Result<D, DecodeError>,
         check: impl FnOnce(D) -> Result<V, ReplyRefused>,
     ) -> Option<V> {
-        let (parts, ip, route) = (&self.parts, peer.ip(), request.route());
+        let answer = self.ask(peer, request, within, decode, check);
+        answer.await.ok()
+    }
+
+    /// One request: the throttle, the codec, the session, the decode, the counter and latency,
+    /// the reply check. After a failure, which is counted, the error a ping fails with.
+    ///
+    /// An amount beyond 128 bits fails at our decode; the reference decodes it, resets the
+    /// counter and records the latency, and refuses it at its reply schema, so that order is kept.
+    async fn ask<D, V>(
+        &self,
+        peer: &SharedPeer,
+        request: ClientRequest,
+        within: (Duration, usize),
+        decode: impl FnOnce(&[u8]) -> Result<D, DecodeError>,
+        check: impl FnOnce(D) -> Result<V, ReplyRefused>,
+    ) -> Result<V, PingError> {
+        let encode = || Arc::new(self.parts.rules.encode_request(&request, &self.headers));
+        (self.ask_encoded(peer, (request.route(), encode), within, decode, check)).await
+    }
+
+    /// [`Shared::ask`] of a route with the payload that `encode` gives, once the throttle lets it.
+    async fn ask_encoded<D, V>(
+        &self,
+        peer: &SharedPeer,
+        (route, encode): (RouteId, impl FnOnce() -> Arc<Vec<u8>>),
+        (timeout, limit): (Duration, usize),
+        decode: impl FnOnce(&[u8]) -> Result<D, DecodeError>,
+        check: impl FnOnce(D) -> Result<V, ReplyRefused>,
+    ) -> Result<V, PingError> {
+        let (parts, ip) = (&self.parts, peer.ip());
         while let Some(wait) = parts.rules.throttle(ip, route, Instant::now()) {
             sleep(wait).await;
         }
-        let payload = parts.rules.encode_request(&request, &self.headers);
+        let payload = encode();
         parts.transport.forget_error(ip);
         let started = Instant::now();
-        let reply = parts.transport.emit(peer, route, payload, timeout, limit);
+        let reply = (parts.transport).emit_on(peer, route, payload, timeout, limit);
         let answered = || {
             let latency = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
             peer.with(|peer| {
@@ -301,7 +337,12 @@ where
                 peer.hello_refused = None;
             });
         };
-        let failure: Failure = match reply.await.map(|bytes| decode(&bytes)) {
+        let (session, reply) = reply.await;
+        let failed = match &reply {
+            Err(error) if no_answer(error) => PingError::Unanswered(ip, session),
+            _ => PingError::StatusResponse(ip),
+        };
+        let failure: Failure = match reply.map(|bytes| decode(&bytes)) {
             Err(error) => {
                 // The code of a reply hello this node refused stays on the peer's record.
                 if let SessionError::Protocol(ProtocolError::Hello(refusal)) = &error {
@@ -327,18 +368,25 @@ where
             Ok(Ok(decoded)) => {
                 answered();
                 match check(decoded) {
-                    Ok(value) => return Some(value),
+                    Ok(value) => return Ok(value),
                     Err(refused) => (VALIDATION, Some(Violation::ReplySchema), Some(refused)),
                 }
             }
         };
-        self.fail(peer, failure, route);
-        None
+        self.fail(peer, failure, route, session);
+        Err(failed)
     }
 
     /// The reference's `handleSocketError`, with the violation recorded first. The reference's
-    /// getBlocks and getUnconfirmedTransactions disconnect no peer for the error's class.
-    fn fail(&self, peer: &SharedPeer, (class, violation, refused): Failure, route: RouteId) {
+    /// getBlocks and getUnconfirmedTransactions disconnect no peer for the error's class. The
+    /// request was on `session`: a session made since does not end for its error.
+    fn fail(
+        &self,
+        peer: &SharedPeer,
+        (class, violation, refused): Failure,
+        route: RouteId,
+        session: Option<u64>,
+    ) {
         let ip = peer.ip();
         self.parts.transport.set_error(ip, class);
         if let Some(violation) = violation {
@@ -349,7 +397,7 @@ where
             peer.sequential_errors
         });
         if errors >= self.parts.options.max_peer_sequential_errors {
-            self.remove_peer(ip);
+            self.remove_failed(ip, session);
         }
         if let Some(refused) = refused {
             heartwood_kernel::debug!(
@@ -362,7 +410,7 @@ where
                 RouteId::GetBlocks | RouteId::GetUnconfirmedTransactions
             )
         {
-            self.remove_peer(ip);
+            self.remove_failed(ip, session);
         }
     }
 
@@ -372,6 +420,18 @@ where
     fn remove_peer(&self, ip: IpAddr) {
         self.parts.events.emit(Event::PeerDisconnect);
         self.parts.transport.disconnect(ip);
+        self.forget(ip);
+    }
+
+    /// [`Shared::remove_peer`] for the error of a request, which ends the session numbered
+    /// `session` and no other.
+    fn remove_failed(&self, ip: IpAddr, session: Option<u64>) {
+        self.parts.events.emit(Event::PeerDisconnect);
+        self.parts.transport.end_session(ip, session);
+        self.forget(ip);
+    }
+
+    fn forget(&self, ip: IpAddr) {
         self.parts.repository.forget(ip);
         let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         queues.remove(&ip);
@@ -574,7 +634,7 @@ where
         }
         let seats = BlockParams::largest(parts.chain.milestones()).status_attestations();
         let status = shared
-            .emit(
+            .ask(
                 peer,
                 ClientRequest::GetStatus,
                 (timeout.min(SHORT), SMALL),
@@ -582,9 +642,7 @@ where
                 |reply| read_status(&reply, seats),
             )
             .await;
-        let Some((state, objects)) = status else {
-            return Err(PingError::StatusResponse(peer.ip()));
-        };
+        let (state, objects) = status?;
         // The chain, the genesis and the protocol are checked in the hello, when the connection
         // opens, not here.
         if deadline.remaining().is_err() {
@@ -604,7 +662,7 @@ where
             let result = result.map_err(PingError::Stopped)?;
             peer.with(|peer| {
                 peer.verification = result;
-                peer.verified_tip = result.map(|_| state.id);
+                peer.verified_tip = result.filter(|v| v.tip_checked).map(|_| state.id);
             });
         }
         // The full verification decides here even after a fast one (reproduced).
@@ -631,8 +689,8 @@ where
             if !unproven {
                 peer.state = Some(state.clone());
             }
-            // A fast ping that names another tip than the one the last full verification was made
-            // against, on a peer that verification found on another branch, leaves that
+            // A fast ping that names another tip than the one the last full verification checked, on
+            // a peer that verification found on another branch, leaves that
             // verification's common height without a claim (`NetworkMonitor::tip_claims`): the
             // peer is marked for a full verification, which the next cleanse makes against the
             // new tip. A peer that goes on extending a fork is judged on fresh data, and a conflict
@@ -740,19 +798,37 @@ where
     }
 
     async fn post_block(&self, peer: &SharedPeer, block: &ChainBlock) {
+        (self.post_shared_block(peer, block, &OnceLock::new())).await;
+    }
+
+    async fn post_shared_block(
+        &self,
+        peer: &SharedPeer,
+        block: &ChainBlock,
+        request: &OnceLock<Arc<Vec<u8>>>,
+    ) {
         let shared = &self.shared;
         let posted = Some(block.header.height);
-        let block = block.bytes.clone();
         let rules = &shared.parts.rules;
+        let encode = || {
+            let block = block.bytes.clone();
+            let request = ClientRequest::PostBlock { block };
+            let mut payload = rules.encode_request(&request, &shared.headers);
+            payload.shrink_to_fit();
+            Arc::new(payload)
+        };
         let height = shared
-            .emit(
+            .ask_encoded(
                 peer,
-                ClientRequest::PostBlock { block },
+                (RouteId::PostBlock, || {
+                    Arc::clone(request.get_or_init(encode))
+                }),
                 (LONG, SMALL),
                 blocks::post_block_decode_response,
                 |reply| rules.check_post_block(&reply),
             )
-            .await;
+            .await
+            .ok();
         // The reference writes the reply's height into the peer's state, where the median, the
         // chunk count and the sources' order read it, with no check: any peer that was posted a
         // block could name any height. Here it is a hint of its own, no higher than the block after
@@ -795,12 +871,32 @@ where
             .would_throttle(ip, route, Instant::now())
     }
 
+    fn pauses(&self, ip: IpAddr) -> bool {
+        self.shared.parts.transport.pauses(ip)
+    }
+
     fn disconnect(&self, ip: IpAddr) {
         self.shared.parts.transport.disconnect(ip);
     }
 
+    fn disconnect_failed(&self, ip: IpAddr, failure: &PingError) {
+        match failure {
+            PingError::Unanswered(_, session) => {
+                self.shared.parts.transport.end_session(ip, *session);
+            }
+            _ => self.disconnect(ip),
+        }
+    }
+
     fn remove_peer(&self, ip: IpAddr) {
         self.shared.remove_peer(ip);
+    }
+
+    fn remove_failed(&self, ip: IpAddr, failure: &PingError) {
+        match failure {
+            PingError::Unanswered(_, session) => self.shared.remove_failed(ip, *session),
+            _ => self.shared.remove_peer(ip),
+        }
     }
 }
 

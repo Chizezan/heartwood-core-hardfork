@@ -16,7 +16,7 @@ const DECODERS: [(&str, &str, usize); 9] = [
     ("I01", "bech32m_decode", 14),
     ("I02", "tx_decode", 27),
     ("I04", "block_decode", 3),
-    ("I04", "header_decode", 16),
+    ("I04", "header_decode", 17),
     ("I13", "tx_static_refusal", 75),
     ("I14", "amount_text_parse", 28),
     ("I14", "asset_id_parse", 8),

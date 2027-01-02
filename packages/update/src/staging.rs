@@ -27,10 +27,31 @@ pub fn update_dir(data_root: &Path) -> PathBuf {
     data_root.join("update")
 }
 
+/// Remove the staging directories an update stopped before its end left under `data_root`: the
+/// directories in `<data-root>/update` named exactly as a release that `update` installs. A link, a
+/// file and every other name are left. The caller holds the update lock, so no other update is using
+/// them.
+pub fn sweep(data_root: &Path) {
+    for entry in fs::read_dir(update_dir(data_root))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let tag = entry.file_name().to_str().map(ReleaseTag::parse);
+        let release = tag.is_some_and(|tag| tag.is_ok_and(|tag| tag.track().is_some()));
+        if release && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = Staging { dir: entry.path() }.remove();
+        }
+    }
+}
+
 /// Where the files of a release are read from.
 pub trait Source {
     /// The file `name`, with its length when the source knows it (a download's `Content-Length`).
-    fn open(&mut self, name: &str) -> Result<(Box<dyn Read>, Option<u64>), UpdateError>;
+    /// The caller takes at most `limit` bytes: a source that fetches the file refuses a longer one
+    /// before it fetches its body.
+    fn open(&mut self, name: &str, limit: u64)
+    -> Result<(Box<dyn Read>, Option<u64>), UpdateError>;
 }
 
 /// The files of a release in a local directory.
@@ -38,7 +59,11 @@ pub trait Source {
 pub struct DirSource(pub PathBuf);
 
 impl Source for DirSource {
-    fn open(&mut self, name: &str) -> Result<(Box<dyn Read>, Option<u64>), UpdateError> {
+    fn open(
+        &mut self,
+        name: &str,
+        _limit: u64,
+    ) -> Result<(Box<dyn Read>, Option<u64>), UpdateError> {
         let path = self.0.join(name);
         let file = fs::File::open(&path).map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => UpdateError::Io {
@@ -54,7 +79,7 @@ impl Source for DirSource {
 
 /// Read the whole of `name` from `source`, refusing more than `limit` bytes.
 pub fn read_small(source: &mut dyn Source, name: &str, limit: u64) -> Result<Vec<u8>, UpdateError> {
-    let (reader, length) = source.open(name)?;
+    let (reader, length) = source.open(name, limit)?;
     let too_large = || UpdateError::TooLarge {
         name: name.to_owned(),
         limit,
@@ -239,7 +264,7 @@ fn stage_into(
         None,
     )?;
     let name = sums::archive_name(tag);
-    let (reader, length) = source.open(&name)?;
+    let (reader, length) = source.open(&name, ARCHIVE_MAX)?;
     let archive = staging.write_checked(&name, reader, ARCHIVE_MAX, length, Some(&hash))?;
     let release = staging.dir().join("release");
     DirBuilder::new()

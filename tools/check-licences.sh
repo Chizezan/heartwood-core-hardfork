@@ -13,7 +13,9 @@
 #      the crate alone still carries its licence;
 #   4. an Apache-2.0 crate does not depend on an AGPL-3.0-only crate of this repository in any
 #      dependency table: normal, build, dev or target-specific. Apache code may be used by AGPL
-#      code, never the other way round.
+#      code, never the other way round. A dependency under another name is taken by the name its
+#      `package` key gives, in the crate's own table or in the [workspace.dependencies] it names.
+#   5. no two crates have one name (the check of 4 goes by the name), and there is a crate at all.
 # A third-party dependency under AGPL is not this script's business: cargo-deny refuses it
 # (deny.toml, deny-tools.toml).
 #
@@ -95,6 +97,21 @@ for directory, subdirs, files in os.walk(root):
         manifests.append(os.path.join(directory, "Cargo.toml"))
 manifests.sort()
 
+
+def workspace_dependencies(manifest, package):
+    """The [workspace.dependencies] of the crate's workspace: the one it names, else the nearest above it."""
+    directory = os.path.dirname(manifest)
+    if isinstance(package.get("workspace"), str):
+        named = os.path.join(directory, package["workspace"], "Cargo.toml")
+        return load(named).get("workspace", {}).get("dependencies", {})
+    while True:
+        path = os.path.join(directory, "Cargo.toml")
+        workspace = load(path).get("workspace") if os.path.isfile(path) else None
+        if workspace is not None or directory == root:
+            return (workspace or {}).get("dependencies", {})
+        directory = os.path.dirname(directory)
+
+
 crates = {}
 for manifest in manifests:
     data = load(manifest)
@@ -110,18 +127,27 @@ for manifest in manifests:
     if not isinstance(licence, str):
         fail(f"{rel}: the crate declares no licence")
         licence = None
-    crates[package["name"]] = {"rel": rel, "dir": os.path.dirname(manifest), "licence": licence, "data": data}
+    if package["name"] in crates:
+        fail(f"{rel}: the crate name {package['name']} is taken by {crates[package['name']]['rel']}")
+    crates[package["name"]] = {"rel": rel, "dir": os.path.dirname(manifest), "licence": licence, "data": data,
+                               "shared": workspace_dependencies(manifest, package)}
+if not crates:
+    fail(f"no crate under {root}")
 
 DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
 
 
-def dependency_names(data):
+def dependency_names(rel, data, shared):
     names = {}
     tables = [(kind, data.get(kind, {})) for kind in DEP_TABLES]
     for target in data.get("target", {}).values():
         tables.extend((kind, target.get(kind, {})) for kind in DEP_TABLES)
     for kind, table in tables:
         for key, spec in table.items():
+            if isinstance(spec, dict) and spec.get("workspace") is True:
+                if key not in shared:
+                    fail(f"{rel}: the dependency {key} is not in its workspace's table")
+                spec = shared.get(key)
             name = spec.get("package", key) if isinstance(spec, dict) else key
             names.setdefault(name, kind)
     return names
@@ -146,7 +172,7 @@ for name, crate in sorted(crates.items()):
             head = open(licence_file, encoding="utf-8").read(400)
             if "Apache License" not in head or "Version 2.0" not in head:
                 fail(f"{os.path.relpath(licence_file, root)}: not the Apache License, Version 2.0 text")
-        for dep, kind in sorted(dependency_names(crate["data"]).items()):
+        for dep, kind in sorted(dependency_names(rel, crate["data"], crate["shared"]).items()):
             other = crates.get(dep)
             if other is not None and dep != name and other["licence"] == "AGPL-3.0-only":
                 fail(f"{rel}: the Apache-2.0 crate {name} depends on the AGPL-3.0-only crate {dep} ({kind})")

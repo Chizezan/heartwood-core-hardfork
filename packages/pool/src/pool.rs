@@ -46,12 +46,13 @@ use heartwood_transactions::pool_query::{
 };
 
 use crate::admission::{self, Judgement};
-use crate::check_budgets::{OffNonceChecks, Source, UncheckedViews};
+use crate::check_budgets::{FailedOffers, OffNonceChecks, Source, UncheckedViews};
 use crate::errors::{AddError, PoolCode, Refusal, StorageError};
 use crate::evidence_checks::EvidenceChecks;
 use crate::index::{Index, Pooled, Walk, escrow_claim_ids};
 use crate::nonce_reservation::SwapVerdict;
 use crate::options::{OVER_LIMIT_PER_SENDER, Options};
+use crate::refused_bytes::{Grounds, RefusedBytes, bytes_of};
 use crate::rows::{self, BlockWork, Work};
 use crate::storage::{Storage, StoredTransaction};
 use crate::validator_versions::ValidatorVersions;
@@ -64,7 +65,8 @@ pub const UNCONFIRMED_REPLY_MAX: usize = 1_000;
 /// was verified before its view and holds) a sender may have at one tip before the pool answers it
 /// `view_unavailable` (`Retry`) without building its view (`docs/spec/operations.md` section 3). A
 /// swap refused for its offer's signature counts among them, although its sender is blamed. A
-/// refusal of a transaction whose witness was not verified first is not counted.
+/// refusal of a transaction whose witness was not verified first is not counted, nor is one given
+/// again for the same bytes at the same tip.
 pub const REFUSAL_BUDGET: usize = 8;
 
 /// `block.maxTransactions` when the milestone does not set it.
@@ -170,6 +172,17 @@ impl Env<'_> {
     /// The height of the tip.
     fn tip(&self) -> u32 {
         self.apply.height.saturating_sub(1)
+    }
+
+    /// What the rules judge a transaction on besides its bytes.
+    fn grounds(&self) -> Grounds {
+        Grounds {
+            tip: self.tip(),
+            values: self.apply.params.height(),
+            round: self.finality.map(|finality| finality.round),
+            slots: self.slots,
+            finalized: self.apply.finalized_height,
+        }
     }
 }
 
@@ -298,6 +311,8 @@ pub struct Pool {
     storage: Storage,
     index: Index,
     evidence_checks: EvidenceChecks,
+    /// The refusals that stand for the tip, by the bytes they were given for.
+    refused_bytes: RefusedBytes,
     /// The refusals no one is blamed for that each sender has had at `refusals_tip`.
     refusals: BTreeMap<[u8; 32], usize>,
     /// The tip `refusals` counts at.
@@ -306,8 +321,11 @@ pub struct Pool {
     views_built: AtomicU64,
     /// The witness checks left at the tip for transactions whose nonce is not their sender's next.
     off_nonce: OffNonceChecks,
+    /// The swaps of each peer and each client of the API refused at the tip for their offer's
+    /// witness.
+    failed_offers: FailedOffers,
     /// The views each peer has had built at the tip for transactions whose witness was not
-    /// verified first.
+    /// verified first, and each client of the API for those of them that were refused.
     unchecked_views: UncheckedViews,
     /// How many witnesses the pool has verified before a sender's view.
     witness_checks: u64,
@@ -323,10 +341,12 @@ impl Pool {
             storage,
             index: Index::default(),
             evidence_checks: EvidenceChecks::keeping(),
+            refused_bytes: RefusedBytes::default(),
             refusals: BTreeMap::new(),
             refusals_tip: 0,
             views_built: AtomicU64::new(0),
             off_nonce: OffNonceChecks::default(),
+            failed_offers: FailedOffers::default(),
             unchecked_views: UncheckedViews::default(),
             witness_checks: 0,
         })
@@ -411,8 +431,8 @@ impl Pool {
     }
 
     /// [`Pool::add_batch`] for a batch that came from `source`: the checks the pool runs to
-    /// refuse an entry are bounded for each peer (`EVIDENCE_CHECK_BUDGET`,
-    /// `OFF_NONCE_CHECK_BUDGET_PER_PEER`).
+    /// refuse an entry are bounded for each peer and for each client of the API
+    /// (`EVIDENCE_CHECK_BUDGET`, `OFF_NONCE_CHECK_BUDGET_PER_PEER`, `OFFER_CHECK_BUDGET`).
     pub fn add_batch_from(
         &mut self,
         source: Source,
@@ -422,7 +442,7 @@ impl Pool {
         let max = self.options.max_transactions_per_request;
         let max = match source {
             Source::Peer(_) => max.max(crate::options::PEER_BATCH),
-            Source::Local => max,
+            Source::Api(_) | Source::Local => max,
         };
         if entries.len() > max {
             return Err(AddError::TooManyEntries {
@@ -569,6 +589,26 @@ impl Pool {
             Ok(replaced) => replaced,
             Err(refusal) => return refused(Some(id), refusal),
         };
+        // Bytes refused before for a reason that stands for the tip are refused again as they were,
+        // before a signature is verified.
+        let bytes = bytes_of(&transaction);
+        if let Some(refusal) = self.refused_bytes.refusal(&bytes, ctx.grounds()) {
+            return refused(Some(id), refusal);
+        }
+        // A swap from a source whose offers failed too often at this tip is not verified.
+        if maker_of(&transaction.unsigned().operation).is_some()
+            && self.failed_offers.spent(source, ctx.tip())
+        {
+            return refused(Some(id), admission::failed_offers_spent());
+        }
+        // What the rules refuse at a nonce the confirmed state has used, or at the next one of a
+        // sender with nothing held, is judged on the confirmed state alone and stands for the tip.
+        // A nonce further ahead waits for what comes before it, which can change every answer.
+        let stands = views.confirmed().is_some_and(|ledger| {
+            let used = confirmed_nonce(ledger, &sender);
+            let nonce = transaction.unsigned().nonce;
+            nonce <= used || (self.index.queue_len(&sender) == 0 && nonce == used.saturating_add(1))
+        });
         // The witness is the cheapest decisive check: it is verified against the confirmed record
         // before the sender's view is built, and the refusal of one that does not hold counts
         // against whoever sent the transaction. Where it is not verified first, the sender's name
@@ -576,7 +616,12 @@ impl Pool {
         // against that sender.
         let witness_checked = match self.witness_first(source, &transaction, ctx, views) {
             Ok(checked) => checked,
-            Err(refusal) => return refused(Some(id), refusal),
+            Err(refusal) => {
+                if stands {
+                    self.refused_bytes.remember(bytes, &refusal);
+                }
+                return refused(Some(id), refusal);
+            }
         };
         // A nonce the confirmed state has already used is refused at stage 4 whatever the sender
         // has pending, so it is judged on the confirmed state alone: no view is built, and it is
@@ -657,15 +702,23 @@ impl Pool {
             room => room,
         };
         // Refusals of a transaction whose witness was not verified first are not counted against
-        // its sender, so the views built for the sender's held queue are bounded for the peer.
-        if !witness_checked
-            && !alone
-            && self.index.queue_len(&sender) > 0
-            && !self.unchecked_views.take(source, ctx.tip())
-        {
+        // its sender, so the views built for the sender's held queue are bounded for the source.
+        let unchecked = !witness_checked && !alone && self.index.queue_len(&sender) > 0;
+        if unchecked && !self.unchecked_views.take(source, ctx.tip()) {
             return refused(Some(id), admission::unchecked_views_spent());
         }
-        if let Err(refusal) = self.judge(&transaction, alone, witness_checked, online, ctx, views) {
+        if let Err((refusal, by_rules)) =
+            self.judge(&transaction, alone, witness_checked, online, ctx, views)
+        {
+            if refusal.reason == "offer_invalid_signature" {
+                self.failed_offers.charge(source);
+            }
+            if unchecked {
+                self.unchecked_views.refused(source);
+            }
+            if stands && by_rules {
+                self.refused_bytes.remember(bytes, &refusal);
+            }
             // A swap's failed offer counts too, although its sender is blamed: the node's own API
             // blames nobody.
             let counted = !refusal.attributable || refusal.reason == "offer_invalid_signature";
@@ -777,7 +830,8 @@ impl Pool {
     }
 
     /// The transaction on its view: the sender's queue applied, or for a claim or a used nonce
-    /// the confirmed state alone.
+    /// the confirmed state alone. With a refusal comes whether the rules gave it
+    /// ([`admission::judge`]).
     fn judge(
         &self,
         transaction: &Transaction<Operation>,
@@ -786,7 +840,7 @@ impl Pool {
         online: &dyn OnlineValidators,
         ctx: &Env<'_>,
         views: &mut Views<'_>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), (Refusal, bool)> {
         let sender = transaction.unsigned().sender;
         let pending = if alone {
             Vec::new()
@@ -809,7 +863,9 @@ impl Pool {
             admission::judge(&judgement, ledger)
         }) {
             Ok(verdict) => verdict,
-            Err(ViewError::Stale(..) | ViewError::Poisoned) => Err(admission::view_unavailable()),
+            Err(ViewError::Stale(..) | ViewError::Poisoned) => {
+                Err((admission::view_unavailable(), false))
+            }
         }
     }
 
@@ -1048,8 +1104,9 @@ impl Pool {
         if !self.options.enabled {
             return Ok(Changes::default());
         }
-        // A revert changes the state the evidence was judged on.
+        // A revert changes the state the evidence was judged on, and what was refused.
         self.evidence_checks.forget();
+        self.refused_bytes.forget();
         let rules = tx_rules(ctx.apply.params);
         let mut by_sender: BTreeMap<[u8; 32], Vec<Transaction<Operation>>> = BTreeMap::new();
         let mut evidence = Vec::new();

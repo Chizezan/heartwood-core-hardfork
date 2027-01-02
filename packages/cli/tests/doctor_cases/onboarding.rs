@@ -3,7 +3,7 @@
 
 use heartwood_cli::doctor::report::{Fact, Status};
 use heartwood_cli::doctor::seams::Subject;
-use heartwood_cli::doctor::sources::api::{ApiBlock, ApiSyncing};
+use heartwood_cli::doctor::sources::api::{ApiActivation, ApiBlock, ApiSyncing};
 use heartwood_cli::doctor::sources::procfs::{SocketRow, TcpState};
 use heartwood_cli::doctor::view::{Reason, RolePresence, Source, Unknown};
 
@@ -56,6 +56,23 @@ fn proof(median: u32, address: &str) -> FakeView {
     view
 }
 
+/// [`proof`] of a relay that sees 40 of 53 seats announce an activation its software does not know,
+/// and holds below it where `held`.
+fn announced(held: bool) -> FakeView {
+    let mut view = proof(100, "0.0.0.0:4003");
+    if let Ok(status) = view.api_status.as_mut() {
+        status.synced = !held;
+        status.activation = Some(ApiActivation {
+            height: 101,
+            protocol_version: 3,
+            seats: 40,
+            of: 53,
+            held,
+        });
+    }
+    view
+}
+
 /// The proof over `view`.
 fn sync_proof(name: &'static str, view: FakeView, status: Status, advice: &'static str) -> Case {
     case(name, "onboarding.sync-proof", view, RELAY, status, advice)
@@ -79,6 +96,8 @@ pub fn cases() -> Vec<Case> {
     no_sockets.sockets = Err(Unknown::new(Source::Sockets, Reason::NotBuilt));
     let mut odd_tip = proof(100, "0.0.0.0:4003");
     odd_tip.api_last_block = Ok(block(100, "{tip_id}"));
+    let mut no_status = proof(100, "0.0.0.0:4003");
+    no_status.api_status = Err(Unknown::new(Source::Api, Reason::Unparsed));
     let mut not_here = FakeView::new();
     not_here.roles_present = Ok(RolePresence {
         indexer: false,
@@ -125,6 +144,18 @@ pub fn cases() -> Vec<Case> {
             "not-ready",
         ),
         sync_proof(
+            "proof: holds below an activation",
+            announced(true),
+            Status::Fail,
+            "upgrade-required",
+        ),
+        sync_proof(
+            "proof: an activation is announced and the relay does not hold",
+            announced(false),
+            Status::Pass,
+            "ready",
+        ),
+        sync_proof(
             "proof: the API listens on loopback only",
             proof(100, "127.0.0.1:4003"),
             Status::Pass,
@@ -145,6 +176,12 @@ pub fn cases() -> Vec<Case> {
         sync_proof(
             "proof: block 2 is not readable",
             block_unread,
+            Status::Unknown,
+            "unknown",
+        ),
+        sync_proof(
+            "proof: the status is not readable",
+            no_status,
             Status::Unknown,
             "unknown",
         ),

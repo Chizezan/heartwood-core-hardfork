@@ -107,12 +107,14 @@ fn set_writes_every_variable_as_envfile_does() {
         fs::read_to_string(file(&instance)).unwrap(),
         "10=3\nb=changed\na=2\nc=4"
     );
-    // Only the file is left in the directory.
-    let names: Vec<_> = fs::read_dir(&instance.paths.config)
+    // Only the file and its lock are left in the directory.
+    let mut names: Vec<_> = fs::read_dir(&instance.paths.config)
         .unwrap()
         .flatten()
+        .map(|entry| entry.file_name())
         .collect();
-    assert_eq!(names.len(), 1);
+    names.sort();
+    assert_eq!(names, [".env", ".env.lock"]);
 }
 
 #[test]
@@ -188,6 +190,146 @@ fn set_refuses_a_variable_the_node_sets_before_it_reads_the_file_and_says_where_
     }
     assert!(set(&instance, "HEARTWOOD_ENV", "test").is_err());
     assert_eq!(fs::read_to_string(file(&instance)).unwrap(), "A=1\n");
+}
+
+/// Every change of commands that run at the same time is in the file: each waits for the one
+/// before it to have written.
+#[test]
+fn changes_made_at_the_same_time_are_all_kept() {
+    for round in 0..20 {
+        let instance = with_env(&format!("at-once-{round}"), Some("A=1\n"));
+        let done: Vec<Result<(), EnvError>> = std::thread::scope(|scope| {
+            let set_one = |k: u32| {
+                let instance = &instance;
+                scope.spawn(move || set(instance, &format!("KEY_{k}"), "x"))
+            };
+            let running: Vec<_> = (0..8).map(set_one).collect();
+            running.into_iter().map(|one| one.join().unwrap()).collect()
+        });
+        assert_eq!(done, vec![Ok(()); 8], "round {round}");
+        for k in 0..8 {
+            let kept = get(&instance, &format!("KEY_{k}")).unwrap();
+            assert_eq!(kept.as_deref(), Some("x"), "round {round}, KEY_{k}");
+        }
+    }
+}
+
+/// The wait has an end: a command that keeps the lock keeps the next from its change, which says
+/// so, and nothing is written. `config publish --force` replaces the same file, so it waits too.
+#[test]
+fn a_change_that_waits_too_long_is_refused_and_writes_nothing() {
+    let instance = with_env("held", Some("A=1\n"));
+    let lock = instance.paths.config.join(".env.lock");
+    let held = fs::File::create(&lock).unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    held.lock().unwrap();
+    let wanted = format!(
+        "another command is changing {}: try again when it has ended",
+        file(&instance).display()
+    );
+    std::thread::scope(|scope| {
+        let changed = scope.spawn(|| set(&instance, "B", "2").map_err(|e| e.to_string()));
+        let published = scope.spawn(|| {
+            let done = heartwood_cli::config::publish(&instance, true);
+            done.map(drop).map_err(|e| e.to_string())
+        });
+        assert_eq!(changed.join().unwrap(), Err(wanted.clone()));
+        assert_eq!(published.join().unwrap(), Err(wanted.clone()));
+    });
+    assert_eq!(fs::read_to_string(file(&instance)).unwrap(), "A=1\n");
+    assert!(!instance.paths.config.join("app.json").exists());
+    // Let go, it is free at once.
+    drop(held);
+    set(&instance, "B", "2").unwrap();
+}
+
+/// A mistyped name of a setting is refused with the reason, and so is one of the earlier node's
+/// that has no counterpart; a known name, a name without the node's prefix, and a file that holds
+/// such a line already are not.
+#[test]
+fn set_refuses_a_name_that_the_node_does_not_know() {
+    let instance = with_env("unknown-name", Some("HEARTWOOD_P2P_HOTS=1\n"));
+    for (key, why) in [
+        ("HEARTWOOD_P2P_HOTS", "no setting of the node has this name"),
+        (
+            "HEARTWOOD_DB_HOST",
+            "the database is a local SQLite file, not a server",
+        ),
+    ] {
+        let refused = set(&instance, key, "46111").unwrap_err().to_string();
+        assert_eq!(refused, format!("{key} is not read from .env: {why}"));
+        assert_eq!(
+            fs::read_to_string(file(&instance)).unwrap(),
+            "HEARTWOOD_P2P_HOTS=1\n"
+        );
+    }
+    for key in ["HEARTWOOD_P2P_PORT", "HEARTWOOD_P2P_HOST", "MY_OWN"] {
+        set(&instance, key, "46111").unwrap();
+        assert_eq!(get(&instance, key).unwrap().as_deref(), Some("46111"));
+    }
+}
+
+/// The names of the API's settings, which `app.json` holds.
+const API_NAMES: [&str; 9] = [
+    "HEARTWOOD_API_HOST",
+    "HEARTWOOD_API_PORT",
+    "HEARTWOOD_API_DISABLED",
+    "HEARTWOOD_API_TRUST_PROXY",
+    "HEARTWOOD_API_RATE_LIMIT_DISABLED",
+    "HEARTWOOD_API_RATE_LIMIT_WHITELIST",
+    "HEARTWOOD_API_RATE_LIMIT_BLACKLIST",
+    "HEARTWOOD_API_RATE_LIMIT_USER_LIMIT",
+    "HEARTWOOD_API_RATE_LIMIT_USER_EXPIRES",
+];
+
+/// `set` refuses a name of the API's settings without a word of the value, and the file stays.
+#[test]
+fn set_refuses_the_names_of_the_apis_settings() {
+    let instance = with_env("api-refused", Some("A=1\n"));
+    for key in API_NAMES {
+        let refused = set(&instance, key, "zq7391").unwrap_err().to_string();
+        let start = format!("{key} is not read from .env");
+        assert!(refused.starts_with(&start), "{refused}");
+        // The API's rate limit has no lists of addresses: there is no place to name.
+        let none = key.ends_with("LIST");
+        assert_eq!(refused.contains("app.json"), !none, "{refused}");
+        assert_eq!(refused == start, none, "{refused}");
+        assert!(!refused.contains("zq7391"), "{refused}");
+    }
+    let late = set(&instance, "HEARTWOOD_API_HOST zq7391", "1").unwrap_err();
+    assert!(!late.to_string().contains("zq7391"), "{late}");
+    assert_eq!(fs::read_to_string(file(&instance)).unwrap(), "A=1\n");
+}
+
+/// Lines under the names of the API's settings that are in the file already are shown by `list` and
+/// `get`, stay when another variable is set, and one taken out of the file is gone.
+#[test]
+fn lines_of_the_apis_settings_are_listed_kept_and_can_be_taken_out() {
+    let lines = API_NAMES.map(|name| format!("{name}=zq7391\n"));
+    let instance = with_env("api-lines", Some(&(lines.concat() + "A=1\n")));
+    let held = |there: &[&str]| {
+        let (vars, shown) = (list(&instance).unwrap(), list_text(&instance).unwrap());
+        for name in API_NAMES {
+            let has = there.contains(&name);
+            assert_eq!(
+                vars.contains(&(name.into(), "zq7391".into())),
+                has,
+                "{name}"
+            );
+            assert_eq!(shown.contains(&format!("{name} ")), has, "{shown}");
+            let got = get_text(&instance, name);
+            assert_eq!(got.is_ok_and(|text| text == "zq7391\n"), has, "{name}");
+        }
+    };
+    held(&API_NAMES);
+    set(&instance, "HEARTWOOD_P2P_PORT", "46111").unwrap();
+    set(&instance, "A", "2").unwrap();
+    held(&API_NAMES);
+    let text = fs::read_to_string(file(&instance)).unwrap();
+    fs::write(file(&instance), text.replace(&lines[1], "")).unwrap();
+    set(&instance, "A", "3").unwrap();
+    held(&[&API_NAMES[..1], &API_NAMES[2..]].concat());
+    assert_eq!(get(&instance, "A").unwrap().as_deref(), Some("3"));
 }
 
 #[test]
@@ -331,6 +473,20 @@ fn the_texts_of_the_commands() {
     // The reference's order: env-paths' keys, data first.
     assert!(rows[1].ends_with(&instance.paths.data.display().to_string()));
     assert!(rows[2].ends_with(&instance.paths.config.display().to_string()));
+}
+
+/// A key that no line of the file can hold is refused by `env get` with the words of `env set`, and
+/// not looked for: the answer that it does not exist would say that it could.
+#[test]
+fn get_refuses_a_key_that_the_file_cannot_hold() {
+    let instance = with_env("get-unwritable", Some("A=1\nHEARTWOOD_P2P_HOTS=2\n"));
+    for key in ["K=V", "K:V", "K#V", "K\nV", "K\rV", "K\u{2028}V"] {
+        let refused = get_text(&instance, key);
+        assert_eq!(refused, Err(EnvError::Unwritable("key")), "{key:?}");
+        assert_eq!(set_text(&instance, key, "x"), refused, "{key:?}");
+    }
+    // A line that is there stays readable under a name that `env set` would refuse.
+    assert_eq!(get_text(&instance, "HEARTWOOD_P2P_HOTS").unwrap(), "2\n");
 }
 
 #[test]

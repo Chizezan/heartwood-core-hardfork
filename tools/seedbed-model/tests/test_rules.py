@@ -350,6 +350,17 @@ class KeyIntroduction(unittest.TestCase):
                     check_key_introduction(st, k)
                 self.assertEqual(cm.exception.code, want)
 
+    def test_a_repeated_first_transaction_meets_the_rows_with_the_key_it_bound(self):
+        """docs/spec/operations.md section 3, stage 4: the roles of a carried key come first, whether or not the account has a
+        record already, then the fee floor and the nonce."""
+        first = {"kind": "transfer", "sender": "kay", "nonce": 1, "fee": "auto", "memo": "",
+                 "body": {"asset": "ROOT", "items": [{"amount": "1", "recipient": "carol"}]}}
+        w = World().setup([{"fund": {"account": "kay", "amount": str(1000 * ROOT)}}])
+        at = lambda h: {"height": h, "slot": h, "finalized_height": 0}
+        self.assertTrue(w.run_tx(first, at(20))["result"].get("ok"))
+        for fee in ("auto", "1"):
+            self.assertEqual(w.run_tx({**first, "fee": fee}, at(21))["result"], {"error": "key_in_use"}, fee)
+
 
 class ExitReader(unittest.TestCase):
     """How a third party reads a burn: from the transaction bytes alone."""

@@ -90,7 +90,9 @@ on the machine that forges. It is the layout to practise with.
 **B. The forger apart, failover relays.** The forger on a host of its own that opens no port, linked over a
 private link to two or three relays it names by address and node id (operating guide, sections 9 and 16).
 The relays' `remoteAccess` lists only the forger's address. A relay down or flooded costs the forger its
-first choice and not its slot: it goes to the next. The forger link is authenticated by the consensus key,
+first choice and not its slot: it goes to the next. A relay that answers, but so slowly that no time is
+left for the block, costs the forger one slot: it then uses the next relay that is ready until the first
+one answers quickly again. The forger link is authenticated by the consensus key,
 so the relays admit no one else to the internal routes.
 
 **C. A private relay behind sentries.** The relay that proves the validator's node key runs privately: it
@@ -110,7 +112,9 @@ what makes a block valid. Keys not named here keep the defaults of the operating
    (sealed, operating guide section 8). They hold no `validators.json` and host no validator. Give each
    `relayRole: "sentry"` and a `hiddenPeers` list naming the private relay: its address, an address with
    a prefix length, or its node id (64 lowercase hexadecimal digits). A sentry refuses to start with the
-   role and an empty `hiddenPeers`, because it would otherwise name the private relay in its answers.
+   role and an empty `hiddenPeers`, because it would otherwise name the private relay in its answers. When
+   the private relay shares its public address with another node, name it by that address as well as by
+   its node id: the node id alone is not enough there.
 
 ```json
 {
@@ -210,7 +214,9 @@ provisional defaults and will be tuned using public testnet flood and sentry tel
 
 A node picks the peers it connects out to so that no address block holds more than a few of its outbound
 links, and the emptiest blocks are served first, so that an attacker who controls one block cannot be most
-of a node's outbound peers. The spread is by block (/24 for IPv4, /48 for IPv6). It does not spread by
+of a node's outbound peers. Every peer the node holds counts for its block, one that connected to the node
+too: while a block holds two peers, discovery connects out to no further one there.
+The spread is by block (/24 for IPv4, /48 for IPv6). It does not spread by
 hosting provider: the table of address blocks to providers does not exist yet, and a provider is an open
 item. Two measures are yours: choose seeds in more than one block and more than one provider
 (`peers.json`), and run your failover relays at different providers. Provider-level outbound spread remains
@@ -245,14 +251,18 @@ first and main source of peers, and treat a source as a hint list only.
   tunnel addresses only. The forger opens no port, so its host needs no inbound rule except SSH from your
   own addresses.
 - **Clocks.** NTP or chrony on every host; the forger refuses to sign a slot more than one slot from its
-  clock. `heartwood doctor` checks `clock.sync`; `clock.vs-chain` reads the node's store window, which a
-  running relay does not give the doctor, so on a relay it does not judge.
+  clock. `heartwood doctor` checks `clock.sync`; `clock.vs-chain` is not built yet (operating
+  guide, section 22), so the doctor always skips it. A relay warns in its log when the middle one of the
+  last five new blocks of its peers came half a block time or more from the start of its slot (`This
+  host's clock and the chain are about ... s apart`): its clock may be wrong, or those of the hosts that
+  forge. `heartwood doctor` finds the line in `clock.symptoms`.
 - **One operator, one validator's hosts.** The relay, the forger and the failover relays all work for one
   validator (operating guide, section 1).
 - **Watch.** `heartwood doctor` (also with `--json` for your own tooling) reports the process, peers,
   sync, slots, quorum, network, clock, disk, configuration, version and host checks; the disk checks matter
-  because a node's own log is bounded (rotated by date and at 25 MiB, with at most 10 rotated files and 100 MiB), and the database only grows. Missed slots
-  show in `slots.missed`.
+  because a node's own log is bounded (rotated by date and at 25 MiB, with at most 10 rotated files and 100 MiB), and the database only grows. The
+  doctor's `slots.missed` is not built yet and always skipped: see a validator's missed slots with the indexer's
+  `/search/missed-slots` and its `validator_identifier` ([indexer.md](spec/indexer.md), section 2.5).
 - **Upgrade before activation heights**, relays one at a time, the forger last (operating guide, section
   19). A node whose version is below a milestone's floor is cut off at that height.
 - **Reports.** Report a security problem privately, not in public (operating guide, section 21).

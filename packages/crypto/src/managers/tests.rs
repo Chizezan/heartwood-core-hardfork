@@ -407,6 +407,51 @@ fn canonical_for_test(map: &Map<String, Value>, values: &Values) -> String {
     config::canonical_text(map, values)
 }
 
+/// A parser keeps the last of two values, so a file would not say what a reader from the top sees.
+#[test]
+fn a_name_given_twice_in_a_file_is_refused_with_the_name() {
+    let network = |more: &str| {
+        let text = format!(
+            r#"{{"name": "d", "chainId": 5, "hrp": "tice", "epoch": "2026-01-01T00:00:00Z"{more}}}"#
+        );
+        Network::load(&text).map(|network| network.chain_id)
+    };
+    let milestones = |more: &str| {
+        let text = format!(r#"{{"milestones": [{{"height": 1, "feeBasisPoints": 9000{more}}}]}}"#);
+        Milestones::load(&text, Hrp::Tice).map(|file| file.entries().len())
+    };
+    let checkpoint = |more: &str| {
+        let id = "ab".repeat(32);
+        let text = format!(r#"{{"height": 9, "blockId": "{id}", "finalizedHeight": 9{more}}}"#);
+        Checkpoint::load(&text).map(|checkpoint| checkpoint.height)
+    };
+    assert_eq!(
+        (network(""), milestones(""), checkpoint("")),
+        (Ok(5), Ok(1), Ok(9))
+    );
+    let refusals = [
+        (network(r#", "chainId": 7"#).err(), "chainId"),
+        (
+            milestones(r#", "feeBasisPoints": 0"#).err(),
+            "feeBasisPoints",
+        ),
+        (checkpoint(r#", "height": 5"#).err(), "height"),
+        // The same name, spelt with an escape.
+        (checkpoint(r#", "h\u0065ight": 5"#).err(), "height"),
+    ];
+    for (refusal, name) in refusals {
+        let refusal = refusal.expect(name);
+        assert_eq!(refusal.code, ConfigCode::BadJson, "{name}");
+        assert_eq!(
+            refusal.detail,
+            format!("the name {name:?} is given twice in one object")
+        );
+    }
+    // The same name in two entries is no repeat.
+    let text = r#"{"milestones": [{"height": 1}, {"height": 2}]}"#;
+    assert!(Milestones::load(text, Hrp::Tice).is_ok());
+}
+
 #[test]
 fn network_scope_keys_do_not_change_a_fingerprint() {
     let base = |extra: Value| {
@@ -427,10 +472,10 @@ fn network_scope_keys_do_not_change_a_fingerprint() {
 #[test]
 fn an_entry_takes_effect_at_the_first_round_start() {
     let text = json!({"milestones": [
-        {"height": 1, "activeValidators": 5, "blockTime": 8},
-        {"height": 6, "blockTime": 9},
-        {"height": 7, "blockTime": 10},
-        {"height": 20, "blockTime": 11},
+        {"height": 1, "activeValidators": 5, "validator.revokeDelay": 8},
+        {"height": 6, "validator.revokeDelay": 9},
+        {"height": 7, "validator.revokeDelay": 10},
+        {"height": 20, "validator.revokeDelay": 11},
     ]})
     .to_string();
     let milestones = Milestones::load(&text, Hrp::Tice).expect("loads");
@@ -440,7 +485,7 @@ fn an_entry_takes_effect_at_the_first_round_start() {
         .map(Params::effective_height)
         .collect();
     assert_eq!(effective, [1, 6, 11, 21]);
-    let at = |height: u32| milestones.at(height).block_time;
+    let at = |height: u32| milestones.at(height).revoke_delay;
     assert_eq!(
         [at(0), at(1), at(5), at(6), at(10), at(11), at(20), at(21)],
         [
@@ -664,26 +709,50 @@ fn a_file_by_slot_refuses_a_block_time_other_than_the_firsts() {
     Milestones::load(&same.to_string(), Hrp::Tice).expect("loads");
 }
 
-/// The previous release's files still load: with no entry setting `finality.roundsBySlot` to
-/// `true` a changing `blockTime` is accepted exactly as before, also next to a `false` switch.
+/// A file by height that sets another `blockTime` in a later entry is refused as a file by slot is:
+/// the check that a block follows its parent reads the first entry's value, the state and the
+/// forger the one at the block's height. The refusal names the entry and both values, by both
+/// loaders. The same value again, and an entry that names no block time, still load.
 #[test]
-fn a_file_by_height_keeps_accepting_a_changing_block_time() {
-    for list in [
-        json!([{"height": 1, "blockTime": 8},
-               {"height": 9, "blockTime": 6}]),
-        json!([{"height": 1, "blockTime": 8, "finality.roundsBySlot": false},
-               {"height": 9, "blockTime": 6}]),
-        json!([{"height": 1},
-               {"height": 9, "blockTime": 10}]),
+fn a_file_by_height_refuses_a_block_time_other_than_the_firsts() {
+    let load = |list: &Value| {
+        let text = json!({"milestones": list}).to_string();
+        let loaded = Milestones::load(&text, Hrp::Tice);
+        assert_eq!(loaded, Milestones::load_seedbed(&text, Hrp::Tice, 27_668));
+        loaded
+    };
+    for (list, names) in [
+        (
+            json!([{"height": 1, "blockTime": 8},
+                   {"height": 9, "blockTime": 6}]),
+            "blockTime at height 9 is 6, but the first entry sets 8",
+        ),
+        (
+            json!([{"height": 1, "blockTime": 8, "finality.roundsBySlot": false},
+                   {"height": 5, "blockTime": 8},
+                   {"height": 9, "blockTime": 16}]),
+            "blockTime at height 9 is 16, but the first entry sets 8",
+        ),
+        (
+            json!([{"height": 1},
+                   {"height": 9, "blockTime": 10}]),
+            "blockTime at height 9 is 10, but the first entry sets none",
+        ),
     ] {
-        let loaded =
-            Milestones::load(&json!({"milestones": list}).to_string(), Hrp::Tice).expect("loads");
-        assert_eq!(
-            loaded.at(9).block_time,
-            list[1]["blockTime"]
-                .as_u64()
-                .map(|n| u16::try_from(n).unwrap())
-        );
+        let error = load(&list).expect_err("refused");
+        assert_eq!(error.code, ConfigCode::BlockTimeChanged, "{list}");
+        assert_eq!(error.code(), "block_time_changed");
+        assert!(error.detail.contains(names), "{error}");
+        // A chain with blocks under the later value is not told to write the first one there.
+        let blocks = "a chain that has blocks from this entry on cannot run on this release";
+        assert!(error.detail.contains(blocks), "{error}");
+    }
+    for list in [
+        json!([{"height": 1, "blockTime": 8}, {"height": 9, "blockTime": 8}]),
+        json!([{"height": 1, "blockTime": 8}, {"height": 9, "protocolVersion": 2}]),
+        json!([{"height": 1}, {"height": 9, "protocolVersion": 2}]),
+    ] {
+        load(&list).expect("loads");
     }
 }
 

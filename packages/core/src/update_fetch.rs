@@ -6,8 +6,9 @@
 //! - Only `https://` on port 443, and only the hosts of [`ALLOWED_HOSTS`]: `github.com`, which
 //!   answers a release asset with a redirect, and the host that serves the asset.
 //! - At most [`MAX_REDIRECTS`] redirects, each to an allowed host.
-//! - The answer must give its `Content-Length`, at most [`MAX_BODY`]; a body longer or shorter than
-//!   it says is refused.
+//! - The answer must give its `Content-Length`, at most the limit of the file asked for (at most
+//!   [`MAX_BODY`], the archive's), or it is refused before its body is read; a body longer or shorter
+//!   than it says is refused.
 //! - Each request ends within a total time, whatever the site does: [`HEAD_DEADLINE`] from the
 //!   connection to the end of the answer's headers, then the time [`body_deadline`] gives the body
 //!   by its `Content-Length` (a line of [`SLOWEST_LINE`] bytes a second meets it). Between two
@@ -91,9 +92,13 @@ impl HttpsSource {
 }
 
 impl Source for HttpsSource {
-    fn open(&mut self, name: &str) -> Result<(Box<dyn Read>, Option<u64>), UpdateError> {
+    fn open(
+        &mut self,
+        name: &str,
+        limit: u64,
+    ) -> Result<(Box<dyn Read>, Option<u64>), UpdateError> {
         let url = format!("{}/{name}", self.base);
-        let body = self.runtime.block_on(get(&self.connect, &url));
+        let body = self.runtime.block_on(get(&self.connect, &url, limit));
         let body = body.map_err(|message| UpdateError::Io { path: url, message })?;
         let length = body.len() as u64;
         Ok((Box::new(Cursor::new(body)), Some(length)))
@@ -143,10 +148,12 @@ async fn read_some(
 }
 
 /// One request to `target`: its status, its `Location`, and its body when the status is 200. The
-/// headers come within [`HEAD_DEADLINE`], the body within [`body_deadline`] of its length.
+/// headers come within [`HEAD_DEADLINE`], the body within [`body_deadline`] of its length. A body
+/// announced as longer than `limit` is refused unread.
 async fn exchange(
     connect: &Connect,
     target: &Target,
+    limit: u64,
 ) -> Result<(u16, Option<String>, Vec<u8>), String> {
     let head = timeout(HEAD_DEADLINE, head_of(connect, target)).await;
     let (mut stream, mut head, end) = head.map_err(|_| too_slow(HEAD_DEADLINE, "the answer"))??;
@@ -155,8 +162,8 @@ async fn exchange(
         return Ok((code, location, Vec::new()));
     }
     let length = length.ok_or("the answer gives no Content-Length")?;
-    if length > MAX_BODY {
-        return Err(format!("the file is larger than {MAX_BODY} bytes"));
+    if length > limit {
+        return Err(format!("the file is larger than {limit} bytes"));
     }
     let body = head.split_off(end + 4);
     let limit = body_deadline(length);
@@ -224,8 +231,9 @@ async fn body_of(
     }
 }
 
-/// The body at `url`, following at most [`MAX_REDIRECTS`] redirects, every hop an allowed host.
-pub async fn get(connect: &Connect, url: &str) -> Result<Vec<u8>, String> {
+/// The body at `url`, at most `limit` bytes, following at most [`MAX_REDIRECTS`] redirects, every
+/// hop an allowed host.
+pub async fn get(connect: &Connect, url: &str, limit: u64) -> Result<Vec<u8>, String> {
     let mut url = url.to_owned();
     for _ in 0..=MAX_REDIRECTS {
         let target = Target::parse(&url).map_err(|_| format!("{url} is not an https:// URL"))?;
@@ -236,7 +244,7 @@ pub async fn get(connect: &Connect, url: &str) -> Result<Vec<u8>, String> {
                 target.port
             ));
         }
-        match exchange(connect, &target).await? {
+        match exchange(connect, &target, limit).await? {
             (200, _, body) => return Ok(body),
             (301 | 302 | 303 | 307 | 308, Some(next), _) => url = next,
             (code, _, _) => return Err(format!("the site answered {code}")),
@@ -284,12 +292,14 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let connect = fake(replies, log.clone());
         let mut source = HttpsSource::new(connect, RELEASES, "v0.1.0-testnet.3").unwrap();
-        let body = source.open("SHA256SUMS").map(|(mut reader, length)| {
-            let mut bytes = Vec::new();
-            reader.read_to_end(&mut bytes).unwrap();
-            assert_eq!(length, Some(bytes.len() as u64));
-            bytes
-        });
+        let body = source
+            .open("SHA256SUMS", MAX_BODY)
+            .map(|(mut reader, length)| {
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes).unwrap();
+                assert_eq!(length, Some(bytes.len() as u64));
+                bytes
+            });
         let lines = log.lock().unwrap().clone();
         (body.map_err(|e| e.to_string()), lines)
     }
@@ -365,7 +375,7 @@ mod tests {
         let head = b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\n".to_vec();
         let connect = trickle(head, b"x".to_vec(), Duration::from_secs(20), 10_000);
         let started = tokio::time::Instant::now();
-        let error = get(&connect, URL).await.expect_err("too slow");
+        let error = get(&connect, URL, MAX_BODY).await.expect_err("too slow");
         assert!(
             error.contains("the file of 10000 bytes did not come within 61 s"),
             "{error}"
@@ -383,7 +393,7 @@ mod tests {
         let first = b"HTTP/1.1 200 OK\r\nX-Slow: ".to_vec();
         let connect = trickle(first, b"x".to_vec(), Duration::from_secs(20), 10_000);
         let started = tokio::time::Instant::now();
-        let error = get(&connect, URL).await.expect_err("too slow");
+        let error = get(&connect, URL, MAX_BODY).await.expect_err("too slow");
         assert!(
             error.contains("the answer did not come within 60 s"),
             "{error}"
@@ -403,7 +413,7 @@ mod tests {
         let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n").into_bytes();
         let every = Duration::from_millis(125);
         let connect = trickle(head, vec![7_u8; 4096], every, length / 4096);
-        let body = get(&connect, URL).await.expect("the whole file");
+        let body = get(&connect, URL, MAX_BODY).await.expect("the whole file");
         assert_eq!(body.len(), length);
     }
 
@@ -430,5 +440,66 @@ mod tests {
         let missing = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
         let (body, _) = fetch(vec![("github.com", missing)]);
         assert!(body.unwrap_err().contains("answered 404"));
+    }
+
+    /// A connection that announces a mebibyte for the file named `big` and a byte for any other,
+    /// and counts in `taken` the bytes of the big body that the reader let it send.
+    fn announcing(big: &'static str, taken: Arc<Mutex<usize>>) -> Connect {
+        Box::new(move |target: Target| {
+            let (big, taken) = (target.path.ends_with(big), taken.clone());
+            Box::pin(async move {
+                let (near, mut far) = tokio::io::duplex(1024);
+                tokio::spawn(async move {
+                    let mut request = vec![0_u8; 4096];
+                    let _ = far.read(&mut request).await;
+                    let length = if big { 1024 * 1024 } else { 1 };
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+                    let _ = far.write_all(head.as_bytes()).await;
+                    let piece = vec![b'x'; length.min(1024)];
+                    for _ in 0..length / piece.len() {
+                        if far.write_all(&piece).await.is_err() {
+                            return;
+                        }
+                        *taken.lock().unwrap() += if big { piece.len() } else { 0 };
+                    }
+                });
+                Ok(Box::new(near) as Box<dyn heartwood_p2p::transport::Stream>)
+            })
+        })
+    }
+
+    #[test]
+    fn a_small_file_announced_above_its_limit_is_refused_before_its_body_is_read() {
+        use heartwood_update::{ReleaseTag, TrustedKeys, channel::Channel, staging};
+        let tag = ReleaseTag::parse("v0.1.0-testnet.3").unwrap();
+        let keys = TrustedKeys::pinned().unwrap();
+        let root = std::env::temp_dir().join(format!("hw-update-limits-{}", std::process::id()));
+        for (big, limit) in [
+            ("channel-testnet.json", 16 * 1024),
+            ("channel-testnet.json.mldsa65.sig", 3_309),
+            ("SHA256SUMS", 64 * 1024),
+            ("SHA256SUMS.mldsa65.sig", 3_309),
+        ] {
+            let taken = Arc::new(Mutex::new(0));
+            let connect = announcing(big, taken.clone());
+            let mut source = HttpsSource::new(connect, RELEASES, "any").unwrap();
+            let error = match big.starts_with("channel") {
+                true => Channel::fetch(&mut source, &keys, "testnet", 0).unwrap_err(),
+                false => staging::stage_release(&root, &tag, &mut source, &keys).unwrap_err(),
+            };
+            let (error, taken) = (error.to_string(), *taken.lock().unwrap());
+            assert!(
+                error.contains(&format!("larger than {limit} bytes")),
+                "{big}: {error}"
+            );
+            assert!(taken <= 4 * 1024, "{big}: {taken} bytes of the body");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+        // A file of exactly its limit is read.
+        let whole = vec![b'x'; 64 * 1024];
+        let connect = fake(vec![("github.com", ok(&whole))], Arc::default());
+        let mut source = HttpsSource::new(connect, RELEASES, "any").unwrap();
+        let read = staging::read_small(&mut source, "SHA256SUMS", 64 * 1024);
+        assert_eq!(read.unwrap().len(), whole.len());
     }
 }

@@ -30,9 +30,10 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use crate::errors::ProcessError;
+use crate::instance::instance_options;
 use crate::process::Stopped;
 use crate::seams::Instance;
-use crate::service::{Manager, enabled_link, unit_file};
+use crate::service::{Manager, enabled_link, unit_file, unit_words};
 use crate::supervisor::manager::{ManagerRecord, Scope, unit_name};
 use crate::supervisor::signals::is_locked;
 
@@ -50,7 +51,7 @@ const SETTLE_CHECKS: u32 = 4;
 
 /// How many times the manager may start a unit's node again, after this command started it (or
 /// first looked at it), before a wait for that node gives up ([`UnitNode::failing`]).
-const RESTARTS_GIVEN_UP: u32 = 3;
+pub(crate) const RESTARTS_GIVEN_UP: u32 = 3;
 
 /// The count of restarts (`NRestarts`) each unit had when this command started it or first looked
 /// at it since ([`UnitNode::failing`]), by the unit's name.
@@ -215,6 +216,36 @@ pub fn unit_node(
     Ok(file.map(|(unit, scope, file)| node(unit, scope, Some(file))))
 }
 
+/// What a status says of `instance` when it does not run and its unit is `failed`: the manager
+/// starts it no more, and a start is refused while its start limit lasts. The line names the unit,
+/// its journal and the way back. `None` otherwise, and when the manager does not answer.
+pub fn given_up(instance: &Instance) -> Option<String> {
+    if is_locked(&instance.lock_path()).ok()? {
+        return None;
+    }
+    let unit = unit_node(instance, &mut |_| {}).ok()??;
+    let values = unit.show(&["ActiveState", "NRestarts", "Result"])?;
+    if values.get("ActiveState")? != "failed" {
+        return None;
+    }
+    let sudo = match unit.scope == Scope::System && !nix::unistd::geteuid().is_root() {
+        true => "sudo ",
+        false => "",
+    };
+    let options = instance_options(&instance.token, &instance.network);
+    let role = instance.role;
+    Some(format!(
+        "{}: the service manager has given up on it and does not start it again: its unit {} is \
+         failed ({}). See `{}` and repair the cause, then run `{sudo}{}` and `heartwood {role} \
+         start{options}`",
+        instance.name(),
+        unit.unit,
+        values.get("Result").map_or("unknown", String::as_str),
+        unit.journal_command(),
+        unit.systemctl_words("reset-failed").join(" "),
+    ))
+}
+
 /// Whether the login session's variables `systemctl --user` needs are there: the runtime
 /// directory (which must exist), and the session bus (its address, or the bus socket in the runtime directory, where
 /// systemctl looks when the address is not set).
@@ -246,11 +277,17 @@ fn reads_system_journal() -> bool {
 impl UnitNode {
     /// The words of a `systemctl` call of `verb` on this unit.
     pub(crate) fn systemctl_words(&self, verb: &str) -> Vec<String> {
+        self.systemctl_call(verb, &[])
+    }
+
+    /// [`UnitNode::systemctl_words`] with `options`, which stand before the unit.
+    fn systemctl_call(&self, verb: &str, options: &[&str]) -> Vec<String> {
         let mut words = vec!["systemctl".to_owned()];
         if self.scope == Scope::User {
             words.push("--user".into());
         }
-        words.extend([verb.to_owned(), self.unit.clone()]);
+        words.extend([verb].iter().chain(options).map(|word| (*word).to_owned()));
+        words.extend(unit_words(&self.unit));
         words
     }
 
@@ -260,9 +297,7 @@ impl UnitNode {
         if self.scope == Scope::User && session(&|name| std::env::var_os(name)).is_err() {
             return Vec::new();
         }
-        let mut words = self.systemctl_words("show");
-        let unit = words.pop().unwrap_or_default();
-        words.extend(["--property=DropInPaths".into(), "--value".into(), unit]);
+        let words = self.systemctl_call("show", &["--property=DropInPaths", "--value"]);
         let out = Command::new("systemctl")
             .args(words.iter().skip(1))
             .output();
@@ -317,9 +352,7 @@ impl UnitNode {
 
     /// The unit's main process, as the manager reports it; `None` when it names none.
     pub fn main_pid(&self) -> Option<u32> {
-        let mut words = self.systemctl_words("show");
-        let unit = words.pop().unwrap_or_default();
-        words.extend(["--property=MainPID".into(), "--value".into(), unit]);
+        let words = self.systemctl_call("show", &["--property=MainPID", "--value"]);
         let out = Command::new("systemctl")
             .args(words.iter().skip(1))
             .output()
@@ -331,9 +364,7 @@ impl UnitNode {
     /// The properties `names` of this unit, as `systemctl show --property=<names>` gives them (one
     /// `name=value` line each); `None` when the manager cannot be asked or does not answer.
     fn show(&self, names: &[&str]) -> Option<std::collections::BTreeMap<String, String>> {
-        let mut words = self.systemctl_words("show");
-        let unit = words.pop()?;
-        words.extend([format!("--property={}", names.join(",")), unit]);
+        let words = self.systemctl_call("show", &[&format!("--property={}", names.join(","))]);
         let out = Command::new("systemctl")
             .args(words.iter().skip(1))
             .output();
@@ -371,6 +402,38 @@ impl UnitNode {
         instance: &Instance,
         say: &mut dyn FnMut(String),
     ) -> Result<Option<u32>, ProcessError> {
+        self.start_with(instance, false, say)
+    }
+
+    /// [`Self::start`] in an undo, after this command's own stop. A start the manager refuses,
+    /// which leaves the unit `failed` (its start limit is used up), is made once more after one
+    /// `systemctl reset-failed`, never a third time. A system unit without root is refused with
+    /// both commands.
+    pub fn start_again(
+        &self,
+        instance: &Instance,
+        say: &mut dyn FnMut(String),
+    ) -> Result<Option<u32>, ProcessError> {
+        if self.scope == Scope::System && !nix::unistd::geteuid().is_root() {
+            let reason = format!(
+                "it runs under the system unit {}: run `sudo {}`, then `sudo {}` (heartwood never calls sudo)",
+                self.unit,
+                self.systemctl_words("reset-failed").join(" "),
+                self.systemctl_words("start").join(" ")
+            );
+            let name = instance.name();
+            return Err(ProcessError::Refused { name, reason });
+        }
+        self.start_with(instance, true, say)
+    }
+
+    /// [`Self::start`], or [`Self::start_again`] when `again`.
+    fn start_with(
+        &self,
+        instance: &Instance,
+        again: bool,
+        say: &mut dyn FnMut(String),
+    ) -> Result<Option<u32>, ProcessError> {
         if is_locked(&instance.lock_path())? {
             let name = instance.name();
             return Err(ProcessError::AlreadyRunning { name });
@@ -381,7 +444,13 @@ impl UnitNode {
                 self.unit
             ));
         }
-        self.systemctl(instance, "start", say)?;
+        let asked = self.systemctl(instance, "start", say);
+        if again && asked.is_err() && self.state() == "failed" {
+            self.systemctl(instance, "reset-failed", say)?;
+            self.systemctl(instance, "start", say)?;
+        } else {
+            asked?;
+        }
         self.started_now();
         self.settled(instance)?;
         Ok(self.main_pid())
@@ -730,6 +799,34 @@ pub fn log_through_unit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without root nothing is called for a system unit: the undo's refusal names both commands.
+    #[test]
+    fn an_undos_start_of_a_system_unit_without_root_names_the_reset_and_the_start() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let root = Path::new("/srv/test-home");
+        let flags = crate::instance::InstanceFlags {
+            token: None,
+            network: Some("devnet".into()),
+        };
+        let relay = crate::seams::Role::Relay;
+        let relay = crate::instance::resolve(relay, &flags, &|_| None, root, root).unwrap();
+        let unit = UnitNode {
+            unit: "heartwood-devnet-relay.service".into(),
+            scope: Scope::System,
+            file: None,
+            enabled: None,
+        };
+        let mut said = Vec::new();
+        let refused = unit.start_again(&relay, &mut |line| said.push(line));
+        let refused = refused.unwrap_err().to_string();
+        let commands = "run `sudo systemctl reset-failed heartwood-devnet-relay.service`, then \
+                        `sudo systemctl start heartwood-devnet-relay.service`";
+        assert!(refused.contains(commands), "{refused}");
+        assert_eq!(said, Vec::<String>::new());
+    }
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + use<> {
         let pairs: Vec<(String, OsString)> = pairs

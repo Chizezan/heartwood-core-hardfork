@@ -463,7 +463,12 @@ impl crate::Index {
             if let Some(history) = &mut self.history
                 && history
                     .reclaim
-                    .timed(db, bytes, &|| now.elapsed().as_micros())?
+                    .timed(db, bytes, &|| now.elapsed().as_micros())
+                    .map_err(|error| match error {
+                        // The connection is the index's: its way out is the index's too.
+                        sealing::DatabaseError::Damaged(text) => IndexError::Damaged(text),
+                        other => other.into(),
+                    })?
             {
                 return Ok(true);
             }

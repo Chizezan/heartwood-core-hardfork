@@ -13,7 +13,8 @@
 //!
 //! The life rule: a connection older than the longest life of a connection ([`EdgeLimits`]) is
 //! closed when it is idle between two requests, so that a client that asks one cheap question per
-//! idle time does not hold its place for ever.
+//! idle time does not hold its place for ever. An answer that waits for its client at that age goes
+//! on for one request time at the most.
 //!
 //! The idle rule: the idle timer starts again on every read or write that completes; a read or
 //! write that stays pending for the idle time fails. The request rule: the first byte read after
@@ -395,6 +396,8 @@ pub struct Guarded<Io> {
     request: Duration,
     /// When the request being read started; none between an answer and the next request.
     request_started: Option<Instant>,
+    /// Whether the last write waits for the client: an answer is on its way.
+    writing: bool,
     timer: Pin<Box<Sleep>>,
     /// The requests being served, and whether the last poll saw any.
     busy: Busy,
@@ -422,6 +425,7 @@ impl<Io> Guarded<Io> {
             idle: limits.idle_timeout,
             request: limits.request_timeout,
             request_started: None,
+            writing: false,
             timer: Box::pin(sleep(limits.idle_timeout.min(limits.max_connection_age))),
             busy: Busy::default(),
             was_busy: false,
@@ -490,17 +494,27 @@ impl<Io> Guarded<Io> {
         self.timer.as_mut().reset(idle_end.min(age_end));
     }
 
-    /// Whether the timer that fired means the connection must go: the idle time has passed, or
-    /// the connection is past its life and no request is half read. Otherwise the timer is set
-    /// to the next time that can matter.
+    /// Whether the timer that fired means the connection must go: the idle time has passed, the
+    /// connection is past its life and no request is half read and no answer on its way, or an
+    /// answer is still on its way one request time after the end of that life. Otherwise the timer
+    /// is set to the next time that can matter.
     fn expired(&mut self) -> bool {
         let now = Instant::now();
-        let idle_over = now >= self.last_progress + self.idle;
-        let old = now >= self.opened + self.max_age;
-        if idle_over || (old && self.request_started.is_none()) {
+        let idle_end = self.last_progress + self.idle;
+        let life_end = self.opened + self.max_age;
+        let answer_end = life_end + self.request;
+        let over = match self.writing {
+            true => now >= answer_end,
+            false => now >= life_end && self.request_started.is_none(),
+        };
+        if now >= idle_end || over {
             return true;
         }
-        self.timer.as_mut().reset(self.last_progress + self.idle);
+        let next = match self.writing {
+            true => idle_end.min(answer_end),
+            false => idle_end,
+        };
+        self.timer.as_mut().reset(next);
         false
     }
 
@@ -527,7 +541,11 @@ impl<Io> Guarded<Io> {
             }
             Poll::Pending if std::mem::take(&mut self.was_busy) => {
                 self.progressed();
-                let _ = self.timer.as_mut().poll(cx);
+                // A connection past its life has no time left: this task looks at it again at
+                // once, when the answer has been started.
+                if self.timer.as_mut().poll(cx).is_ready() {
+                    cx.waker().wake_by_ref();
+                }
                 Poll::Pending
             }
             Poll::Pending if self.timer.as_mut().poll(cx).is_ready() => {
@@ -580,6 +598,7 @@ impl<Io: AsyncWrite + Unpin> AsyncWrite for Guarded<Io> {
         let polled = Pin::new(&mut this.io).poll_write(cx, data);
         // The answer has started: the request was read.
         this.request_started = None;
+        this.writing = polled.is_pending();
         this.state.reading.store(false, Ordering::SeqCst);
         this.step(cx, polled, true)
     }
@@ -747,6 +766,89 @@ mod tests {
         let took = started.elapsed();
         assert!(took >= Duration::from_millis(140), "{took:?}");
         assert!(took < Duration::from_millis(2_000), "{took:?}");
+    }
+
+    /// One connection served by the HTTP server behind an edge with these limits: every request is
+    /// answered with `length` bytes. The client's end.
+    async fn served(edge: &EdgeLimits, length: usize) -> DuplexStream {
+        let (inner, mut clients) = memory(1);
+        let listener = EdgeListener::new(inner, edge, &[]);
+        let app = axum::Router::new().fallback(move || async move { "x".repeat(length) });
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        clients.remove(0)
+    }
+
+    /// Ask on `client` and read the answer `step` bytes every 10 ms until `most` bytes came or the
+    /// connection ends: the bytes read and the time it took.
+    async fn read_slowly(client: &mut DuplexStream, step: usize, most: usize) -> (usize, Duration) {
+        let started = Instant::now();
+        let asked = client.write_all(b"GET / HTTP/1.1\r\nhost: a\r\n\r\n").await;
+        assert!(asked.is_ok());
+        let (mut buffer, mut read) = (vec![0_u8; step], 0);
+        while read < most {
+            match client.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(count) => read += count,
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        (read, started.elapsed())
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_turns_old_under_an_answer_gives_the_whole_of_it_and_then_closes() {
+        let mut edge = limits(4, 5_000);
+        edge.max_connection_age = Duration::from_millis(100);
+        let mut client = served(&edge, 3_000).await;
+        let (read, took) = read_slowly(&mut client, 64, 3_000).await;
+        assert!(read >= 3_000, "cut after {read} bytes and {took:?}");
+        assert!(took >= Duration::from_millis(200), "{took:?}");
+        // The answer is out: the connection is idle between two requests, and past its life.
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut rest));
+        assert!(closed.await.is_ok(), "an old idle connection stayed open");
+    }
+
+    #[tokio::test]
+    async fn an_answer_on_an_old_connection_ends_at_the_latest_one_request_time_past_its_life() {
+        let mut edge = limits(4, 5_000);
+        edge.max_connection_age = Duration::from_millis(100);
+        edge.request_timeout = Duration::from_millis(300);
+        let mut client = served(&edge, 1_000_000).await;
+        // The client reads all the time, so the connection is never idle.
+        let (read, took) = read_slowly(&mut client, 16, usize::MAX).await;
+        assert!(read < 1_000_000);
+        assert!(took >= Duration::from_millis(350), "{took:?}");
+        assert!(took < Duration::from_millis(2_000), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_takes_nothing_of_an_answer_is_cut_whatever_the_age_of_its_connection() {
+        // The answer starts before the end of the connection's life, after it, and after the last
+        // time an answer may be under way at all.
+        for served_for in [0, 250, 700] {
+            let (inner, _clients) = memory(1);
+            let mut edge = limits(4, 200);
+            edge.max_connection_age = Duration::from_millis(200);
+            edge.request_timeout = Duration::from_millis(300);
+            let mut listener = EdgeListener::new(inner, &edge, &[]);
+            let (mut io, _) = listener.accept().await;
+            let mark = io.busy().enter();
+            let mut buffer = [0_u8; 1];
+            let waited = Duration::from_millis(served_for);
+            let read = tokio::time::timeout(waited, io.read(&mut buffer)).await;
+            assert!(read.is_err(), "a connection serving a request was cut");
+            drop(mark);
+            let started = Instant::now();
+            let answer = [b'x'; 1_000];
+            let written = tokio::time::timeout(Duration::from_secs(3), io.write_all(&answer)).await;
+            let written = written.unwrap_or_else(|_| panic!("held, served for {served_for} ms"));
+            assert_eq!(
+                written.map_err(|error| error.kind()),
+                Err(io::ErrorKind::TimedOut)
+            );
+            assert!(started.elapsed() < Duration::from_millis(1_500));
+        }
     }
 
     #[tokio::test]

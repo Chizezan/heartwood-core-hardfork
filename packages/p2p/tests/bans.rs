@@ -623,7 +623,7 @@ async fn a_499_keeps_the_socket_and_bans_nobody() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_500_ends_the_socket_and_bans_with_the_reference_text_when_it_closes() {
+async fn a_500_ends_the_socket_with_the_reference_text_and_bans_nobody() {
     let bench = Bench::new().await;
     let broken = ServerRefusal::new(500, "the store failed");
     bench
@@ -636,8 +636,51 @@ async fn a_500_ends_the_socket_and_bans_with_the_reference_text_when_it_closes()
         .await;
     assert_eq!(raw.next().await, Sent::Ended);
     sleep(Duration::from_millis(1)).await;
-    let reason = bench.server.ban_reason(peer(2));
-    assert_eq!(reason.as_deref(), Some("An internal server error occurred"));
+    assert_eq!(bench.server.ban_reason(peer(2)), None);
+    let hello = binary(&Message::client_hello(1));
+    let request = Message::request(2, RouteId::GetStatus, status_request(VERSION));
+    let end = session_end(&bench.fakes, peer(3), &[hello, binary(&request)]).await;
+    assert_eq!(end, terminated("An internal server error occurred"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_of_the_node_excuses_no_fault_of_the_peer() {
+    let bench = Bench::new().await;
+    bench.fakes.node.set_first_synced(Some(SYNCED));
+    let broken = ServerRefusal::new(500, "the store failed");
+    bench
+        .fakes
+        .handlers
+        .answer(RouteId::GetStatus, StubAnswer::Refuse(broken));
+    for last in 2..5 {
+        let mut raw = bench.raw(peer(last)).await.unwrap();
+        raw.hello().await;
+        raw.request(2, RouteId::GetStatus, status_request(VERSION))
+            .await;
+        assert_eq!(raw.next().await, Sent::Ended);
+        sleep(Duration::from_millis(1)).await;
+    }
+    // Wrong requests whose scores add up, a message that is none, and a socket with no request.
+    for _ in 0..4 {
+        refused_once(&bench, peer(2)).await;
+    }
+    let mut raw = bench.raw(peer(3)).await.expect("not banned");
+    raw.hello().await;
+    raw.frame(0x81, b"text").await;
+    assert_eq!(raw.next().await, Sent::Ended);
+    let mut raw = bench.raw(peer(4)).await.expect("not banned");
+    raw.hello().await;
+    drop(raw);
+    sleep(Duration::from_millis(1)).await;
+    let reasons = [2, 3, 4].map(|last| bench.server.ban_reason(peer(last)).unwrap_or_default());
+    assert_eq!(
+        reasons,
+        [
+            "IP unauthorised on internal route",
+            "Invalid message received",
+            "Did not make an endpoint request"
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]

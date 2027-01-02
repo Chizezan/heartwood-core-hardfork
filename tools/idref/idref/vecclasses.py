@@ -1282,7 +1282,7 @@ def gen_I04(ctx: Ctx) -> None:
     raw = bytearray(good[:248])
     raw[213] = 1
     cases.append((bytes(raw), (1,), "max_height_prevoted nonzero and 248 bytes: the length is judged first"))
-    for off, nm in ((213, "max_height_previously_forged"), (217 - 4, "max_height_prevoted")):
+    for off, nm in ((209, "max_height_previously_forged"), (217 - 4, "max_height_prevoted")):
         raw = bytearray(good)
         raw[off] = 1
         cases.append((bytes(raw), (1,), "%s nonzero" % nm))

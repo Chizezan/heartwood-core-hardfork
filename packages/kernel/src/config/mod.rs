@@ -21,7 +21,7 @@ pub use self::env::{Env, EnvError};
 pub use self::floor::{FloorError, FloorWarning};
 pub use self::names::{
     OldName, Renamed, check_config_dir, check_file_names, check_names, not_read_from_file,
-    replacement_for,
+    replacement_for, unread_in_file,
 };
 pub use self::peers::{PeerData, PeersError, PeersFile};
 pub use self::schema_id::{KeyProblem, SchemaError};

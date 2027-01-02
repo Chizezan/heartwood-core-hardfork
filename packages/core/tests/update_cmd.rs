@@ -27,6 +27,7 @@ use std::time::Duration;
 use heartwood_kernel::{Clock, SystemClock};
 
 use heartwood_primitives::mldsa::{self, MlDsaSeed};
+use heartwood_primitives::{Address, Hrp};
 
 mod hidepid_support;
 
@@ -166,6 +167,10 @@ impl Home {
         }
         for kind in ["CONFIG", "DATA", "CACHE", "LOG", "TEMP"] {
             command.env_remove(format!("HEARTWOOD_PATH_{kind}"));
+        }
+        // The address where a stand-in answers for the relay's own API, which no stub node opens.
+        if let Ok(address) = fs::read_to_string(self.dir.join("api-stand-in")) {
+            command.env("HEARTWOOD_TEST_API_STAND_IN", address);
         }
         command
     }
@@ -428,7 +433,7 @@ fn version_verbose_names_the_release_stamp_the_store_schema_and_the_index_schema
     let out = Command::new(BIN).args(["version", "--verbose"]).output();
     let stdout = ok(&out.unwrap());
     let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines[0], "0.2.3");
+    assert_eq!(lines[0], "0.2.4");
     assert_eq!(lines[1], "release: none (built without a release stamp)");
     assert!(lines[3].starts_with("features: ") && lines[3].contains("test-program"));
     assert!(lines[4].starts_with("store_schema: "), "{stdout}");
@@ -512,10 +517,9 @@ fn internal_parse_argv_refuses_a_start_whose_lists_the_relay_would_refuse() {
     let home = Home::new("parse-argv-lists");
     let config = home.dir.join("cfg");
     fs::create_dir_all(&config).unwrap();
-    let parse = |role: &str, options: &str| {
-        let p2p = format!(r#"[{{"package": "heartwood-p2p", "options": {options}}}]"#);
+    let parse_with = |role: &str, p2p: &str| {
         let app = format!(
-            r#"{{"core": {{"plugins": {p2p}}}, "relay": {{"plugins": {p2p}}}, "forger": {{"plugins": []}}}}"#
+            r#"{{"core": {{"plugins": {p2p}}}, "relay": {{"plugins": {p2p}}}, "forger": {{"plugins": []}}, "indexer": {{"plugins": {p2p}}}}}"#
         );
         fs::write(config.join("app.json"), app).unwrap();
         let mut command = Command::new(BIN);
@@ -525,7 +529,14 @@ fn internal_parse_argv_refuses_a_start_whose_lists_the_relay_would_refuse() {
         command.env("HEARTWOOD_PATH_CONFIG", &config);
         command.output().unwrap()
     };
-    for role in ["relay", "core"] {
+    let parse = |role: &str, options: &str| {
+        parse_with(
+            role,
+            &format!(r#"[{{"package": "heartwood-p2p", "options": {options}}}]"#),
+        )
+    };
+    for role in ["relay", "core", "indexer"] {
+        ok(&parse_with(role, "[]"));
         for key in ["whitelist", "blacklist"] {
             for (list, named) in [
                 (r#"["*", "203.0.113.0/24"]"#, "\"203.0.113.0/24\""),
@@ -560,6 +571,239 @@ fn internal_parse_argv_refuses_a_start_whose_lists_the_relay_would_refuse() {
         }
     }
     ok(&parse("forger", r#"{"whitelist": ["203.0.113.0/24"]}"#));
+}
+
+/// The roles a node's directory serves.
+const ROLES: [&str; 4] = ["relay", "core", "forger", "indexer"];
+
+/// What `internal parse-argv` says about the start of `role` with `flags`, in the configuration
+/// directory `config`.
+fn question(home: &Home, config: &Path, role: &str, flags: &[&str]) -> Output {
+    let mut command = home.built(&["internal", "parse-argv", "--", "/x/heartwood", role, "run"]);
+    command.args(flags).env("HEARTWOOD_PATH_CONFIG", config);
+    command.output().unwrap()
+}
+
+/// The configuration directory our own commands write for a development network, with a node key,
+/// one relay as the indexer needs it, and a checkpoint. Every role's question passes there.
+fn own_files(home: &Home) -> PathBuf {
+    let config = home.dir.join("cfg");
+    let run = |args: &[&str]| {
+        let mut command = home.built(args);
+        ok(&(command.env("HEARTWOOD_PATH_CONFIG", &config).output()).unwrap());
+    };
+    let (network, out) = (["--network", "devnet"], config.to_str().unwrap());
+    let generate = ["network", "generate", "--seed", "s", "--chain-only"];
+    run(&[&generate[..], &network, &["--out", out]].concat());
+    run(&[&["config", "publish"][..], &network].concat());
+    run(&[&["config", "node-key"][..], &network].concat());
+    let names = r#"{"token": "own", "network": "devnet"}"#;
+    fs::write(config.join("config.json"), names).unwrap();
+    let id = "ab".repeat(32);
+    let one = format!(r#"{{"list": [{{"ip": "203.0.113.5", "port": 27668, "nodeId": "{id}"}}]}}"#);
+    fs::write(config.join("peers.json"), one).unwrap();
+    let checkpoint = format!(r#"{{"height": 2, "blockId": "{id}", "finalizedHeight": 2}}"#);
+    fs::write(config.join("crypto/checkpoint.json"), checkpoint).unwrap();
+    for role in ROLES {
+        ok(&question(home, &config, role, &[]));
+        ok(&question(home, &config, role, &network));
+    }
+    config
+}
+
+/// Ask about every role while `file` of `config` holds `text`: refused with each of `words` for the
+/// roles `reads`, and passed for the others. The file is put back.
+fn asked_with(
+    home: &Home,
+    config: &Path,
+    (file, text_now): (&str, &str),
+    (reads, words): (&[&str], &[&str]),
+) {
+    let path = config.join(file);
+    let before = fs::read(&path).unwrap();
+    fs::write(&path, text_now).unwrap();
+    for role in ROLES {
+        let out = question(home, config, role, &[]);
+        if !reads.contains(&role) {
+            ok(&out);
+            continue;
+        }
+        let does_not = format!("this release does not start the {role} with it");
+        for part in words.iter().copied().chain([
+            &*does_not,
+            "correct the file, then run the update again",
+            "nothing was stopped",
+        ]) {
+            refused(&out, 2, part);
+        }
+    }
+    fs::write(&path, before).unwrap();
+}
+
+#[test]
+fn internal_parse_argv_refuses_a_start_that_reads_a_name_given_twice() {
+    let home = Home::new("parse-argv-names");
+    let config = own_files(&home);
+    let node = ["relay", "core", "indexer"];
+    for (file, name, reads) in [
+        ("config.json", "network", &ROLES[..]),
+        ("app.json", "relay", &ROLES),
+        ("peers.json", "list", &node),
+        ("crypto/network.json", "epoch", &ROLES),
+        ("crypto/milestones.json", "milestones", &ROLES),
+        ("crypto/genesisBlock.json", "id", &ROLES),
+        ("crypto/exceptions.json", "x", &ROLES),
+        ("genesis-manifest.json", "ceremonyNonce", &ROLES),
+        ("crypto/checkpoint.json", "height", &node),
+        ("node-key.json", "seed", &node),
+        // The relay reads whom it hosts.
+        ("validators.json", "format", &ROLES),
+    ] {
+        let text = fs::read_to_string(config.join(file)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let value = match value.get(name) {
+            Some(value) => format!("{name:?}: {value},"),
+            // The exceptions are empty.
+            None => format!("{name:?}: 1, {name:?}: 1"),
+        };
+        let twice = text.replacen('{', &format!("{{{value}"), 1);
+        let said = match file {
+            "node-key.json" => format!("it gives {name} twice"),
+            _ => format!("the name {name:?} is given twice in one object"),
+        };
+        let base = file.rsplit('/').next().unwrap();
+        asked_with(&home, &config, (file, &twice), (reads, &[base, &said]));
+    }
+    // No value of a key file is told.
+    for file in ["node-key.json", "validators.json"] {
+        let held = fs::read_to_string(config.join(file)).unwrap();
+        let (_, rest) = held.split_once("\"seed\": \"").unwrap();
+        let (seed, _) = rest.split_once('"').unwrap();
+        let twice = held.replacen("\"seed\"", &format!("\"seed\": \"{seed}\", \"seed\""), 1);
+        fs::write(config.join(file), twice).unwrap();
+        let out = question(&home, &config, "relay", &[]);
+        refused(&out, 2, "seed");
+        assert!(!text(&out.stderr).contains(seed), "{file}");
+        fs::write(config.join(file), held).unwrap();
+    }
+    // A config.json that no start reads, since both flags are given, stops nothing; nor does a file
+    // that is missing or that no start could read: that is the start's matter.
+    fs::write(
+        config.join("config.json"),
+        r#"{"token": "a", "token": "a"}"#,
+    )
+    .unwrap();
+    for role in ROLES {
+        let flags = ["--token", "own", "--network", "devnet"];
+        ok(&question(&home, &config, role, &flags));
+    }
+    fs::write(config.join("config.json"), r#"{"network": "devnet"}"#).unwrap();
+    for file in ["node-key.json", "validators.json", "peers.json", "app.json"] {
+        let path = config.join(file);
+        for broken in ["{", "[]", "{}"] {
+            fs::write(&path, broken).unwrap();
+            for role in ROLES {
+                ok(&question(&home, &config, role, &[]));
+            }
+        }
+        fs::remove_file(&path).unwrap();
+        for role in ROLES {
+            ok(&question(&home, &config, role, &[]));
+        }
+    }
+}
+
+#[test]
+fn internal_parse_argv_refuses_a_start_whose_key_file_lists_one_validator_twice() {
+    let home = Home::new("parse-argv-validators");
+    let config = own_files(&home);
+    let text = fs::read_to_string(config.join("validators.json")).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let first = file["validators"][0]["address"].as_str().unwrap();
+    let address = Address::parse(first, Hrp::Tice).unwrap();
+    for again in [address.to_text(Hrp::Ice), first.to_uppercase()] {
+        let mut twice = file.clone();
+        twice["validators"][1]["address"] = again.into();
+        let twice = twice.to_string();
+        let words = ["validators.json lists the validator", "twice"];
+        // A relay takes the two entries as one.
+        let reads = ["core", "forger"];
+        asked_with(
+            &home,
+            &config,
+            ("validators.json", &twice),
+            (&reads, &words),
+        );
+        // So does a core role without a forger.
+        let app = fs::read_to_string(config.join("app.json")).unwrap();
+        let mut none: serde_json::Value = serde_json::from_str(&app).unwrap();
+        let plugins = none["core"]["plugins"].as_array_mut().unwrap();
+        plugins.retain(|plugin| plugin["package"] != "heartwood-forger");
+        fs::write(config.join("validators.json"), &twice).unwrap();
+        fs::write(config.join("app.json"), none.to_string()).unwrap();
+        ok(&question(&home, &config, "core", &[]));
+        refused(&question(&home, &config, "forger", &[]), 2, "twice");
+        fs::write(config.join("validators.json"), &text).unwrap();
+        fs::write(config.join("app.json"), app).unwrap();
+    }
+}
+
+#[test]
+fn internal_parse_argv_refuses_an_indexer_whose_relay_is_no_single_address() {
+    let home = Home::new("parse-argv-one-relay");
+    let config = own_files(&home);
+    let text = fs::read_to_string(config.join("peers.json")).unwrap();
+    for wrong in ["203.0.113.5/32", "203.0.113.09"] {
+        let now = text.replace("203.0.113.5", wrong);
+        let named = format!("{wrong:?} in peers.json is no single address");
+        let words = [&*named, "write one address"];
+        asked_with(&home, &config, ("peers.json", &now), (&["indexer"], &words));
+    }
+    let mapped = text.replace("203.0.113.5", "::ffff:203.0.113.5");
+    asked_with(&home, &config, ("peers.json", &mapped), (&[], &[]));
+}
+
+#[test]
+fn internal_parse_argv_refuses_a_start_whose_milestones_change_the_block_time() {
+    let home = Home::new("parse-argv-block-time");
+    let config = own_files(&home);
+    let text = fs::read_to_string(config.join("crypto/milestones.json")).unwrap();
+    let mut file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let time = file["milestones"][0]["blockTime"].as_u64().unwrap();
+    let later = serde_json::json!({"height": 4_000_000_000_u32, "blockTime": time + 1});
+    file["milestones"].as_array_mut().unwrap().push(later);
+    let words = ["milestones.json: block_time_changed", "4000000000"];
+    let now = file.to_string();
+    asked_with(
+        &home,
+        &config,
+        ("crypto/milestones.json", &now),
+        (&ROLES, &words),
+    );
+}
+
+/// The files of a devnet's nodes, whose roles are a relay and a forger, or one core.
+#[cfg(feature = "devnet")]
+#[test]
+fn internal_parse_argv_passes_every_node_of_a_new_devnet() {
+    let home = Home::new("parse-argv-devnet");
+    let prefix = std::env::var("HEARTWOOD_DEVNET_PREFIX").unwrap_or_else(|_| "127.10.0".into());
+    for core in [false, true] {
+        let root = home.dir.join(format!("devnet-{core}"));
+        let mut args = vec!["devnet", "--dir", root.to_str().unwrap(), "init"];
+        args.extend(["--validators", "3", "--address-prefix", &prefix]);
+        args.extend(core.then_some("--core"));
+        ok(&home.built(&args).output().unwrap());
+        for node in ["node1", "node2", "node3"] {
+            let config = root.join(node).join("config");
+            assert!(config.join("node-key.json").is_file());
+            for role in ROLES {
+                ok(&question(&home, &config, role, &[]));
+                let flags = ["--token", node, "--network", "devnet"];
+                ok(&question(&home, &config, role, &flags));
+            }
+        }
+    }
 }
 
 #[test]
@@ -606,6 +850,47 @@ fn check_does_not_take_a_release_to_install_and_restart_is_not_one_of_the_role_f
         refused(&out, 2, "cannot be used with");
     }
     assert!(!home.update_dir().exists());
+}
+
+/// `--exit-code` tells the three good ends apart: 0 for nothing to do, 10 for a newer release that
+/// `--check` found, 11 for a release installed. Without it each of them ends with 0, and a failure
+/// ends with 1 in both cases.
+#[test]
+fn with_exit_code_the_status_says_whether_there_was_an_update() {
+    let home = Home::new("exit-code");
+    home.good_release();
+    let code = |args: &[&str], installed: Option<&str>| {
+        let mut update = built_updater(&home, args);
+        if let Some(tag) = installed {
+            update.env("HEARTWOOD_TEST_INSTALLED_TAG", tag);
+        }
+        update.output().unwrap().status.code()
+    };
+    let (older, newer) = (Some("v0.1.0-testnet.3"), Some("v0.3.0-testnet.1"));
+    for (args, installed, wanted) in [
+        (&["--check"][..], older, 10),
+        (&["--check", "--json"], None, 10),
+        (&["--check"], Some(TAG), 0),
+        (&["--check"], newer, 0),
+        (&["--yes"], Some(TAG), 0),
+        (&["--yes"], newer, 0),
+        (&["--yes", "--json"], older, 11),
+        (&["--yes", "--reinstall"], Some(TAG), 11),
+        (&["--yes", "--to", "v0.2.0"], older, 1),
+    ] {
+        let with = [args, &["--exit-code"]].concat();
+        assert_eq!(
+            code(&with, installed),
+            Some(wanted),
+            "{with:?} {installed:?}"
+        );
+        let plain = if wanted == 1 { 1 } else { 0 };
+        assert_eq!(code(args, installed), Some(plain), "{args:?} {installed:?}");
+    }
+    fs::remove_file(home.release().join("channel-testnet.json")).unwrap();
+    assert_eq!(code(&["--check", "--exit-code"], older), Some(1));
+    let out = rollback_with(&home, &["--exit-code"]);
+    refused(&out, 2, "cannot be used with");
 }
 
 #[test]
@@ -722,6 +1007,365 @@ fn a_missing_damaged_or_unreadable_channel_record_is_a_warning_and_written_anew(
     );
 }
 
+/// What a run says that could not read the record of the newest channel file accepted.
+const NOT_COMPARED: &str =
+    "the date of the channel file could not be compared with the newest one accepted here";
+
+#[test]
+fn a_run_that_cannot_read_the_channel_record_says_that_the_dates_were_not_compared() {
+    let home = Home::new("dates-not-compared");
+    home.good_release();
+    let private = |dir: &Path| {
+        let mut made = fs::DirBuilder::new();
+        made.recursive(true).mode(0o700).create(dir).unwrap();
+    };
+    private(&home.update_dir());
+    let seen = home.update_dir().join("channel-seen.json");
+    // No record yet: the first run, with nothing to compare.
+    let out = home.update(&["--check"]);
+    assert_eq!(ok(&out).trim(), format!("update available: none -> {TAG}"));
+    assert_eq!(text(&out.stderr), "");
+    // Damaged: said beside the result, with `--json` on standard error alone, and written anew.
+    fs::write(&seen, "not json").unwrap();
+    let out = home.update(&["--check"]);
+    let line = format!("update available: none -> {TAG} ({NOT_COMPARED})");
+    assert_eq!(ok(&out).trim(), line);
+    let said = text(&out.stderr);
+    assert!(
+        said.contains(NOT_COMPARED) && said.contains("written anew"),
+        "{said}"
+    );
+    fs::write(&seen, "not json").unwrap();
+    let out = home.update(&["--check", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&ok(&out)).unwrap();
+    assert_eq!(json.as_object().unwrap().len(), 5);
+    assert!(text(&out.stderr).contains(NOT_COMPARED));
+    // "up to date" never stands without it.
+    fs::write(&seen, "not json").unwrap();
+    let mut current = home.updater(&[]);
+    current.env("HEARTWOOD_TEST_INSTALLED_TAG", TAG);
+    let stdout = ok(&current.output().unwrap());
+    let line = format!("up to date: {TAG} ({NOT_COMPARED})");
+    assert!(stdout.lines().any(|said| said == line), "{stdout}");
+    let stdout = ok(&current.output().unwrap());
+    let line = format!("up to date: {TAG}");
+    assert!(stdout.lines().any(|said| said == line), "{stdout}");
+    // Where the check writes nothing, it does not say that it did.
+    let not_written = |out: &Output| {
+        assert!(ok(out).contains(NOT_COMPARED), "{}", text(&out.stdout));
+        let said = text(&out.stderr);
+        assert!(
+            said.contains(NOT_COMPARED) && !said.contains("written anew"),
+            "{said}"
+        );
+    };
+    fs::write(&seen, "not json").unwrap();
+    fs::set_permissions(home.update_dir(), fs::Permissions::from_mode(0o775)).unwrap();
+    not_written(&home.update(&["--check"]));
+    assert_eq!(fs::read_to_string(&seen).unwrap(), "not json");
+    // A directory that cannot be entered (root enters it all the same).
+    let root = home.bin().with_added_extension("d");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+    let entered = fs::read_dir(home.update_dir()).is_ok();
+    let out = home.update(&["--check"]);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    if !entered {
+        not_written(&out);
+    }
+}
+
+#[test]
+fn a_run_keeps_the_later_date_that_another_run_noted_meanwhile() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let home = Home::new("later-date");
+    home.good_release();
+    let mut made = fs::DirBuilder::new();
+    made.recursive(true)
+        .mode(0o700)
+        .create(home.update_dir())
+        .unwrap();
+    let seen = home.update_dir().join("channel-seen.json");
+    let later = format!(r#"{{"issued": {{"testnet": "{}"}}}}"#, utc(now() - 3600));
+    // The run's own file is older than that date, or dated ahead and so not noted yet.
+    for (args, issued) in [
+        (&["--check"][..], -86_400),
+        (&[][..], -86_400),
+        (&["--check"][..], 12 * 3600),
+        (&[][..], 12 * 3600),
+    ] {
+        home.channel(TAG, issued, 180);
+        // The run reads an empty record from a pipe; the later date is in place before it ends.
+        let _ = fs::remove_file(&seen);
+        assert!(
+            Command::new("mkfifo")
+                .arg(&seen)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut run = home.updater(args);
+        let run = run.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut run = run.spawn().unwrap();
+        const NONBLOCK: i32 = 0o4000;
+        let mut open = fs::OpenOptions::new();
+        let open = open.write(true).custom_flags(NONBLOCK);
+        let mut pipe = None;
+        for _ in 0..1200 {
+            pipe = open.open(&seen).ok();
+            if pipe.is_some() || run.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let mut pipe = pipe.expect("the run reads the record");
+        let next = home.dir.join("next.json");
+        fs::write(&next, &later).unwrap();
+        fs::rename(&next, &seen).unwrap();
+        pipe.write_all(br#"{"issued": {}}"#).unwrap();
+        drop(pipe);
+        let out = run.wait_with_output().unwrap();
+        match args.is_empty() {
+            true => refused(&out, 1, "no release stamp"),
+            false => assert!(ok(&out).contains("update available")),
+        }
+        assert_eq!(fs::read_to_string(&seen).unwrap(), later, "{args:?}");
+    }
+}
+
+/// The lock of the channel record in the update directory of `home`, held until it is dropped.
+fn hold_channel_record(home: &Home) -> fs::File {
+    let mut made = fs::DirBuilder::new();
+    made.recursive(true)
+        .mode(0o700)
+        .create(home.update_dir())
+        .unwrap();
+    let mut open = fs::OpenOptions::new();
+    let lock = open.create(true).append(true);
+    let lock = lock
+        .open(home.update_dir().join("channel-seen.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    lock
+}
+
+#[test]
+fn a_channel_file_dated_ahead_is_taken_and_noted_only_once_its_date_has_come() {
+    let home = Home::new("dated-ahead");
+    home.good_release();
+    drop(hold_channel_record(&home));
+    let seen = home.update_dir().join("channel-seen.json");
+    let taken = |args: &[&str]| {
+        let out = home.update(args);
+        match args.is_empty() {
+            true => refused(&out, 1, "no release stamp"),
+            false => assert!(ok(&out).contains("update available")),
+        }
+        assert!(!text(&out.stderr).contains("warning"), "{out:?}");
+    };
+    let older = |issued: i64| {
+        home.channel(TAG, issued, 180);
+        for args in [&["--check"][..], &[][..]] {
+            let out = home.update(args);
+            refused(&out, 1, "before the channel file already accepted here");
+        }
+    };
+    // Twelve hours ahead: taken by a check and by an update, and not noted.
+    for args in [&["--check"][..], &[][..]] {
+        home.channel(TAG, 12 * 3600, 180);
+        taken(args);
+        assert!(!seen.exists(), "{args:?}: {:?}", fs::read_to_string(&seen));
+        // The older valid file is taken after it, and noted.
+        home.channel(TAG, -86_400, 180);
+        taken(args);
+        let noted = fs::read_to_string(&seen).unwrap();
+        // The file dated ahead leaves that date as it is, which refuses what it refused before.
+        home.channel(TAG, 12 * 3600, 180);
+        taken(args);
+        assert_eq!(fs::read_to_string(&seen).unwrap(), noted, "{args:?}");
+        older(-2 * 86_400);
+        fs::remove_file(&seen).unwrap();
+    }
+    // Once its date has come the same file is noted, and the older one refused. The first check
+    // must end before that date, so a slow machine gets a later one.
+    for ahead in [5, 20, 80, 320] {
+        home.channel(TAG, ahead, 180);
+        let come = now() + u64::try_from(ahead).unwrap();
+        taken(&["--check"]);
+        if now() >= come {
+            let _ = fs::remove_file(&seen);
+            continue;
+        }
+        assert!(!seen.exists(), "{:?}", fs::read_to_string(&seen));
+        while now() <= come {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        taken(&["--check"]);
+        older(-86_400);
+        break;
+    }
+    assert!(seen.exists());
+    // A record that holds a date still to come stays, and goes on refusing what is before it.
+    let ahead = format!(r#"{{"issued": {{"testnet": "{}"}}}}"#, utc(now() + 3600));
+    fs::write(&seen, &ahead).unwrap();
+    older(-86_400);
+    home.channel(TAG, 7200, 180);
+    taken(&["--check"]);
+    assert_eq!(fs::read_to_string(&seen).unwrap(), ahead);
+    // A damaged record is said to be written anew only by a run that writes it.
+    fs::write(&seen, "not json").unwrap();
+    let out = home.update(&["--check"]);
+    assert!(ok(&out).contains(NOT_COMPARED));
+    assert!(!text(&out.stderr).contains("written anew"), "{out:?}");
+    assert_eq!(fs::read_to_string(&seen).unwrap(), "not json");
+}
+
+#[test]
+fn an_update_with_a_file_dated_ahead_needs_no_record_that_another_run_holds() {
+    let home = Home::new("dated-ahead-beside");
+    home.good_release();
+    home.channel(TAG, 12 * 3600, 180);
+    let held = hold_channel_record(&home);
+    let seen = home.update_dir().join("channel-seen.json");
+    // It has nothing to write, so it waits for no lock and says nothing of the record.
+    let out = home.update(&["--yes"]);
+    ok(&out);
+    let said = text(&out.stderr);
+    assert!(!said.contains("not remembered"), "{said}");
+    assert!(!seen.exists());
+    drop(held);
+}
+
+#[test]
+fn a_check_writes_no_record_while_another_run_holds_it_and_ends_as_ever() {
+    let home = Home::new("record-held-check");
+    home.good_release();
+    let held = hold_channel_record(&home);
+    let seen = home.update_dir().join("channel-seen.json");
+    let out = home.update(&["--check"]);
+    assert_eq!(ok(&out).trim(), format!("update available: none -> {TAG}"));
+    assert_eq!(text(&out.stderr), "");
+    assert!(!seen.exists());
+    // The file of the lock stays there and holds nobody up.
+    drop(held);
+    assert_eq!(text(&home.update(&["--check"]).stderr), "");
+    assert!(seen.exists());
+}
+
+#[test]
+fn an_update_and_a_rollback_go_on_while_the_channel_record_is_never_free() {
+    let home = Home::new("record-held-install");
+    home.good_release();
+    let held = hold_channel_record(&home);
+    let seen = home.update_dir().join("channel-seen.json");
+    let before = format!(
+        r#"{{"issued": {{"testnet": "{}"}}}}"#,
+        utc(now() - 9 * 86_400)
+    );
+    fs::write(&seen, &before).unwrap();
+    let ends = |mut command: Command| {
+        let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut run = command.spawn().unwrap();
+        for _ in 0..1200 {
+            if run.try_wait().unwrap().is_some() {
+                return run.wait_with_output().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = run.kill();
+        panic!("the run waits for the channel record");
+    };
+    let out = ends(home.updater(&["--yes"]));
+    ok(&out);
+    let said = text(&out.stderr);
+    assert!(
+        said.contains("the newest channel file accepted is not remembered"),
+        "{said}"
+    );
+    assert_eq!(fs::read_to_string(home.bin()).unwrap(), script(TAG, "none"));
+    let out = ends(rollback_command(&home, &[]));
+    ok(&out);
+    assert!(!text(&out.stderr).contains("channel"), "{out:?}");
+    assert_eq!(fs::read_to_string(&seen).unwrap(), before);
+    drop(held);
+}
+
+#[test]
+fn the_lock_file_of_a_run_that_was_killed_holds_nobody_up_and_is_no_finding() {
+    use std::io::BufRead;
+    let home = Home::new("record-lock-left");
+    home.good_release();
+    drop(hold_channel_record(&home));
+    let lock = home.update_dir().join("channel-seen.lock");
+    let mut holder = Command::new("sh")
+        .args([
+            "-c",
+            r#"exec 9>>"$0" && flock 9 && echo held && exec sleep 600"#,
+        ])
+        .arg(&lock)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut said = std::io::BufReader::new(holder.stdout.take().unwrap());
+    said.read_line(&mut line).unwrap();
+    assert_eq!(line, "held\n");
+    let seen = home.update_dir().join("channel-seen.json");
+    ok(&home.update(&["--check"]));
+    let held = !seen.exists();
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert!(held, "the holder held the lock");
+    ok(&home.update(&["--check"]));
+    assert!(seen.exists() && lock.exists());
+    let doctor = home.run(&["doctor", "--network", "testnet", "--json"]);
+    let said = [text(&doctor.stdout), text(&doctor.stderr)].concat();
+    assert!(serde_json::from_str::<serde_json::Value>(&text(&doctor.stdout)).is_ok());
+    assert!(!said.contains("channel-seen"), "{said}");
+    ok(&home.update(&["--yes"]));
+}
+
+#[test]
+fn a_check_by_another_user_than_the_binarys_leaves_no_file_behind() {
+    let home = Home::new("check-by-another");
+    home.good_release();
+    let mut made = fs::DirBuilder::new();
+    made.recursive(true)
+        .mode(0o700)
+        .create(home.update_dir())
+        .unwrap();
+    let files = || {
+        let files = fs::read_dir(home.update_dir()).unwrap();
+        files.map(|e| e.unwrap().file_name()).collect::<Vec<_>>()
+    };
+    let owner = fs::metadata(home.bin()).unwrap().uid();
+    let check = |user: u32| {
+        let mut check = home.updater(&["--check"]);
+        check.env("HEARTWOOD_TEST_USER_ID", user.to_string());
+        assert!(ok(&check.output().unwrap()).contains("update available"));
+    };
+    for user in [owner + 1, if owner == 0 { 65_534 } else { 0 }] {
+        check(user);
+        assert!(files().is_empty(), "{user}: {:?}", files());
+    }
+    check(owner);
+    assert!(files().contains(&"channel-seen.json".into()));
+}
+
+#[test]
+fn a_channel_record_its_user_cannot_read_is_replaced_by_the_next_check() {
+    let home = Home::new("record-not-readable");
+    home.good_release();
+    drop(hold_channel_record(&home));
+    let seen = home.update_dir().join("channel-seen.json");
+    fs::write(&seen, r#"{"issued": {}}"#).unwrap();
+    fs::set_permissions(&seen, fs::Permissions::from_mode(0o000)).unwrap();
+    ok(&home.update(&["--check"]));
+    assert_eq!(fs::metadata(&seen).unwrap().mode() & 0o777, 0o600);
+    assert!(fs::read_to_string(&seen).unwrap().contains("testnet"));
+    assert_eq!(text(&home.update(&["--check"]).stderr), "");
+}
+
 #[test]
 fn an_update_installs_the_release_and_keeps_the_old_binary_for_a_rollback() {
     let home = Home::new("install");
@@ -744,6 +1388,19 @@ fn an_update_installs_the_release_and_keeps_the_old_binary_for_a_rollback() {
         !home.update_dir().join(TAG).exists(),
         "the staging is removed"
     );
+}
+
+#[test]
+fn an_unstamped_binary_is_not_replaced_by_the_newest_when_asked_to_reinstall() {
+    let home = Home::new("reinstall-unstamped");
+    home.good_release();
+    let old = home.inode(&home.bin());
+    for args in [&["--reinstall"][..], &["--reinstall", "--yes"]] {
+        refused(&home.update(args), 1, "--reinstall cannot tell which");
+        assert_eq!(home.inode(&home.bin()), old, "{args:?}");
+    }
+    ok(&home.update(&["--to", TAG, "--yes"]));
+    assert_ne!(home.inode(&home.bin()), old);
 }
 
 /// `heartwood update --rollback --yes` of the home's binary, run by the built binary (the file in
@@ -874,6 +1531,99 @@ fn a_rollback_refuses_a_binary_put_in_place_after_the_update_and_keeps_it() {
     );
     assert_eq!(fs::read_to_string(home.bin()).unwrap(), hand);
     assert_eq!(home.inode(&prev), kept);
+}
+
+/// The end of a temporary file's name that no running process has as its pid.
+const GONE: &str = "4000000001";
+
+/// An update broken off after it had set `heartwood.prev` aside and put the binary in place there,
+/// and before it wrote its record: `--rollback` puts the file set aside back first, and then does
+/// what the record says.
+#[test]
+fn a_rollback_after_a_broken_off_update_finds_the_previous_binary_set_aside() {
+    let home = Home::new("rollback-set-aside");
+    home.good_release();
+    let old = home.inode(&home.bin());
+    ok(&home.update(&["--yes"]));
+    let prev = home.dir.join("bin/heartwood.prev");
+    let saved = home.dir.join(format!("bin/.heartwood.saved.{GONE}"));
+    fs::rename(&prev, &saved).unwrap();
+    fs::hard_link(home.bin(), &prev).unwrap();
+    ok(&rollback(&home));
+    assert_eq!(home.inode(&home.bin()), old);
+    assert!(!saved.exists() && !prev.exists());
+}
+
+/// What an update that was broken off left, the temporary files beside the binary and the folder of
+/// its download, is removed by the next update also when that finds nothing to do. What is not
+/// named exactly so stays, a link too, and so does everything while `--check` or an update that
+/// another one keeps out runs.
+#[test]
+fn an_update_with_nothing_to_do_removes_what_a_broken_off_one_left_and_nothing_else() {
+    let home = Home::new("swept-up-to-date");
+    home.good_release();
+    ok(&home.update(&["--yes"]));
+    let (bin, dir) = (home.dir.join("bin"), home.update_dir());
+    let mut left = Vec::new();
+    for what in ["new", "prev", "saved", "undo", "probe", "prev.prev"] {
+        left.push(bin.join(format!(".heartwood.{what}.{GONE}")));
+    }
+    left.push(dir.join(format!(".installed.json.saved.{GONE}")));
+    let staged = [dir.join(TAG), dir.join("v0.1.9-testnet.3")];
+    for folder in &staged {
+        fs::create_dir_all(folder.join("release")).unwrap();
+        left.push(folder.join("release/heartwood"));
+    }
+    let foreign = home.dir.join("foreign");
+    fs::create_dir_all(foreign.join("release")).unwrap();
+    let mut stays = vec![foreign.join("release/heartwood")];
+    for name in [
+        format!(".heartwood.new.{GONE}.txt"),
+        format!(".heartwood.other.{GONE}"),
+        format!(".heartwood2.new.{GONE}"),
+        format!("heartwood.new.{GONE}"),
+        ".heartwood.new.mine".to_owned(),
+        ".heartwood.new.".to_owned(),
+    ] {
+        stays.push(bin.join(name));
+    }
+    for folder in ["v0.1.9-testnet.3.kept", "0.1.9-testnet.3", "v0.1.9-rc.1"] {
+        fs::create_dir(dir.join(folder)).unwrap();
+        stays.push(dir.join(folder).join("notes"));
+    }
+    stays.push(dir.join("v0.1.8-testnet.1"));
+    for file in left.iter().chain(&stays) {
+        fs::write(file, "left").unwrap();
+    }
+    let link = dir.join("v0.1.7-testnet.1");
+    std::os::unix::fs::symlink(&foreign, &link).unwrap();
+    let there = |files: &[PathBuf]| files.iter().filter(|f| f.exists()).count();
+
+    let up_to_date = |args: &[&str]| {
+        let mut update = built_updater(&home, args);
+        update.env("HEARTWOOD_TEST_INSTALLED_TAG", TAG);
+        update.output().unwrap()
+    };
+    ok(&up_to_date(&["--check"]));
+    let held = heartwood_update::lock::acquire(&dir).unwrap();
+    refused(&up_to_date(&[]), 1, "another update is running");
+    drop(held);
+    assert_eq!(there(&left), left.len());
+
+    let stdout = ok(&up_to_date(&[]));
+    assert!(
+        stdout.contains(&format!("up to date: {TAG}")) && !stdout.contains("installed"),
+        "{stdout}"
+    );
+    let kept: Vec<_> = left.iter().chain(&staged).filter(|f| f.exists()).collect();
+    assert!(kept.is_empty(), "{kept:?}");
+    assert_eq!(there(&stays), stays.len());
+    assert!(link.is_symlink());
+    for name in ["installed.json", "lock"] {
+        assert!(dir.join(name).is_file(), "{name}");
+    }
+    // The previous binary is still there for a rollback.
+    ok(&rollback(&home));
 }
 
 #[test]
@@ -1939,6 +2689,62 @@ fn force_and_y_confirm_as_yes_does() {
     }
 }
 
+/// The names of the API's settings in `.env` are nothing to an update: it says and does what it does
+/// without them, and the new binary's look at the role's start (`internal parse-argv`) passes.
+#[test]
+fn an_update_goes_on_with_the_names_of_the_apis_settings_in_the_env_file() {
+    let limits = [
+        "DISABLED",
+        "WHITELIST",
+        "BLACKLIST",
+        "USER_LIMIT",
+        "USER_EXPIRES",
+    ];
+    let limits = limits.map(|name| format!("RATE_LIMIT_{name}"));
+    let names = ["HOST", "PORT", "DISABLED", "TRUST_PROXY"].map(String::from);
+    let lines = (names.into_iter().chain(limits)).map(|n| format!("HEARTWOOD_API_{n}=zq7391\n"));
+    let lines: String = lines.collect();
+    let said = [("env-plain", ""), ("env-api-names", lines.as_str())].map(|(test, more)| {
+        let home = Home::new(test);
+        home.channel(TAG, -86_400, 180);
+        home.publish(&wrapper(TAG), &home.key);
+        ok(&home.run(&["config", "publish", "--network", "testnet"]));
+        let config = home.dir.join("config/heartwood/testnet");
+        // The two files that the release does not hold for the test network.
+        fs::create_dir_all(config.join("crypto")).unwrap();
+        for file in ["genesisBlock.json", "exceptions.json"] {
+            fs::write(config.join("crypto").join(file), "{}").unwrap();
+        }
+        let env = config.join(".env");
+        let text = fs::read_to_string(&env).unwrap();
+        fs::write(&env, format!("{more}{text}")).unwrap();
+        let pass = home.sealed_node_key();
+        home.start("relay", &pass);
+        let pid = home.pid("relay");
+        let node = ["/x/heartwood", "relay", "run", "--network", "testnet"];
+        ok(&home.run(&[&["internal", "parse-argv", "--"], &node[..]].concat()));
+        let out = home.update(&["--yes", "--restart", "--passphrase-file", &pass]);
+        let stdout = ok(&out);
+        assert!(
+            stdout.contains("started heartwood-testnet-relay"),
+            "{stdout}"
+        );
+        assert_eq!(home.status("relay"), "online");
+        assert_ne!(home.pid("relay"), pid);
+        let stderr = text_of_home(&home, &out.stderr);
+        assert!(!stderr.contains("zq7391"), "{stderr}");
+        // The configuration was read: the version floor was judged by it.
+        assert!(!stderr.contains("floor"), "{stderr}");
+        stderr
+    });
+    assert_eq!(said[0], said[1]);
+}
+
+/// `bytes` as text, with the home's directory as `HOME`.
+fn text_of_home(home: &Home, bytes: &[u8]) -> String {
+    text(bytes).replace(home.dir.to_str().unwrap(), "HOME")
+}
+
 #[test]
 fn no_restart_leaves_the_relay_on_the_old_binary_and_a_rollback_restarts_it_on_the_file() {
     let home = Home::new("no-restart");
@@ -1970,6 +2776,47 @@ fn no_restart_leaves_the_relay_on_the_old_binary_and_a_rollback_restarts_it_on_t
     assert_ne!(home.pid("relay"), pid);
 }
 
+/// The nodes of another token that run the same file go on with the old one, and the update names
+/// them, though a node hides its `/proc/<pid>/exe`: one under a supervisor, and one run in the
+/// foreground through a link. A process of another file is not named.
+#[test]
+fn an_update_names_the_nodes_of_another_token_that_go_on_with_the_old_file() {
+    let mut home = Home::new("other-tokens-nodes");
+    home.good_release();
+    let pass = home.sealed_node_key_of("east");
+    home.start_of("relay", "east", &pass);
+    let link = home.dir.join("link");
+    std::os::unix::fs::symlink(home.bin(), &link).unwrap();
+    let net = ["--network", "testnet"];
+    let west = [&["relay", "run", "--token", "west"][..], &net].concat();
+    let north = [&["relay", "run", "--token", "north"][..], &net].concat();
+    for token in ["west", "north"] {
+        // A start makes the folder of the locks.
+        let run = home.dir.join("data").join(token).join("testnet/run");
+        let mut made = fs::DirBuilder::new();
+        made.recursive(true).mode(0o700).create(run).unwrap();
+    }
+    for mut run in [home.command_of(&link, &west), home.built(&north)] {
+        home.children
+            .push(run.stdout(Stdio::null()).spawn().unwrap());
+    }
+    let pid = |token: &str| {
+        let found = (0..200).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            home.row("relay", token)["pid"].as_u64()
+        });
+        found.unwrap().to_string()
+    };
+    let (east, west, north) = (pid("east"), pid("west"), pid("north"));
+    let stdout = ok(&home.update(&["--yes", "--no-restart"]));
+    let said = "also uses this binary, not restarted: pid ";
+    let line = stdout.lines().find_map(|line| line.strip_prefix(said));
+    let named: Vec<&str> = line.unwrap_or_default().split(", ").collect();
+    for (node, there) in [(&east, true), (&west, true), (&north, false)] {
+        assert_eq!(named.contains(&node.as_str()), there, "{node}: {stdout}");
+    }
+}
+
 /// A release's binary that says it is `release` (no features) and otherwise is the built binary:
 /// what it runs is a node of the test build, as a real release's node is.
 fn wrapper(release: &str) -> String {
@@ -1985,7 +2832,7 @@ fn wrapper(release: &str) -> String {
 /// Install the release of `TAG` that `binary` is, over the home's binary, restarting nothing.
 fn install(home: &Home, binary: &str) {
     home.publish(binary, &home.key);
-    ok(&built(home, &["--yes", "--no-restart", "--reinstall"]));
+    ok(&built(home, &["--yes", "--no-restart"]));
 }
 
 #[test]
@@ -2060,7 +2907,10 @@ fn an_update_restarts_a_node_hidden_where_proc_is_mounted_hidepid() {
 /// reported a second after boot (before any replacement), a `crashing` file makes every look at
 /// the unit's state count one more restart, as for a node the manager starts again and again, and a
 /// `reload` file makes the manager say that the unit's files changed since it read them
-/// (`NeedDaemonReload=yes`).
+/// (`NeedDaemonReload=yes`). A `given-up` file makes the unit `failed`. A start beyond the unit's own
+/// `StartLimitBurst=` within its `StartLimitIntervalSec=` is refused and makes it `failed`, until
+/// `reset-failed`, which a `no-reset` file keeps from giving the starts back; a unit with no
+/// `RestartSec=` whose node ends at once is started again until then.
 const UNIT_STAND_IN: &str = r#"#!/bin/sh
 dir="$FAKE_SYSTEMD"
 echo "systemctl $*" >> "$dir/calls.log"
@@ -2080,8 +2930,21 @@ stop() {
   rm -f "$dir/$unit.pid"
   pid=
 }
+limit() { sed -n "s/^StartLimit$1=//p" "$XDG_CONFIG_HOME/systemd/user/$unit"; }
+room() {
+  now=$(python3 -c 'import time; print(time.monotonic_ns() // 1000)')
+  since=$((now - $(limit IntervalSec) * 1000000))
+  used=$(awk -v since="$since" '$1 > since' "$dir/$unit.starts" 2>/dev/null | wc -l)
+  [ "$used" -lt "$(limit Burst)" ] && echo "$now" >> "$dir/$unit.starts"
+}
 run() {
   file="$XDG_CONFIG_HOME/systemd/user/$unit"
+  if ! room; then
+    touch "$dir/$unit.failed"
+    echo "Job for $unit failed: start of the service was attempted too often" >&2
+    return 1
+  fi
+  rm -f "$dir/$unit.failed"
   python3 -c 'import time; print(time.monotonic_ns() // 1000)' > "$dir/$unit.at"
   sed -n 's/^Environment=//p' "$file" | sed 's/^"\(.*\)"$/\1/' | sed "s/%n/$unit/" > "$dir/$unit.env"
   (
@@ -2090,16 +2953,30 @@ run() {
     role=${unit%.service}
     record='{"manager":"systemd","unit":"%s","scope":"user"}'
     printf "$record" "$unit" > "$HEARTWOOD_PATH_DATA/run/${role##*-}.manager.json"
-    exec $(sed -n 's/^ExecStart=//p' "$file")
+    # As the manager starts it: no signal blocked, whatever this script was started with.
+    exec python3 -c 'import os, signal, sys
+for ignored in (signal.SIGPIPE, signal.SIGXFSZ): signal.signal(ignored, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_SETMASK, [])
+os.execvp(sys.argv[1], sys.argv[1:])' $(sed -n 's/^ExecStart=//p' "$file")
   ) </dev/null >>"$dir/$unit.log" 2>&1 &
   echo "$!" > "$dir/$unit.pid"
   pid=$!
 }
 case "$verb" in
-  start) alive || run ;;
-  restart) stop; run ;;
+  start)
+    alive || run || exit 1
+    # A unit with no pause between its starts uses them up in about a second when its node ends at once.
+    if ! grep -q '^RestartSec=' "$XDG_CONFIG_HOME/systemd/user/$unit"; then
+      sleep 0.2
+      while ! alive; do run 2>/dev/null || break; sleep 0.1; done
+    fi ;;
+  restart) stop; run || exit 1 ;;
+  reset-failed) rm -f "$dir/$unit.failed"; [ -f "$dir/no-reset" ] || rm -f "$dir/$unit.starts" ;;
   stop) stop ;;
-  is-active) if alive; then echo active; else echo inactive; exit 3; fi ;;
+  is-active)
+    if alive; then echo active; exit 0; fi
+    if [ -f "$dir/$unit.failed" ]; then echo failed; else echo inactive; fi
+    exit 3 ;;
   show)
     case "$*" in
       *--property=MainPID,ExecMainStartTimestampMonotonic*)
@@ -2114,7 +2991,9 @@ case "$verb" in
         [ -f "$dir/crashing" ] && n=$((n + 1)) && echo "$n" > "$dir/$unit.restarts"
         state=inactive
         alive && state=active
-        printf 'ActiveState=%s\nNRestarts=%s\nResult=success\n' "$state" "$n" ;;
+        result=success
+        [ -f "$dir/given-up" ] && state=failed && result=exit-code
+        printf 'ActiveState=%s\nNRestarts=%s\nResult=%s\n' "$state" "$n" "$result" ;;
     esac ;;
 esac
 exit 0
@@ -2239,6 +3118,196 @@ fn an_update_and_a_rollback_restart_a_unit_node_hidden_where_proc_is_mounted_hid
     assert_eq!(fs::read(home.bin()).unwrap(), built);
 }
 
+/// The unit stand-in ([`UNIT_STAND_IN`]) starts its node with no signal blocked, as the service
+/// manager does, also when the command that calls it holds some, whichever shell is the host's `sh`:
+/// dash and bash differ in the mask they leave a command they start.
+#[test]
+fn the_unit_stand_in_starts_its_node_with_no_signal_blocked_under_dash_and_bash() {
+    let home = Home::new("stand-in-mask");
+    let pass = home.sealed_node_key();
+    install_relay_unit(&home, &pass);
+    let units = unit_stand_in(&home);
+    let _roles = UnitRoles(&home, &units);
+    let path = units.join("bin/systemctl");
+    let unit = "heartwood-testnet-relay.service";
+    for shell in ["dash", "bash"] {
+        let mut look = Command::new("sh");
+        look.args(["-c", &format!("command -v {shell}")]);
+        let found = look.output().unwrap();
+        if !found.status.success() {
+            eprintln!("skipped, the unit stand-in under {shell}: it is not installed");
+            continue;
+        }
+        // Called by the name `sh`, as it is where it is the host's /bin/sh.
+        let sh = units.join(shell).join("sh");
+        fs::create_dir(units.join(shell)).unwrap();
+        std::os::unix::fs::symlink(text(&found.stdout).trim(), &sh).unwrap();
+        let script = UNIT_STAND_IN.replacen("/bin/sh", sh.to_str().unwrap(), 1);
+        fs::write(&path, script).unwrap();
+        let held = heartwood_cli::supervisor::signals::Held::new();
+        let call = home.command_of(&path, &["--user", "restart", unit]);
+        let out = under_units(call, &units).output().unwrap();
+        drop(held);
+        ok(&out);
+        std::thread::sleep(Duration::from_millis(500));
+        let pid = fs::read_to_string(units.join(format!("{unit}.pid"))).unwrap();
+        let status = fs::read_to_string(format!("/proc/{}/status", pid.trim())).unwrap();
+        let blocked = status.lines().find(|line| line.starts_with("SigBlk:"));
+        assert_eq!(
+            blocked,
+            Some("SigBlk:\t0000000000000000"),
+            "{shell}: {status}"
+        );
+        assert!(
+            status.starts_with("Name:\theartwood\n"),
+            "{shell}: {status}"
+        );
+    }
+}
+
+/// A real node under its unit, not dumpable, whose worked-out start and whose pid file stand on
+/// different sides of the binary's change, as after a step of the system clock: written after the
+/// change it is never `older`, and `--restart-relay` leaves it; written before the change it is
+/// `older` whatever its age says, and is restarted, once.
+#[test]
+fn a_unit_node_is_told_older_by_its_pid_file_and_not_by_a_clock_that_moved() {
+    let home = Home::new("unit-clock");
+    // A file of its own, not the built binary's: its change time is moved below.
+    let own = home.dir.join("bin/own");
+    fs::copy(BIN, &own).unwrap();
+    fs::rename(&own, home.bin()).unwrap();
+    let pass = home.sealed_node_key();
+    install_relay_unit(&home, &pass);
+    let units = unit_stand_in(&home);
+    let _roles = UnitRoles(&home, &units);
+    let run = |command: Command| ok(&under_units(command, &units).output().unwrap());
+    run(home.command(&["relay", "start", "--network", "testnet"]));
+    let version = || {
+        let row = run(home.command(&["relay", "status", "--json", "--network", "testnet"]));
+        let rows: serde_json::Value = serde_json::from_str(&row).unwrap();
+        assert_eq!(rows[0]["status"], "online (systemd)", "{rows}");
+        rows[0]["version"].as_str().unwrap().to_owned()
+    };
+    let pid_file = home.dir.join("data/heartwood/testnet/run/relay.pid");
+    let pid = || fs::read_to_string(&pid_file).unwrap();
+    let stamp = |at: Duration| {
+        let file = fs::File::options().write(true).open(&pid_file).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + at).unwrap();
+    };
+    // The pid file as written `ms` after the binary's change (and 1 us: never a whole second).
+    let written = |ms: i64| {
+        let binary = fs::metadata(home.bin()).unwrap();
+        let at = binary.ctime() * 1000 + binary.ctime_nsec() / 1_000_000 + ms;
+        stamp(Duration::from_micros((at * 1000 + 1).try_into().unwrap()));
+    };
+    home.channel(TAG, -86_400, 180);
+    let restart = || {
+        let mut update = home.updater(&["--yes", "--restart-relay", "--sync-timeout", "2s"]);
+        update.env("HEARTWOOD_TEST_INSTALLED_TAG", TAG);
+        run(update)
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    fs::set_permissions(home.bin(), fs::Permissions::from_mode(0o755)).unwrap();
+    let first = pid();
+
+    let mut seen = Vec::new();
+    // Its age says some 500 ms before the change.
+    written(80);
+    seen.push(version());
+    let left = restart();
+    assert_eq!(pid(), first, "{seen:?} {left}");
+    let unread = "not restarted: heartwood-testnet-relay: which release it runs cannot be read";
+    assert!(left.contains(unread), "{left}");
+    // A pid file written long after a start that the age puts before the change proves nothing.
+    written(60_000);
+    seen.push(version());
+    // Stamped in the second of the change on a file system that keeps whole seconds.
+    let whole = fs::metadata(home.bin()).unwrap().ctime();
+    stamp(Duration::from_secs(whole.try_into().unwrap()));
+    seen.push(version());
+    written(-80);
+    seen.push(version());
+    assert_eq!(seen, ["unknown", "unknown", "unknown", "older"]);
+    let again = restart();
+    assert!(again.contains("started heartwood-testnet-relay"), "{again}");
+    let second = pid();
+    assert_ne!(second, first);
+    // Started after the change: up to date by its age, and never older by its own stamp.
+    assert_ne!(version(), "older");
+    restart();
+    assert_eq!(pid(), second);
+    // The same age, and a pid file from before the change: the clock was moved forward since.
+    written(-80);
+    assert_eq!(version(), "older");
+}
+
+/// A node run through links says its version as one run from its file does. A link on the way that
+/// was set anew since its start counts as the binary's change does; a link that leads elsewhere by
+/// now, and a node whose command line names no full path, say nothing.
+#[test]
+fn a_node_run_through_links_shows_its_version_until_a_link_is_set_anew() {
+    use std::os::unix::process::CommandExt;
+    let mut home = Home::new("run-by-link");
+    // A file of its own, not the built binary's, whose change time every other test moves.
+    let own = home.dir.join("bin/own");
+    fs::copy(BIN, &own).unwrap();
+    fs::rename(&own, home.bin()).unwrap();
+    let link = |to: &str, name: &str| {
+        let (temp, name) = (home.dir.join("link.new"), home.dir.join(name));
+        std::os::unix::fs::symlink(to, &temp).unwrap();
+        fs::rename(&temp, name).unwrap();
+    };
+    // A start makes the folder of the locks.
+    let run = home.dir.join("data/heartwood/testnet/run");
+    let mut made = fs::DirBuilder::new();
+    made.recursive(true).mode(0o700).create(run).unwrap();
+    link("bin", "current");
+    link("./bin/../current/heartwood", "node");
+    std::thread::sleep(Duration::from_millis(300));
+    let version = |home: &Home| {
+        let status = ["relay", "status", "--json", "--network", "testnet"];
+        let rows: serde_json::Value = serde_json::from_str(&ok(&home.run(&status))).unwrap();
+        (
+            rows[0]["status"].as_str().unwrap().to_owned(),
+            rows[0]["version"].as_str().unwrap().to_owned(),
+        )
+    };
+    let run = |named: Option<&str>| {
+        let mut run = home.command_of(
+            &home.dir.join("node"),
+            &["relay", "run", "--network", "testnet"],
+        );
+        named.map(|name| run.arg0(name));
+        let mut child = run.stdout(Stdio::null()).spawn().unwrap();
+        for _ in 0..200 {
+            if home.pid("relay") == Some(child.id().into()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let seen = version(&home);
+        assert_eq!(seen.0, "online (unsupervised)");
+        if named.is_some() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        (child, seen.1)
+    };
+    // As a shell names a program that it found in PATH.
+    assert_eq!(run(Some("heartwood")).1, "unknown");
+    let (child, seen) = run(None);
+    let mut all = vec![seen];
+    // The link inside the way is set anew, as for a new release in a folder of its own.
+    link("./bin", "current");
+    all.push(version(&home).1);
+    fs::create_dir(home.dir.join("other")).unwrap();
+    fs::copy(home.bin(), home.dir.join("other/heartwood")).unwrap();
+    link("other", "current");
+    all.push(version(&home).1);
+    home.children.push(child);
+    assert_eq!(all, [env!("CARGO_PKG_VERSION"), "older", "unknown"]);
+}
+
 /// Stops the roles of a home under the unit stand-in, also when the test fails.
 struct UnitRoles<'a>(&'a Home, &'a Path);
 
@@ -2247,6 +3316,52 @@ impl Drop for UnitRoles<'_> {
         let stop = self.0.built(&["stop", "all", "--network", "testnet"]);
         let _ = under_units(stop, self.1).output();
     }
+}
+
+/// A relay whose user unit is `failed` (the unit stand-in, [`UNIT_STAND_IN`]) is `stopped` in the
+/// process table, and a line under it says that the service manager has given it up and names the
+/// way back. A unit that is only stopped, and one whose node runs, has no such line; the JSON rows
+/// stay as they are, with the line on standard error.
+#[test]
+fn a_status_says_that_the_service_manager_has_given_a_role_up_and_names_the_way_back() {
+    let home = Home::new("unit-given-up");
+    let pass = home.sealed_node_key();
+    install_relay_unit(&home, &pass);
+    let units = unit_stand_in(&home);
+    let _roles = UnitRoles(&home, &units);
+    let run = |args: &[&str]| {
+        let out = under_units(home.command(args), &units).output().unwrap();
+        ok(&out);
+        (text(&out.stdout), text(&out.stderr))
+    };
+    let all = ["status", "--network", "testnet"];
+    let relay = ["relay", "status", "--network", "testnet"];
+    let words = "the service manager has given up on it";
+    let quiet = || {
+        for args in [&all[..], &relay] {
+            let (out, err) = run(args);
+            assert!(!format!("{out}{err}").contains(words), "{out}{err}");
+        }
+    };
+    quiet();
+    let rows = |args: &[&str]| run(&[args, &["--json"]].concat());
+    let before = rows(&all);
+    fs::write(units.join("given-up"), "").unwrap();
+    let unit = "heartwood-testnet-relay.service";
+    let line = format!(
+        "heartwood-testnet-relay: {words} and does not start it again: its unit {unit} is failed \
+         (exit-code). See `journalctl --user -u {unit} -n 50` and repair the cause, then run \
+         `systemctl --user reset-failed {unit}` and `heartwood relay start --token heartwood \
+         --network testnet`\n"
+    );
+    for args in [&all[..], &relay] {
+        let (out, _) = run(args);
+        assert!(out.contains("stopped") && out.ends_with(&line), "{out}");
+        assert_eq!(rows(args), (before.0.clone(), line.clone()));
+    }
+    fs::remove_file(units.join("given-up")).unwrap();
+    run(&["relay", "start", "--network", "testnet"]);
+    quiet();
 }
 
 /// A relay under its user unit (the unit stand-in, [`UNIT_STAND_IN`]) whose node keeps ending after
@@ -2307,6 +3422,190 @@ fn a_relay_its_unit_keeps_starting_again_during_the_sync_wait_of_an_update_is_un
     // Far from the timeout, also where hashing the test build's binaries takes most of a minute.
     assert!(took < 300_000, "{took} ms");
     assert_eq!(home.inode(&home.bin()), old);
+}
+
+/// The new binary ends at once, so the update is undone, and the unit's start limit refuses the
+/// relay's start on the earlier binary: for a unit of an earlier version the failed starts have used
+/// up the limit, for one of this version starts made before the update have. The undo runs
+/// `systemctl reset-failed` once and starts the unit once more, and the forger follows. A manager
+/// that refuses that start too is not asked again, and both roles are named as left stopped. A
+/// start that is no undo resets nothing.
+#[test]
+fn an_undone_update_starts_a_unit_again_that_its_start_limit_refuses_and_asks_only_once() {
+    use std::sync::atomic::Ordering;
+    let relay = "heartwood-testnet-relay.service";
+    let earlier = "StartLimitIntervalSec=10\nStartLimitBurst=5\n";
+    for version in ["earlier", "this"] {
+        let home = Home::new(&format!("start-limit-{version}"));
+        home.good_release();
+        let pass = home.sealed_node_key();
+        home.sealed_forger_key(&pass);
+        let synced = relay_api_in_sync_when(&home);
+        synced.store(true, Ordering::SeqCst);
+        install_relay_unit(&home, &pass);
+        let install = ["service", "install", "--role", "forger"];
+        let file = ["--network", "testnet", "--passphrase-file", &pass];
+        ok(&home.run(&[&install[..], &file].concat()));
+        let config = home.dir.join("config/systemd/user");
+        let text_of = |unit: &str| fs::read_to_string(config.join(unit)).unwrap();
+        if version == "earlier" {
+            for unit in [relay, "heartwood-testnet-forger.service"] {
+                let lines = text_of(unit);
+                let lines = lines
+                    .lines()
+                    .filter(|l| !l.starts_with("Restart") || *l == "Restart=always");
+                let lines = lines.map(|l| match l.split_once('=') {
+                    Some(("StartLimitIntervalSec", _)) => "StartLimitIntervalSec=10",
+                    Some(("StartLimitBurst", _)) => "StartLimitBurst=5",
+                    _ => l,
+                });
+                let old = lines.collect::<Vec<_>>().join("\n") + "\n";
+                assert!(
+                    old.contains(earlier) && !old.contains("RestartSec"),
+                    "{old}"
+                );
+                fs::write(config.join(unit), old).unwrap();
+            }
+        }
+        let units = unit_stand_in(&home);
+        let _roles = UnitRoles(&home, &units);
+        let net = ["--network", "testnet"];
+        for role in ["relay", "forger"] {
+            let start = home.command(&[&[role, "start", "-q"][..], &net].concat());
+            ok(&under_units(start, &units).output().unwrap());
+        }
+        // The starts the unit has made in its interval, all but one of those it may make.
+        let use_up = || {
+            let burst = text_of(relay);
+            let burst = burst
+                .lines()
+                .find_map(|l| l.strip_prefix("StartLimitBurst="));
+            let at = fs::read_to_string(units.join(format!("{relay}.at"))).unwrap();
+            let used = at.repeat(burst.unwrap().parse::<usize>().unwrap() - 1);
+            fs::write(units.join(format!("{relay}.starts")), used).unwrap();
+        };
+        if version == "this" {
+            use_up();
+        }
+        let log = units.join("calls.log");
+        let old = home.inode(&home.bin());
+        let updated = || {
+            fs::write(&log, "").unwrap();
+            let update = home.updater(&["--yes", "--restart", "--sync-timeout", "60s"]);
+            let out = under_units(update, &units).output().unwrap();
+            let calls = fs::read_to_string(&log).unwrap();
+            refused(&out, 1, "rolled back to the previous binary");
+            assert_eq!(home.inode(&home.bin()), old, "{version}");
+            let count = |verb: &str| {
+                calls
+                    .matches(&format!("systemctl --user {verb} {relay}\n"))
+                    .count()
+            };
+            // Of the update, of the undo, and of the undo again after the reset.
+            assert_eq!(
+                (count("reset-failed"), count("start")),
+                (1, 3),
+                "{version}: {calls}"
+            );
+            assert_eq!(
+                calls.matches("reset-failed").count(),
+                1,
+                "{version}: {calls}"
+            );
+            format!("{}\n{}", text(&out.stdout), text(&out.stderr))
+        };
+        let said = updated();
+        assert!(!said.contains("left stopped"), "{version}: {said}");
+        for role in ["relay", "forger"] {
+            assert_eq!(home.status(role), "online (systemd)", "{version}: {said}");
+        }
+        if version == "earlier" {
+            continue;
+        }
+        use_up();
+        fs::write(units.join("no-reset"), "").unwrap();
+        let said = updated();
+        let both = "left stopped: heartwood-testnet-forger, heartwood-testnet-relay";
+        assert!(said.contains(both), "{said}");
+        // The unit is given up: neither its own start nor `start all` resets it.
+        fs::write(&log, "").unwrap();
+        for words in [["relay", "start"], ["start", "all"]] {
+            let start = home.command(&[&words[..], &net].concat());
+            let out = under_units(start, &units).output().unwrap();
+            refused(&out, 1, "failed: exit status: 1");
+        }
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(!calls.contains("reset-failed"), "{calls}");
+    }
+}
+
+/// A role that runs under the supervisor starts again there, also when `service install` has
+/// written a unit file for it that is not in use yet: `restart all`, `update --restart` and the
+/// undo of an update start both roles again as they ran before, with no login session (a cron job,
+/// a shell opened with `su`), and with one too no unit is started.
+#[test]
+fn a_role_under_the_supervisor_starts_again_there_beside_a_unit_file_not_in_use() {
+    let (home, synced, pass) = running_pair("unit-not-in-use");
+    synced.store(true, std::sync::atomic::Ordering::SeqCst);
+    let units = unit_stand_in(&home);
+    let _roles = UnitRoles(&home, &units);
+    let net = ["--network", "testnet", "--sync-timeout", "60s"];
+    let file = ["--passphrase-file", &pass];
+    let update = ["--yes", "--restart", "--sync-timeout", "60s"];
+    let restart_all = [&["restart", "all"], &net[..], &file].concat();
+    let no_session = |mut command: Command| {
+        command.env_remove("XDG_RUNTIME_DIR");
+        command.env_remove("DBUS_SESSION_BUS_ADDRESS");
+        command
+    };
+    let both = |what: &str, mut command: Command, code: i32| {
+        let out = command.output().unwrap();
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(out.status.code(), Some(code), "{what}: {stdout}\n{stderr}");
+        for role in ["relay", "forger"] {
+            let started = format!("started heartwood-testnet-{role} (pid ");
+            assert!(stdout.contains(&started), "{what}: {stdout}\n{stderr}");
+            assert_eq!(home.status(role), "online", "{what}: {stdout}\n{stderr}");
+        }
+        assert!(!stdout.contains(", systemd)"), "{what}: {stdout}");
+        stderr
+    };
+    install_relay_unit(&home, &pass);
+    let all = no_session(home.command(&restart_all));
+    both("restart all beside the relay's unit file", all, 0);
+    let install = ["service", "install", "--role", "forger"];
+    ok(&home.run(&[&install[..], &net[..2], &file].concat()));
+    let all = no_session(home.command(&restart_all));
+    both("restart all beside both unit files", all, 0);
+    let all = under_units(home.command(&restart_all), &units);
+    both("restart all with a session", all, 0);
+    // A new binary that cannot run a node: the update is undone, and the undo starts both again.
+    home.publish(&script(TAG, "none"), &home.key);
+    let old = home.inode(&home.bin());
+    let update = [&update[..], &file].concat();
+    let stderr = both("the undo", no_session(home.updater(&update)), 1);
+    assert!(stderr.contains("rolled back to the previous"), "{stderr}");
+    assert_eq!(home.inode(&home.bin()), old);
+    home.publish(&wrapper(TAG), &home.key);
+    both("an update", no_session(home.updater(&update)), 0);
+    // A forger left stopped is named with the command that starts it there too.
+    synced.store(false, std::sync::atomic::Ordering::SeqCst);
+    let restart = ["--restart", "--sync-timeout", "2s"];
+    let mut back = no_session(rollback_command(&home, &[&restart[..], &file].concat()));
+    let out = back.output().unwrap();
+    refused(&out, 1, "left stopped: heartwood-testnet-forger");
+    let start = ["forger", "start", "--token", "heartwood"];
+    let start = [&start[..], &net[..2], &file, &["--supervisor"]].concat();
+    refused(&out, 1, &format!("`heartwood {}`", start.join(" ")));
+    ok(&no_session(home.command(&start)).output().unwrap());
+    assert_eq!(home.status("forger"), "online");
+    // None of these stops was typed, the undo's own included: none left a mark.
+    let run = fs::read_dir(home.dir.join("data/heartwood/testnet/run")).unwrap();
+    let names = run.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let marks: Vec<String> = names.filter(|name| name.contains(".stop.")).collect();
+    assert!(marks.is_empty(), "{marks:?}");
+    let calls = fs::read_to_string(units.join("calls.log")).unwrap_or_default();
+    assert!(!calls.contains(" start "), "{calls}");
 }
 
 #[test]
@@ -2576,13 +3875,25 @@ fn relay_api(home: &Home, http: serde_json::Value) {
         ]}
     });
     let config = home.dir.join("config/heartwood/testnet");
-    fs::write(config.join(".env"), "").unwrap();
+    // A peer-to-peer address of its own, which no node on this host can hold.
+    let free = std::net::TcpListener::bind("127.0.0.9:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    let address = format!("HEARTWOOD_P2P_HOST=127.0.0.9\nHEARTWOOD_P2P_PORT={port}\n");
+    fs::write(config.join(".env"), address).unwrap();
     fs::write(config.join("peers.json"), r#"{"list":[]}"#).unwrap();
     fs::create_dir_all(config.join("crypto")).unwrap();
     for file in ["genesisBlock.json", "exceptions.json"] {
         fs::write(config.join("crypto").join(file), "{}").unwrap();
     }
     fs::write(config.join("app.json"), profile.to_string()).unwrap();
+}
+
+/// The peer-to-peer address that [`relay_api`] gives the relay of `home`.
+fn p2p_address(home: &Home) -> std::net::SocketAddr {
+    let env = home.dir.join("config/heartwood/testnet/.env");
+    let env = fs::read_to_string(env).unwrap();
+    let port = env.trim().rsplit('=').next().unwrap();
+    format!("127.0.0.9:{port}").parse().unwrap()
 }
 
 #[test]
@@ -2805,6 +4116,314 @@ fn a_forger_stopped_while_the_question_waits_is_not_started_again() {
         "{stdout}"
     );
     assert_eq!(home.status("forger"), "stopped");
+}
+
+/// A stand-in for the API of the relay of `home`, whose profile names its port: it reports the
+/// relay out of sync until the value it gives is set, so that a test acts while a run waits.
+fn relay_api_in_sync_when(home: &Home) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    relay_api(home, serde_json::json!({"host": "127.0.0.1", "port": port}));
+    fs::write(home.dir.join("api-stand-in"), format!("127.0.0.1:{port}")).unwrap();
+    let synced = std::sync::Arc::new(AtomicBool::new(false));
+    let now = std::sync::Arc::clone(&synced);
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
+            let (mut asked, mut part) = (Vec::new(), [0_u8; 4096]);
+            while let Ok(n @ 1..) = socket.read(&mut part) {
+                asked.extend_from_slice(&part[..n]);
+            }
+            let json = match text(&asked).starts_with("POST /api/network/list ") {
+                true => r#"{"network_identifiers":[{"blockchain":"iceroot","network":"testnet"}]}"#
+                    .to_owned(),
+                false => format!(
+                    r#"{{"sync_status":{{"current_index":1,"target_index":2,"synced":{}}}}}"#,
+                    now.load(Ordering::SeqCst)
+                ),
+            };
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                json.len()
+            );
+        }
+    });
+    synced
+}
+
+/// Run `command`, and `act` once it has started the relay of the test network and waits for its
+/// sync, which then comes ([`relay_api_in_sync_when`]); its output.
+fn acting_during_the_wait(
+    mut command: Command,
+    synced: &std::sync::atomic::AtomicBool,
+    act: impl FnOnce(),
+) -> Output {
+    use std::io::{BufRead, BufReader, Read};
+    use std::sync::atomic::Ordering;
+    synced.store(false, Ordering::SeqCst);
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut stdout = String::new();
+    while !stdout.contains("started heartwood-testnet-relay") {
+        let read = out.read_line(&mut stdout).unwrap();
+        assert!(read > 0, "no relay was started\n{stdout}");
+    }
+    act();
+    synced.store(true, Ordering::SeqCst);
+    out.read_to_string(&mut stdout).unwrap();
+    let mut done = child.wait_with_output().unwrap();
+    done.stdout = stdout.into_bytes();
+    done
+}
+
+/// A home whose relay and forger run under the supervisor, its relay's API stand-in and the
+/// passphrase file.
+fn running_pair(test: &str) -> (Home, std::sync::Arc<std::sync::atomic::AtomicBool>, String) {
+    let home = Home::new(test);
+    home.channel(TAG, -86_400, 180);
+    home.publish(&wrapper(TAG), &home.key);
+    let pass = home.sealed_node_key();
+    home.sealed_forger_key(&pass);
+    let synced = relay_api_in_sync_when(&home);
+    home.start("relay", &pass);
+    home.start("forger", &pass);
+    (home, synced, pass)
+}
+
+/// A `forger stop` typed while a run waits for the relay's sync finds the forger stopped already.
+/// It holds all the same: `restart all`, `start all --forger` and `update --restart` do not start
+/// that forger after the sync, and say so. The stop binds no later run: the forger starts again by
+/// its own `start`, and the next `restart all` starts it again too.
+#[test]
+fn a_forger_stopped_while_a_run_waits_for_its_relay_stays_stopped_and_no_later_start_is_held() {
+    let (home, synced, pass) = running_pair("stopped-in-wait");
+    let net = ["--network", "testnet", "--sync-timeout", "60s"];
+    let file = ["--passphrase-file", &pass];
+    let all = |words: &[&str]| home.command(&[words, &net, &file].concat());
+    let said = "not started: a stop of heartwood-testnet-forger was asked for during this run";
+    let stop = || {
+        let stop = home.run(&["forger", "stop", "--network", "testnet"]);
+        assert!(ok(&stop).contains("already stopped: heartwood-testnet-forger"));
+    };
+    let update = ["--yes", "--restart", "--sync-timeout", "60s"];
+    for (what, command) in [
+        ("restart all", all(&["restart", "all"])),
+        ("start all", all(&["start", "all", "--forger"])),
+        ("update", home.updater(&[&update[..], &file].concat())),
+    ] {
+        if what == "start all" {
+            ok(&home.run(&["stop", "all", "-q", "--network", "testnet"]));
+        }
+        let stdout = ok(&acting_during_the_wait(command, &synced, stop));
+        assert_eq!(home.status("forger"), "stopped", "{what}: {stdout}");
+        assert!(stdout.contains(said), "{what}: {stdout}");
+        // The mark of that stop is still there: neither the forger's own start nor the next run
+        // is held back by it.
+        home.start("forger", &pass);
+        let before = home.pid("forger");
+        let again = all(&["restart", "all"]);
+        let stdout = ok(&acting_during_the_wait(again, &synced, || {}));
+        assert!(
+            stdout.contains("started heartwood-testnet-forger"),
+            "{what}: {stdout}"
+        );
+        assert_eq!(home.status("forger"), "online", "{what}");
+        assert_ne!(home.pid("forger"), before, "{what}");
+    }
+    assert_eq!(fs::read_to_string(home.bin()).unwrap(), wrapper(TAG));
+}
+
+/// A forger that another hand starts while a run waits for the relay's sync is no failed start:
+/// `restart all`, `start all --forger` and `update --restart` say that it runs already, leave its
+/// process alone and end with status 0, and the update stays, also for a forger run in a terminal
+/// without a supervisor. The update says when that forger may not run its new file: here the file
+/// is a script that runs the built binary, elsewhere.
+#[test]
+fn a_forger_started_by_hand_while_a_run_waits_for_its_relay_is_left_running_and_undoes_nothing() {
+    let net = ["--network", "testnet", "--sync-timeout", "60s"];
+    let update = ["--yes", "--restart", "--sync-timeout", "60s"];
+    let said = "left running: heartwood-testnet-forger was started by another hand during this run";
+    for what in [
+        "restart all",
+        "start all",
+        "update",
+        "update, in a terminal",
+    ] {
+        let (mut home, synced, pass) = running_pair("started-in-wait");
+        let old = home.inode(&home.bin());
+        let file = ["--passphrase-file", &pass];
+        let command = match what {
+            "restart all" => home.command(&[&["restart", "all"], &net[..], &file].concat()),
+            "start all" => {
+                ok(&home.run(&["stop", "all", "-q", "--network", "testnet"]));
+                home.command(&[&["start", "all", "--forger"], &net[..], &file].concat())
+            }
+            _ => home.updater(&[&update[..], &file].concat()),
+        };
+        let mut started = None;
+        let mut terminal = None;
+        let out = acting_during_the_wait(command, &synced, || {
+            if what == "update, in a terminal" {
+                let mut run = home.command(&["forger", "run", "--network", "testnet"]);
+                terminal = Some(run.stdout(Stdio::null()).spawn().unwrap());
+                for _ in 0..200 {
+                    if home.pid("forger").is_some() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            } else {
+                home.start("forger", &pass);
+            }
+            started = home.pid("forger");
+        });
+        home.children.extend(terminal);
+        let stdout = ok(&out);
+        assert!(started.is_some(), "{what}");
+        assert_eq!(home.pid("forger"), started, "{what}: {stdout}");
+        assert!(stdout.contains(said), "{what}: {stdout}");
+        assert!(!stdout.contains("rolling back"), "{what}: {stdout}");
+        let unsure = "heartwood-testnet-forger may not run the file now in place";
+        let updated = what.starts_with("update");
+        assert_eq!(stdout.contains(unsure), updated, "{what}: {stdout}");
+        assert_eq!(home.inode(&home.bin()) != old, updated, "{what}");
+    }
+}
+
+/// Another node on this host listens on the API port of a relay that does not run, and is in sync:
+/// its answer is not taken for the relay's. `start all --forger`, `restart all` and `update
+/// --restart` start neither the relay nor its forger and name the address, and so for the
+/// peer-to-peer address, a core's too.
+#[test]
+fn a_relay_whose_address_another_process_holds_is_not_started_and_neither_is_its_forger() {
+    let (home, synced, pass) = running_pair("address-taken");
+    synced.store(true, std::sync::atomic::Ordering::SeqCst);
+    let net = ["--network", "testnet", "--sync-timeout", "20s"];
+    let file = ["--passphrase-file", &pass];
+    let all = |words: &[&str]| home.run(&[words, &net, &file].concat());
+    let both = |status: &str| {
+        for role in ["relay", "forger"] {
+            assert_eq!(home.status(role), status, "{role}");
+        }
+    };
+    let api = fs::read_to_string(home.dir.join("api-stand-in")).unwrap();
+    let start = ["start", "all", "--forger"];
+    // Until now the stand-in was the API of the relay itself.
+    fs::remove_file(home.dir.join("api-stand-in")).unwrap();
+    let said = format!("another process on this host listens on its API address {api}");
+    ok(&home.run(&["stop", "all", "-q", "--network", "testnet"]));
+    let out = all(&start);
+    refused(&out, 1, &said);
+    both("stopped");
+    // Both roles run, as the relay did not come to its port yet: a run stops them, and says so.
+    for what in ["restart all", "update"] {
+        home.start("relay", &pass);
+        home.start("forger", &pass);
+        let old = home.inode(&home.bin());
+        let out = match what {
+            "update" => home.update(&[&["--yes", "--restart"], &file[..]].concat()),
+            _ => all(&["restart", "all"]),
+        };
+        refused(&out, 1, &said);
+        refused(&out, 1, "left stopped: heartwood-testnet-");
+        both("stopped");
+        assert_eq!(home.inode(&home.bin()), old, "{what}");
+    }
+    fs::write(home.dir.join("api-stand-in"), &api).unwrap();
+    let held = std::net::TcpListener::bind(p2p_address(&home)).unwrap();
+    let said = "listens on its peer-to-peer address";
+    refused(&all(&start), 1, said);
+    both("stopped");
+    // A core listens as its own profile says, not as the relay's does.
+    let app = home.dir.join("config/heartwood/testnet/app.json");
+    let profiles = fs::read_to_string(&app).unwrap();
+    let mut profiles: serde_json::Value = serde_json::from_str(&profiles).unwrap();
+    let mut plugins = profiles["relay"]["plugins"].clone();
+    let forger = serde_json::json!({"package": "heartwood-forger"});
+    plugins.as_array_mut().unwrap().push(forger);
+    profiles["core"]["plugins"] = plugins;
+    fs::write(&app, profiles.to_string()).unwrap();
+    home.start("core", &pass);
+    refused(&all(&["restart", "all"]), 1, said);
+    assert_eq!(home.status("core"), "stopped");
+    drop(held);
+}
+
+/// A start is not refused by mistake: beside another instance with the same port on another
+/// address, when the process that held the address ends in that moment, and for a role that
+/// another hand has started meanwhile, which is said as before.
+#[test]
+fn a_relay_beside_another_instance_or_right_after_its_own_end_is_started() {
+    let (home, synced, pass) = running_pair("address-free");
+    synced.store(true, std::sync::atomic::Ordering::SeqCst);
+    let net = ["--network", "testnet", "--sync-timeout", "20s"];
+    let all = [&["start", "all", "--forger"], &net[..]].concat();
+    let all = [&all[..], &["--passphrase-file", &pass]].concat();
+    let address = p2p_address(&home);
+    let stop = || ok(&home.run(&["stop", "all", "-q", "--network", "testnet"]));
+    let started = |out: &Output| {
+        let stdout = ok(out);
+        for role in ["relay", "forger"] {
+            let line = format!("started heartwood-testnet-{role}");
+            assert!(stdout.contains(&line), "{stdout}");
+            assert_eq!(home.status(role), "online");
+        }
+    };
+    stop();
+    let beside = std::net::SocketAddr::new("127.0.0.10".parse().unwrap(), address.port());
+    let beside = std::net::TcpListener::bind(beside).unwrap();
+    started(&home.run(&all));
+    drop(beside);
+    stop();
+    let ends = std::net::TcpListener::bind(address).unwrap();
+    let ending = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        drop(ends);
+    });
+    started(&home.run(&all));
+    ending.join().unwrap();
+}
+
+/// A relay that its unit runs is refused in the same way, whatever port this command's own
+/// environment names, which the unit does not see; a unit with a setting of its own for that
+/// address, which is not read here, is left to its start.
+#[test]
+fn a_unit_whose_relay_would_find_its_address_held_is_not_started() {
+    let (home, _synced, pass) = running_pair("address-taken-unit");
+    ok(&home.run(&["stop", "all", "-q", "--network", "testnet"]));
+    install_relay_unit(&home, &pass);
+    let units = unit_stand_in(&home);
+    let _roles = UnitRoles(&home, &units);
+    let held = std::net::TcpListener::bind(p2p_address(&home)).unwrap();
+    let start = || {
+        let start = ["start", "all", "--no-wait", "--network", "testnet"];
+        let mut start = under_units(home.command(&start), &units);
+        start.env("HEARTWOOD_P2P_PORT", "9").output().unwrap()
+    };
+    let said = format!(
+        "heartwood-testnet-relay: not started: another process on this host listens on its peer-to-peer address {}",
+        p2p_address(&home)
+    );
+    refused(&start(), 1, &said);
+    let calls = fs::read_to_string(units.join("calls.log")).unwrap_or_default();
+    assert!(!calls.contains(" start "), "{calls}");
+    let unit = "config/systemd/user/heartwood-testnet-relay.service.d";
+    fs::create_dir(home.dir.join(unit)).unwrap();
+    let own = "[Service]\nEnvironment=HEARTWOOD_P2P_PORT=9\n";
+    fs::write(home.dir.join(unit).join("port.conf"), own).unwrap();
+    let stdout = ok(&start());
+    assert!(
+        stdout.contains("started heartwood-testnet-relay"),
+        "{stdout}"
+    );
+    drop(held);
 }
 
 #[test]
@@ -3811,6 +5430,51 @@ fn a_relay_given_up_during_the_sync_wait_of_an_update_ends_the_wait_and_the_upda
     assert_eq!(home.status("relay"), "online");
 }
 
+/// A relay whose node on the new binary keeps ending after its first second, which its supervisor
+/// starts again each time and so never gives up on: the wait for its sync ends once the supervisor
+/// has started it again three times, not at `--sync-timeout`, as for a relay under its unit, and
+/// the update is undone: the earlier binary is put back and both roles run on it.
+#[test]
+fn a_relay_its_supervisor_keeps_starting_again_during_the_sync_wait_of_an_update_is_undone() {
+    let (home, synced, pass) = running_pair("supervisor-keeps-failing");
+    let ends = "\"relay run\") exec timeout --foreground 2";
+    let node = wrapper(TAG).replace(
+        "  *) exec",
+        &format!("  {ends} '{BIN}' \"$@\" ;;\n  *) exec"),
+    );
+    assert!(node.contains(ends), "{node}");
+    home.publish(&node, &home.key);
+    let old = home.inode(&home.bin());
+    let restart = ["--yes", "--restart", "--sync-timeout", "40s"];
+    let restart = [&restart[..], &["--passphrase-file", &pass]].concat();
+    let mut child = home
+        .updater(&restart)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let began = SystemClock.now_ms();
+    // The relay on the earlier binary, once that is put back, is in sync.
+    let mut replaced = false;
+    while child.try_wait().unwrap().is_none() {
+        let back = home.inode(&home.bin()) == old;
+        replaced |= !back;
+        if replaced && back {
+            synced.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let took = SystemClock.now_ms() - began;
+    let out = child.wait_with_output().unwrap();
+    refused(&out, 1, "rolled back to the previous binary");
+    refused(&out, 1, "(exit status: 124; it keeps restarting)");
+    assert!(took < 35_000, "{took} ms");
+    assert!(!text(&out.stderr).contains("not synced after"));
+    assert_eq!(home.inode(&home.bin()), old);
+    assert_eq!(home.status("relay"), "online");
+    assert_eq!(home.status("forger"), "online");
+}
+
 /// A Ctrl-C or SIGTERM that the caller ignores (a script's `trap '' INT TERM`, or a background job
 /// of a script) does not end the wait for a relay's sync: the run goes on as if none came, here to
 /// its timeout, since the stub relay never syncs.
@@ -4066,6 +5730,74 @@ fn a_drop_in_argument_the_new_binary_refuses_and_a_unit_to_reload_are_refused_be
     unchanged(&out);
     fs::remove_file(units.join("reload")).unwrap();
     let stdout = ok(&update());
+    assert!(
+        stdout.contains("started heartwood-testnet-relay"),
+        "{stdout}"
+    );
+    assert_eq!(fs::read_to_string(home.bin()).unwrap(), release);
+    assert_ne!(home.pid("relay"), pid);
+}
+
+/// A drop-in that names the same program in another of systemd's spellings (its signs, single quotes,
+/// `%h`) is let through and the relay runs on the new binary; one that runs another file is refused
+/// with that file's own path, and one with a specifier that is not read by the specifier, both
+/// before anything stops.
+#[test]
+fn a_units_program_with_signs_quotes_and_the_home_folder_is_the_file_systemd_runs() {
+    let home = Home::new("unit-program-spelling");
+    home.channel(TAG, -86_400, 180);
+    let release = script(TAG, "none").replace(
+        "*) echo \"new heartwood $*\" ;;",
+        &format!("*) exec '{BIN}' \"$@\" ;;"),
+    );
+    assert!(release.contains("exec"), "{release}");
+    home.publish(&release, &home.key);
+    let pass = home.sealed_node_key();
+    install_relay_unit(&home, &pass);
+    let units = unit_stand_in(&home);
+    let _roles = UnitRoles(&home, &units);
+    let start = home.command(&["relay", "start", "--network", "testnet"]);
+    ok(&under_units(start, &units).output().unwrap());
+    let unit = home
+        .dir
+        .join("config/systemd/user/heartwood-testnet-relay.service");
+    let words = fs::read_to_string(&unit).unwrap();
+    let words = words.lines().find_map(|l| l.strip_prefix("ExecStart="));
+    let (_, args) = words.unwrap().split_once(" relay run ").unwrap();
+    let drop_ins = unit.with_extension("service.d");
+    fs::create_dir_all(&drop_ins).unwrap();
+    let spelled = |program: &str| {
+        let text = format!("[Service]\nExecStart=\nExecStart={program} relay run {args}\n");
+        fs::write(drop_ins.join("override.conf"), text).unwrap();
+        let out = under_units(home.updater(&["--yes", "--restart"]), &units).output();
+        out.unwrap()
+    };
+    // From the account's home, wherever it is, up to the root folder and down to this test's.
+    let up = "%h/../../../../../../../../../../../..";
+    let (pid, old) = (home.pid("relay"), home.inode(&home.bin()));
+    let other = home.dir.join("bin/other");
+    fs::copy(home.bin(), &other).unwrap();
+    let runs = format!("/../../..{}, not {}", other.display(), home.bin().display());
+    for (program, why) in [
+        (format!("-'{up}{}'", other.display()), runs.as_str()),
+        (
+            format!("@{} shown", other.display()),
+            "restart would start the old file",
+        ),
+        (format!("%S{}", home.bin().display()), "%S"),
+        (
+            format!("-!!%t{}", home.bin().display()),
+            "write the full path",
+        ),
+    ] {
+        let out = spelled(&program);
+        refused(&out, 1, why);
+        refused(&out, 1, "heartwood-testnet-relay: ");
+        assert!(!text(&out.stdout).contains("stopped"), "{program}");
+        let now = (home.pid("relay"), home.inode(&home.bin()));
+        assert_eq!(now, (pid, old), "{program}");
+    }
+    let stdout = ok(&spelled(&format!("-@'{up}{}' shown", home.bin().display())));
     assert!(
         stdout.contains("started heartwood-testnet-relay"),
         "{stdout}"

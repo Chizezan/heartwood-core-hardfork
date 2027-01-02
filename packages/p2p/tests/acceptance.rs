@@ -17,12 +17,14 @@ use heartwood_crypto::blocks::BlockId;
 use heartwood_kernel::{Event, ManualClock};
 use heartwood_p2p::chain::{ChainBlock, TransactionId};
 use heartwood_p2p::communicator::BlocksRequest;
-use heartwood_p2p::errors::{DownloadError, PingError};
+use heartwood_p2p::connector::Connector;
+use heartwood_p2p::errors::{DownloadError, PingError, ProtocolError};
+use heartwood_p2p::handshake::HelloRefusal;
 use heartwood_p2p::processor::MAX_PEERS;
-use heartwood_p2p::seams::{PeerAcceptor, PeerClient};
+use heartwood_p2p::seams::{PeerAcceptor, PeerClient, PeerTransport};
 use heartwood_p2p::{
-    AcceptOptions, DownloadedBlock, P2pOptions, Peer, PeerProcessor, PeerRepository, PeerState,
-    ProcessorParts, SharedPeer,
+    AcceptOptions, Communicator, DownloadedBlock, P2pOptions, Peer, PeerProcessor, PeerRepository,
+    PeerState, ProcessorParts, SessionError, SharedPeer,
 };
 use heartwood_p2p_wire::RouteId;
 use heartwood_p2p_wire::replies::{CommonBlock, DiscoveryCandidate, PeerAddress};
@@ -750,4 +752,168 @@ async fn the_real_address_rules_process_and_refuse_addresses() {
     let private = processor(true);
     assert!(valid(&private, "10.0.0.1").0);
     assert!(!valid(&private, "127.0.0.1").0);
+}
+
+// ---- a seed that becomes no peer ---------------------------------------------------------------
+
+/// How the monitor accepts a seed.
+const SEED: AcceptOptions = AcceptOptions {
+    seed: true,
+    less_verbose: true,
+    dialled: true,
+    ..PLAIN
+};
+
+/// What the warning of a seed that became no peer starts with.
+const NO_PEER: &str = "The seed 192.0.2.1:4002 did not become a peer: ";
+
+/// The acceptance over the communicator, with 192.0.2.1 as the only seed of the configuration.
+struct Seeded<Tr> {
+    transport: Arc<Tr>,
+    repository: Arc<PeerRepository>,
+    verifier: Arc<Verifier>,
+    processor: PeerProcessor<Communicator<Tr, Verifier, Rules>, Rules>,
+}
+
+fn seeded<Tr: PeerTransport + 'static>(transport: Tr) -> Seeded<Tr> {
+    let options = P2pOptions {
+        seeds: vec![candidate("192.0.2.1")],
+        ..options()
+    };
+    let fixture = Fixture::over(transport, Rules::default(), chain_at(10), options);
+    let processor = PeerProcessor::new(ProcessorParts {
+        client: Arc::new(fixture.communicator),
+        rules: fixture.rules,
+        repository: Arc::clone(&fixture.repository),
+        events: fixture.events,
+        options: fixture.options,
+        interfaces: Vec::new(),
+        clock: fixture.clock,
+    });
+    Seeded {
+        transport: fixture.transport,
+        repository: fixture.repository,
+        verifier: fixture.verifier,
+        processor,
+    }
+}
+
+impl<Tr: PeerTransport + 'static> Seeded<Tr> {
+    /// The seed is asked `seconds` after the last time.
+    async fn after(&self, seconds: u64) {
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+        let seed = candidate("192.0.2.1");
+        self.processor.validate_and_accept(seed, SEED).await;
+    }
+}
+
+/// A connector whose every dial fails with the text it is given.
+fn failing(why: &Arc<Mutex<String>>) -> Connector {
+    let why = Arc::clone(why);
+    Connector::with_dial(Arc::new(move |_| {
+        let why = why.lock().unwrap().clone();
+        Box::pin(async move { Err(std::io::Error::other(why)) })
+    }))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_seed_that_cannot_be_dialled_is_named_with_the_reason_once_in_ten_minutes() {
+    let (warnings, _guard) = Warnings::collect();
+    let why = Arc::new(Mutex::new("Connection refused (os error 111)".to_owned()));
+    let seeds = seeded(failing(&why));
+    seeds.after(0).await;
+    assert!(seeds.repository.is_empty());
+    let lines = warnings.take("192.0.2.1");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = format!("{NO_PEER}Connection refused (os error 111)");
+    assert!(lines[0].contains(&line), "{lines:?}");
+    // It is asked again each minute: nine times without a line, then with one.
+    for _ in 0..9 {
+        seeds.after(60).await;
+    }
+    assert_eq!(warnings.take("192.0.2.1"), [""; 0]);
+    seeds.after(60).await;
+    assert_eq!(warnings.take(&line).len(), 1);
+    // Another reason is told at once, and the first one stays told.
+    "No route to host (os error 113)".clone_into(&mut why.lock().unwrap());
+    seeds.after(60).await;
+    assert_eq!(warnings.take("No route to host").len(), 1);
+    "Connection refused (os error 111)".clone_into(&mut why.lock().unwrap());
+    seeds.after(60).await;
+    assert_eq!(warnings.take("192.0.2.1"), [""; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_seed_whose_reason_changes_each_time_cannot_fill_the_log() {
+    let (warnings, _guard) = Warnings::collect();
+    let why = Arc::new(Mutex::new(String::new()));
+    let seeds = seeded(failing(&why));
+    // A day of a dial each 10 s, each failing in other words.
+    for n in 0..8_640 {
+        *why.lock().unwrap() = format!("reason {n}");
+        seeds.after(10).await;
+    }
+    let lines = warnings.take("192.0.2.1").len();
+    assert!((144..=4 * 145).contains(&lines), "{lines} lines in a day");
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_seed_of_the_configuration_that_became_no_peer_is_named() {
+    let (warnings, _guard) = Warnings::collect();
+    let why = Arc::new(Mutex::new("Connection refused (os error 111)".to_owned()));
+    let seeds = seeded(failing(&why));
+    // Found by discovery, or added by a list from the network: no line, however many fail.
+    for last in 2..=40 {
+        for how in [PLAIN, SEED] {
+            let peer = candidate(&format!("192.0.2.{last}"));
+            seeds.processor.validate_and_accept(peer, how).await;
+        }
+    }
+    assert_eq!(warnings.take("192.0.2."), [""; 0]);
+    // The seed itself, named by a request to this node before it was asked as a seed.
+    let named = candidate("192.0.2.1");
+    seeds.processor.validate_and_accept(named, PLAIN).await;
+    assert_eq!(warnings.take("192.0.2."), [""; 0]);
+    // A seed that answers is a peer, and no line tells of it.
+    let answering = seeded(Transport::default());
+    let status = Answer::Bytes(status_of(&block(10)));
+    answering.transport.answer(RouteId::GetStatus, status);
+    answering.after(0).await;
+    assert!(answering.repository.has(ip("192.0.2.1")));
+    assert_eq!(warnings.take("192.0.2."), [""; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_seed_whose_hello_or_chain_is_refused_is_named_with_that_reason() {
+    let refused = [
+        (
+            SessionError::HelloRefusedByPeer(HelloRefusal::Genesis),
+            "it refused this node's hello: genesis_mismatch",
+        ),
+        (
+            SessionError::Protocol(ProtocolError::Hello(HelloRefusal::ChainId)),
+            "this node refused its hello: chain_id_mismatch",
+        ),
+    ];
+    for (error, reason) in refused {
+        let (warnings, _guard) = Warnings::collect();
+        let seeds = seeded(Transport::default());
+        let answer = Answer::Fail(error);
+        seeds.transport.answer(RouteId::GetStatus, answer);
+        seeds.after(0).await;
+        let lines = warnings.take("192.0.2.1");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(&format!("{NO_PEER}{reason}")),
+            "{lines:?}"
+        );
+    }
+    let (warnings, _guard) = Warnings::collect();
+    let seeds = seeded(Transport::default());
+    let status = Answer::Bytes(status_of(&block(10)));
+    seeds.transport.answer(RouteId::GetStatus, status);
+    *seeds.verifier.full.lock().unwrap() = Ok(None);
+    seeds.after(0).await;
+    let lines = warnings.take(&format!("{NO_PEER}its chain did not pass the check"));
+    assert_eq!(lines.len(), 1, "{lines:?}");
 }

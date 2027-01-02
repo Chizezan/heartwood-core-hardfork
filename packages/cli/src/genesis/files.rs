@@ -3,7 +3,6 @@
 //! Every file is JSON with a `format` member. None carries a seed, a key phrase or a passphrase,
 //! except the seed files `genesis request` writes, which are 64 hexadecimal digits, mode 0600.
 
-use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -101,58 +100,7 @@ pub(crate) fn json_text(value: &Value) -> Result<String, GenesisCliError> {
 /// A ceremony file's JSON. A name given twice in one object is refused: the parser would keep the
 /// last, and the file would be read as other values than a reader from the top sees.
 pub(crate) fn parse_json(text: &str, file: &str) -> Result<Value, GenesisCliError> {
-    let value = serde_json::from_str(text)
-        .map_err(|error| GenesisCliError::input(file, error.to_string()))?;
-    match name_given_twice(text) {
-        Some(name) => Err(bad(
-            file,
-            format!("the name {name:?} is given twice in one object"),
-        )),
-        None => Ok(value),
-    }
-}
-
-/// The first name that one object of `text`, a JSON text that parses, gives twice.
-fn name_given_twice(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    // The names of each open object and `None` for each open list, the innermost last.
-    let mut open: Vec<Option<BTreeSet<String>>> = Vec::new();
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        match byte {
-            b'{' => open.push(Some(BTreeSet::new())),
-            b'[' => open.push(None),
-            b'}' | b']' => {
-                open.pop();
-            }
-            b'"' => {
-                let start = at;
-                at += 1;
-                while let Some(&inner) = bytes.get(at) {
-                    match inner {
-                        b'"' => break,
-                        b'\\' => at += 2,
-                        _ => at += 1,
-                    }
-                }
-                let token = text.get(start..=at)?;
-                let is_name = text
-                    .get(at + 1..)
-                    .is_some_and(|rest| rest.trim_start().starts_with(':'));
-                if is_name && let Some(Some(names)) = open.last_mut() {
-                    // Compared as text, after the escapes: `"a"` and `"\u0061"` are one name.
-                    let name =
-                        serde_json::from_str::<String>(token).unwrap_or_else(|_| token.to_owned());
-                    if !names.insert(name.clone()) {
-                        return Some(name);
-                    }
-                }
-            }
-            _ => {}
-        }
-        at += 1;
-    }
-    None
+    heartwood_crypto::utils::json::parse(text).map_err(|reason| bad(file, reason))
 }
 
 fn bad(file: &str, reason: impl Into<String>) -> GenesisCliError {

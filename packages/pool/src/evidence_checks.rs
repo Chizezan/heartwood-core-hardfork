@@ -5,10 +5,11 @@
 //! in force, the book of the penalties and the rounds are the same within it, so a repeat is
 //! answered as it would be judged. A new block, a new round or a revert forgets all of them.
 //!
-//! It also counts, for each peer, the verifications that failed at the block, so that a peer
-//! cannot make the pool verify without end (`EVIDENCE_CHECK_BUDGET`).
+//! It also counts, for each peer and for each client of the API, the verifications that failed at
+//! the block, so that neither can make the pool verify without end (`EVIDENCE_CHECK_BUDGET`).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::net::IpAddr;
 
 use heartwood_crypto::transactions::TransactionId;
 
@@ -29,6 +30,9 @@ pub(crate) struct EvidenceChecks {
     /// The verifications that failed for each peer at `block`. A revert does not clear them: they
     /// are the work a peer made the pool do, whatever the state is now.
     failed: PeerCounts,
+    /// The same for each client of the API, apart from the peers: a count holds a bounded number
+    /// of addresses, and the clients cannot take the places of the peers.
+    failed_api: PeerCounts,
     /// Whether refusals are kept at all (not for a throwaway).
     keep: bool,
 }
@@ -89,13 +93,23 @@ impl EvidenceChecks {
     /// its next evidence is not verified. The node's own evidence is never limited.
     pub(crate) fn budget_spent(&mut self, source: Source, height: u32, round: u32) -> bool {
         self.at(height, round);
-        matches!(source, Source::Peer(peer) if self.failed.spent(&peer, EVIDENCE_CHECK_BUDGET))
+        let counted = self.counted(source);
+        counted.is_some_and(|(failed, ip)| failed.spent(&ip, EVIDENCE_CHECK_BUDGET))
     }
 
     /// A verification of evidence from `source` failed.
     pub(crate) fn charge(&mut self, source: Source) {
-        if let Source::Peer(peer) = source {
-            self.failed.add(peer);
+        if let Some((failed, ip)) = self.counted(source) {
+            failed.add(ip);
+        }
+    }
+
+    /// The count `source` is held in and its address in it; none for the node's own.
+    fn counted(&mut self, source: Source) -> Option<(&mut PeerCounts, IpAddr)> {
+        match source {
+            Source::Api(ip) => Some((&mut self.failed_api, ip)),
+            Source::Local => None,
+            Source::Peer(ip) => Some((&mut self.failed, ip)),
         }
     }
 
@@ -109,6 +123,7 @@ impl EvidenceChecks {
         if self.block != (height, round) {
             self.forget();
             self.failed.clear();
+            self.failed_api.clear();
             self.block = (height, round);
         }
     }
@@ -145,5 +160,27 @@ mod tests {
         let mut throwaway = EvidenceChecks::default();
         throwaway.remember(id(1), refusal(), 5, 2);
         assert_eq!(throwaway.refusal(&id(1), 5, 2), None);
+    }
+
+    #[test]
+    fn many_clients_of_the_api_leave_the_places_of_the_peers_and_many_peers_leave_theirs() {
+        let ip = |n: u32| IpAddr::from(n.to_be_bytes());
+        // More addresses than a count holds, each with one failed verification.
+        type From = fn(IpAddr) -> Source;
+        let (api, peer): (From, From) = (Source::Api, Source::Peer);
+        for (many, other) in [(api, peer), (peer, api)] {
+            let mut checks = EvidenceChecks::keeping();
+            checks.at(5, 1);
+            for n in 0..5_000 {
+                checks.charge(many(ip(n)));
+            }
+            let mut spent = |source| checks.budget_spent(source, 5, 1);
+            assert!(spent(many(ip(9_999))), "no place for another one");
+            assert!(!spent(other(ip(9_999))));
+            assert!(!spent(other(ip(1))), "the same address");
+            assert!(!spent(Source::Local));
+            checks.charge(other(ip(9_999)));
+            assert!(!checks.budget_spent(other(ip(9_999)), 5, 1));
+        }
     }
 }

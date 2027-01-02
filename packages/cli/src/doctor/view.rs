@@ -5,7 +5,7 @@
 //! most once a run, lazily, the first time a check asks, through the parsers of
 //! [`crate::doctor::sources`]; a source that cannot be read gives an [`Unknown`] with its
 //! [`Source`] and [`Reason`], which the check reports as `unknown`. [`Budget`] holds the run's
-//! 5 s deadline, its 12 API requests and its 32 MiB of log: once a limit is spent, the sources
+//! 5 s deadline, its 12 API requests (and 20 for our validators) and its 32 MiB of log: once a limit is spent, the sources
 //! not yet read give [`Reason::RunBudget`], [`Reason::ApiBudget`] or a capped log.
 //!
 //! The unknown reasons each source can give:
@@ -268,6 +268,7 @@ impl Unknown {
 pub struct Budget {
     deadline_ms: i64,
     requests_left: Cell<u32>,
+    validator_requests_left: Cell<u32>,
     log_bytes_left: Cell<u64>,
 }
 
@@ -278,6 +279,7 @@ impl Budget {
         Budget {
             deadline_ms: start_ms.saturating_add(run_ms),
             requests_left: Cell::new(api::MAX_REQUESTS),
+            validator_requests_left: Cell::new(api::MAX_VALIDATOR_REQUESTS),
             log_bytes_left: Cell::new(logs::MAX_RUN),
         }
     }
@@ -292,16 +294,25 @@ impl Budget {
 
     /// Take one API request at `now_ms`.
     pub fn take_request(&self, now_ms: i64) -> Result<(), Unknown> {
+        self.take(&self.requests_left, now_ms)
+    }
+
+    /// Take one of the API requests for our validators at `now_ms`.
+    pub fn take_validator_request(&self, now_ms: i64) -> Result<(), Unknown> {
+        self.take(&self.validator_requests_left, now_ms)
+    }
+
+    fn take(&self, requests_left: &Cell<u32>, now_ms: i64) -> Result<(), Unknown> {
         self.check(Source::Api, now_ms)?;
-        let left = self.requests_left.get();
+        let left = requests_left.get();
         let left = left
             .checked_sub(1)
             .ok_or(Unknown::new(Source::Api, Reason::ApiBudget))?;
-        self.requests_left.set(left);
+        requests_left.set(left);
         Ok(())
     }
 
-    /// The API requests taken.
+    /// The API requests taken, those for our validators aside.
     pub fn requests_taken(&self) -> u32 {
         api::MAX_REQUESTS.saturating_sub(self.requests_left.get())
     }
@@ -348,6 +359,8 @@ pub enum NodeFile {
     ConfigParent,
     /// The forger's key file, `<config>/validators.json`: metadata only.
     KeyFile,
+    /// The node key file of the relay and the indexer, `<config>/node-key.json`: metadata only.
+    NodeKey,
     /// `<data>/run`.
     RunDir,
     /// `<data>/forger/signing-record-by-key.json`: the marker of the key files.
@@ -380,6 +393,7 @@ impl NodeFile {
             NodeFile::Dir(NodeDir::Temp) => paths.temp.clone(),
             NodeFile::ConfigParent => paths.config.parent()?.to_path_buf(),
             NodeFile::KeyFile => paths.config.join("validators.json"),
+            NodeFile::NodeKey => paths.config.join("node-key.json"),
             NodeFile::RunDir => paths.data.join("run"),
             NodeFile::SigningRecord => paths.data.join("forger").join("signing-record-by-key.json"),
             NodeFile::SigningRecordDir => paths.data.join("forger"),
@@ -423,7 +437,8 @@ impl SocketOwner<'_> {
 
 /// Which roles this host runs for the instance: a role is present when it runs, or when its run
 /// files (its lock, pid or supervisor state) exist. A key file alone makes no forger present: on a
-/// host where no forger ran, it is a stray key file (`keys.stray`).
+/// host where no forger ran, it is a stray key file (`keys.stray`). The run files of an indexer that
+/// is stopped make none present while the relay of the instance runs, unless `--role indexer` asks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RolePresence {
     /// The relay.
@@ -484,6 +499,10 @@ pub trait View {
     fn fs_stats(&self, dir: NodeDir) -> Result<FsStats, Unknown>;
     /// The metadata of one of the instance's files; `None` when it does not exist.
     fn file(&self, file: NodeFile) -> Result<Option<FileFacts>, Unknown>;
+    /// The metadata of the sealed key files, `<config>/*.key`. None is opened, nor is the file
+    /// that names them; not while the configuration directory is writable by others, who could
+    /// choose the names.
+    fn sealed_keys(&self) -> Result<Vec<FileFacts>, Unknown>;
     /// Every TCP socket, IPv4 and IPv6.
     fn sockets(&self) -> Result<&[SocketRow], Unknown>;
 
@@ -525,12 +544,20 @@ pub trait View {
     fn forger_config(&self) -> Result<&ForgerFacts, Unknown>;
     /// Warnings from the indexer's loader.
     fn indexer_config(&self) -> Result<&[String], Unknown>;
+    /// The file that `role`'s loader named when it refused the configuration, once it was asked.
+    fn refused_file(&self, _role: Role) -> Option<PathBuf> {
+        None
+    }
     /// The version floor's verdict on `version` at `height`.
     fn floor(
         &self,
         version: &str,
         height: u32,
     ) -> Result<crate::doctor::seams::FloorFacts, Unknown>;
+    /// Whether the node reads the relay's store for the doctor (`NodeView::reads_store`).
+    fn reads_store(&self) -> bool {
+        true
+    }
     /// The relay's store from `start` on, with its tip and the missed rows of `usernames`.
     fn store_window(&self, names: &[String], start: WindowStart) -> Result<StoreWindow, Unknown>;
     /// The forger's signing record; `None` when there is none.
@@ -551,6 +578,9 @@ pub trait View {
     fn api_last_block(&self) -> Result<&ApiBlock, Unknown>;
     /// The block at `height`, from `POST /block`; `None` when the chain has none.
     fn api_block(&self, height: u32) -> Result<Option<ApiBlock>, Unknown>;
+    /// Look `ids` (our validators) up in the relay's list, from `POST /validator/list`, when they
+    /// are too many to be asked for one by one: the two reads below answer from it.
+    fn look_up_validators(&self, _ids: &[String]) {}
     /// A registered validator's address from the local relay, when available.
     fn validator_address(&self, name: &str) -> Option<String>;
     /// The status on the chain of the validator `validator` (an address or a registered name),
@@ -601,6 +631,7 @@ struct Cells {
     presence: Slot<RolePresence>,
     processes: [Slot<ProcessFacts>; Role::ALL.len()],
     indexer: Slot<Vec<String>>,
+    refused: RefCell<BTreeMap<Role, PathBuf>>,
     statuses: [Slot<ProcStatus>; Role::ALL.len()],
     open_files: [Slot<OpenFilesLimit>; Role::ALL.len()],
     open_files_needed: [Slot<u64>; Role::ALL.len()],
@@ -618,6 +649,8 @@ struct Cells {
     syncing: Slot<ApiSyncing>,
     peers: Slot<ApiPeers>,
     last_block: Slot<ApiBlock>,
+    validators: OnceCell<BTreeMap<String, (String, ApiValidator)>>,
+    addresses: RefCell<BTreeMap<String, Option<String>>>,
     logs: Pair<LogWindow>,
     captures: Pair<CaptureWindow>,
     ntp: Slot<NtpState>,
@@ -709,6 +742,18 @@ impl<'w> Gathered<'w> {
         loader_gate(dir.as_ref(), parent.as_ref(), self.own_uid().ok())
     }
 
+    /// The unknown of a configuration that `role`'s loader gave nothing for; the file it names is
+    /// kept for [`View::refused_file`].
+    fn not_loaded(&self, role: Role, error: &NodeViewError) -> Unknown {
+        if let NodeViewError::Refused {
+            file: Some(file), ..
+        } = error
+        {
+            self.cells.refused.borrow_mut().insert(role, file.clone());
+        }
+        Unknown::from_node(Source::Config, error)
+    }
+
     /// The network the node serves, asked once a run.
     fn api_network(&self) -> Result<&ApiNetwork, Unknown> {
         let read = || api::read_network(&self.api_context()?);
@@ -755,6 +800,11 @@ impl<'w> Gathered<'w> {
                 block_time_s: configuration.ok().map(|read| read.block_time_s),
             }),
         }
+    }
+
+    /// What the relay's list said of the validator `id`, when it was looked up there.
+    fn listed(&self, id: &str) -> Option<&(String, ApiValidator)> {
+        self.cells.validators.get()?.get(id)
     }
 
     fn api_context(&self) -> Result<ApiContext<'_>, Unknown> {
@@ -892,7 +942,7 @@ impl View for Gathered<'_> {
             return known.clone();
         }
         let source = match file {
-            NodeFile::KeyFile => Source::KeyFiles,
+            NodeFile::KeyFile | NodeFile::NodeKey => Source::KeyFiles,
             _ => Source::Files,
         };
         let facts = self.time(source).and_then(|()| {
@@ -907,6 +957,32 @@ impl View for Gathered<'_> {
         });
         self.cells.files.borrow_mut().insert(file, facts.clone());
         facts
+    }
+
+    fn sealed_keys(&self) -> Result<Vec<FileFacts>, Unknown> {
+        self.time(Source::KeyFiles)?;
+        self.loaders_allowed()?;
+        let unknown = |error: FsError| Unknown::from_fs(Source::KeyFiles, &error);
+        let dir = &self.scope.paths.config;
+        let readable = crate::doctor::seams::Readable::new(dir, &self.roots)
+            .map_err(|refused| unknown(FsError::Refused(refused)))?;
+        let names = match self.world.fs().list(&readable) {
+            Err(FsError::Io(ErrorKind::NotFound)) => return Ok(Vec::new()),
+            names => names.map_err(unknown)?,
+        };
+        let mut keys = Vec::new();
+        for name in names
+            .iter()
+            .filter(|n| n.as_encoded_bytes().ends_with(b".key"))
+        {
+            self.time(Source::KeyFiles)?;
+            match self.world.fs().facts(&dir.join(name)) {
+                Ok(facts) => keys.push(facts),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(unknown(FsError::Io(error.kind()))),
+            }
+        }
+        Ok(keys)
     }
 
     fn sockets(&self) -> Result<&[SocketRow], Unknown> {
@@ -961,9 +1037,17 @@ impl View for Gathered<'_> {
                 let running = self.process(role)?.state != RoleState::Stopped;
                 Ok(running || pid || state || (lock && !held))
             };
-            let indexer =
-                self.roles.wants(crate::doctor::seams::Subject::Indexer) && run(Role::Indexer)?;
-            if self.roles == crate::doctor::RoleSelection::Indexer {
+            let asked = self.roles == crate::doctor::RoleSelection::Indexer;
+            // The two never run together: an indexer that is down beside a running relay was
+            // switched off, and could not be started.
+            let switched_off = || -> Result<bool, Unknown> {
+                let down = !self.process(Role::Indexer)?.row.status.is_running();
+                Ok(down && self.process(Role::Relay)?.row.status.is_running())
+            };
+            let indexer = self.roles.wants(crate::doctor::seams::Subject::Indexer)
+                && run(Role::Indexer)?
+                && (asked || !switched_off()?);
+            if asked {
                 return Ok(RolePresence {
                     indexer,
                     ..RolePresence::default()
@@ -1065,9 +1149,13 @@ impl View for Gathered<'_> {
             self.world
                 .node()
                 .indexer(&self.scope.instance(Role::Indexer))
-                .map_err(|error| Unknown::from_node(Source::Config, &error))
+                .map_err(|error| self.not_loaded(Role::Indexer, &error))
         }))
         .map(Vec::as_slice)
+    }
+
+    fn refused_file(&self, role: Role) -> Option<PathBuf> {
+        self.cells.refused.borrow().get(&role).cloned()
     }
 
     fn relay_config(&self) -> Result<&RelayFacts, Unknown> {
@@ -1075,7 +1163,7 @@ impl View for Gathered<'_> {
             self.time(Source::Config)?;
             self.loaders_allowed()?;
             let relay = self.world.node().relay(&self.scope.instance(Role::Relay));
-            relay.map_err(|error| Unknown::from_node(Source::Config, &error))
+            relay.map_err(|error| self.not_loaded(Role::Relay, &error))
         }))
     }
 
@@ -1084,7 +1172,7 @@ impl View for Gathered<'_> {
             self.time(Source::Config)?;
             self.loaders_allowed()?;
             let forger = self.world.node().forger(&self.scope.instance(Role::Forger));
-            forger.map_err(|error| Unknown::from_node(Source::Config, &error))
+            forger.map_err(|error| self.not_loaded(Role::Forger, &error))
         }))
     }
 
@@ -1105,6 +1193,10 @@ impl View for Gathered<'_> {
         });
         self.cells.floors.borrow_mut().insert(key, floor.clone());
         floor
+    }
+
+    fn reads_store(&self) -> bool {
+        self.world.node().reads_store()
     }
 
     fn store_window(&self, names: &[String], start: WindowStart) -> Result<StoreWindow, Unknown> {
@@ -1256,13 +1348,40 @@ impl View for Gathered<'_> {
         get(self.cells.last_block.get_or_init(read))
     }
 
+    fn look_up_validators(&self, ids: &[String]) {
+        if ids.len() <= api::MAX_ASKED_SINGLY {
+            return;
+        }
+        self.cells.validators.get_or_init(|| {
+            let read = || {
+                self.api_network_status()?;
+                let context = self.api_context()?;
+                Ok::<_, Unknown>(api::list_validators(&context, self.api_network()?, ids))
+            };
+            read().unwrap_or_default()
+        });
+    }
+
     fn validator_address(&self, name: &str) -> Option<String> {
         self.api_network_status().ok()?;
-        api::validator_address(&self.api_context().ok()?, self.api_network().ok()?, name)
+        if let Some((address, _)) = self.listed(name) {
+            return Some(address.clone());
+        }
+        if let Some(known) = self.cells.addresses.borrow().get(name) {
+            return known.clone();
+        }
+        let (context, network) = (self.api_context().ok()?, self.api_network().ok()?);
+        let found = api::validator_address(&context, network, name);
+        let mut addresses = self.cells.addresses.borrow_mut();
+        addresses.insert(name.to_owned(), found.clone());
+        found
     }
 
     fn validator_status(&self, validator: &str) -> Result<ApiValidator, Unknown> {
         self.api_network_status()?;
+        if let Some((_, listed)) = self.listed(validator) {
+            return Ok(*listed);
+        }
         api::read_validator(&self.api_context()?, self.api_network()?, validator)
     }
 

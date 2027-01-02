@@ -1158,6 +1158,24 @@ fn an_error_capture_last_written_before_the_start_holds_nothing_since_it() {
     assert_eq!(window.errors, [StartError::KeyFileMissing]);
 }
 
+/// The system stamps a file with the time of its last clock tick, so the error of a node that fails
+/// at once can look a little older than the start.
+#[test]
+fn an_error_capture_written_within_a_tenth_of_a_second_before_the_start_is_of_that_start() {
+    let text = "Unable to detect any private keys\n";
+    let started = NOW_MS - 60_000;
+    let errors = |before: i64| {
+        let window = capture_at(text, started - before, Some(started), Role::Forger);
+        window.expect("a capture").errors
+    };
+    for before in [0, 1, 10, 100] {
+        assert_eq!(errors(before), [StartError::NoKeys], "{before} ms before");
+    }
+    for before in [101, 1_000] {
+        assert_eq!(errors(before), Vec::new(), "{before} ms before");
+    }
+}
+
 #[test]
 fn the_error_capture_is_read_by_the_same_caps_and_its_excerpts_are_capped() {
     let long = "x".repeat(3000);

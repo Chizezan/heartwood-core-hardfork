@@ -36,6 +36,8 @@ pub struct Inputs<'a> {
     pub digests: &'a [NodeDigests],
     /// Each node's log lines.
     pub logs: &'a BTreeMap<u32, Vec<Line>>,
+    /// The level the nodes logged at, when the devnet names one.
+    pub log_level: Option<&'a str>,
 }
 
 /// The verdicts of a run.
@@ -219,8 +221,8 @@ pub fn judge(inputs: &Inputs<'_>) -> RunRecord {
             &mut pass,
         );
     }
-    // A flood window excuses the slots the flood is measured on; it does not excuse a ban, a
-    // violation or a refused block in a node's log, which the flood is not meant to cause.
+    // A flood window excuses the slots the flood is measured on; it does not excuse a ban or a
+    // violation in a node's log, which the flood is not meant to cause.
     let windows: Vec<(i64, i64)> = inputs
         .outcome
         .windows
@@ -243,13 +245,14 @@ pub fn judge(inputs: &Inputs<'_>) -> RunRecord {
             ));
         }
     }
-    check_line(
-        "log-faults",
-        &log_problems,
-        "no ban, violation or refused block outside a fault window",
-        &mut lines,
-        &mut pass,
-    );
+    let clean = match inputs.log_level {
+        Some("debug") => "no conservation stop, and no ban or violation outside a fault window; the nodes logged at debug".to_owned(),
+        level => format!(
+            "no conservation stop; nothing is said about a ban or a violation, which are lines of the level debug: the nodes logged at {}",
+            level.unwrap_or("a level that is not recorded")
+        ),
+    };
+    check_line("log-faults", &log_problems, &clean, &mut lines, &mut pass);
     lines.insert(
         0,
         format!(
@@ -567,6 +570,14 @@ mod tests {
     }
 
     fn judge_with(outcome: &Outcome, logs: &BTreeMap<u32, Vec<Line>>) -> RunRecord {
+        judge_at(Some("debug"), outcome, logs)
+    }
+
+    fn judge_at(
+        log_level: Option<&str>,
+        outcome: &Outcome,
+        logs: &BTreeMap<u32, Vec<Line>>,
+    ) -> RunRecord {
         let spec = RunSpec::standard(RunId::IdA);
         let chains = vec![chain(1, 106), chain(2, 106)];
         let digests = vec![digests(1, 106), digests(2, 106)];
@@ -595,6 +606,7 @@ mod tests {
             epoch_ms: 0,
             digests: &digests,
             logs,
+            log_level,
         })
     }
 
@@ -616,6 +628,43 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with("check csd2-and-conservation: pass"))
         );
+    }
+
+    #[test]
+    fn the_log_check_claims_no_refused_block_which_no_line_of_a_node_shows() {
+        let spec = RunSpec::standard(RunId::IdA);
+        let record = judge_with(&passing_outcome(&spec), &BTreeMap::new());
+        let line = record
+            .lines
+            .iter()
+            .find(|l| l.starts_with("check log-faults: pass"))
+            .unwrap();
+        assert!(!line.contains("refused block"), "{line}");
+    }
+
+    #[test]
+    fn the_log_check_speaks_of_bans_and_violations_only_when_the_nodes_logged_at_debug() {
+        let outcome = passing_outcome(&RunSpec::standard(RunId::IdA));
+        for (level, named, claims) in [
+            (Some("debug"), "the nodes logged at debug", true),
+            (Some("info"), "the nodes logged at info", false),
+            (
+                None,
+                "the nodes logged at a level that is not recorded",
+                false,
+            ),
+        ] {
+            let record = judge_at(level, &outcome, &BTreeMap::new());
+            assert!(record.pass, "{}", record.render());
+            let line = record
+                .lines
+                .iter()
+                .find(|l| l.starts_with("check log-faults: pass"))
+                .unwrap();
+            assert!(line.contains(named), "{line}");
+            assert_eq!(line.contains("no ban or violation"), claims, "{line}");
+            assert_eq!(line.contains("nothing is said"), !claims, "{line}");
+        }
     }
 
     #[test]
@@ -716,6 +765,7 @@ mod tests {
             epoch_ms: 0,
             digests: &digests,
             logs: &BTreeMap::new(),
+            log_level: Some("debug"),
         });
         assert!(!record.pass);
         assert!(record.render().contains("check everything-read: fail"));

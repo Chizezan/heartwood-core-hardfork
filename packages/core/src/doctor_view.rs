@@ -97,7 +97,8 @@ impl CoreNodeView {
         NodeViewError::Refused { kind, file }
     }
 
-    /// The relay's configuration and its peer-to-peer options, as its start reads them.
+    /// The relay's configuration and its peer-to-peer options, as its start reads them: an option of
+    /// the pool, the database or the blockchain that the start refuses is refused here too.
     fn load_relay(
         &self,
         relay: &Instance,
@@ -107,9 +108,45 @@ impl CoreNodeView {
         (run.token, run.network) = (Some(relay.token.clone()), Some(relay.network.clone()));
         let loaded = RelayConfig::load_as(role, &run, &self.vars(relay), self.home()?, &self.cwd);
         let config = loaded.map_err(|_| self.refusal(relay, role))?;
-        let p2p = options::p2p(&config.entry(Package::P2p), &config.env);
-        let p2p = p2p.map_err(|_| options_refused(&config.paths.config))?;
+        let refused = |_| options_refused(&config.paths.config);
+        let (pool, hrp) = (config.entry(Package::Pool), config.crypto.network.hrp);
+        options::pool(&pool, &config.env, &config.paths.data, 1, hrp).map_err(refused)?;
+        options::database(&config.entry(Package::Database)).map_err(refused)?;
+        let p2p = options::p2p(&config.entry(Package::P2p), &config.env).map_err(refused)?;
+        options::blockchain(&config.entry(Package::Blockchain)).map_err(refused)?;
         Ok((config, p2p))
+    }
+
+    /// The addresses a start of `instance` listens on, as that start reads them, each with what it
+    /// is: its peer-to-peer address and its API's, when it serves one. None for a forger.
+    pub(crate) fn listens(
+        &self,
+        instance: &Instance,
+    ) -> Result<Vec<(&'static str, SocketAddr)>, NodeViewError> {
+        let role = match instance.role {
+            heartwood_cli::Role::Forger => return Ok(Vec::new()),
+            heartwood_cli::Role::Relay => config::Role::Relay,
+            heartwood_cli::Role::Core => config::Role::Core,
+            heartwood_cli::Role::Indexer => config::Role::Indexer,
+        };
+        let (config, p2p) = self.load_relay(instance, role)?;
+        let refused = |_| options_refused(&config.paths.config);
+        let ports = config.crypto.network.ports.as_ref();
+        let api = if role == config::Role::Indexer {
+            let port = ports.map(|ports| ports.indexer);
+            let server = options::indexer(&config.entry(Package::Indexer), port);
+            server.map_err(refused)?.map(|server| server.address)
+        } else if config.components.contains(&Package::Api) {
+            let port = ports.map(|ports| ports.api);
+            let api = options::api(&config.entry(Package::Api), port).map_err(refused)?;
+            api.filter(|api| api.enabled).map(|api| api.address)
+        } else {
+            None
+        };
+        let p2p = ("peer-to-peer", SocketAddr::new(p2p.host, p2p.port));
+        Ok(std::iter::once(p2p)
+            .chain(api.map(|api| ("API", api)))
+            .collect())
     }
 }
 
@@ -300,6 +337,10 @@ impl NodeView for CoreNodeView {
             refused_now,
             refused_from,
         })
+    }
+
+    fn reads_store(&self) -> bool {
+        false
     }
 
     fn store_window(

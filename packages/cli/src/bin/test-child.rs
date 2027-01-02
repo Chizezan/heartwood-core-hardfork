@@ -4,6 +4,8 @@
 //! role's lock and writing its pid file as `<role> run` does, and for `heartwood supervise`.
 //!
 //!   test-child exit CODE [AFTER_MS]      exit with CODE, after AFTER_MS milliseconds
+//!   test-child clock                     print the time it started at, in milliseconds since 1970,
+//!                                        and exit with 1
 //!   test-child run                       run until a signal ends it
 //!   test-child ignore-sigint             run with SIGINT blocked, until SIGKILL
 //!   test-child graceful-sigint           on a first SIGINT shut down for 400 ms and exit 0; a
@@ -34,6 +36,7 @@ enum Supervise {
 }
 
 fn main() -> ExitCode {
+    let clock = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let pid = std::process::id();
@@ -53,6 +56,10 @@ fn main() -> ExitCode {
             let after = rest.first().and_then(|ms| ms.parse().ok()).unwrap_or(0);
             thread::sleep(Duration::from_millis(after));
             ExitCode::from(code.parse::<u8>().unwrap_or(1))
+        }
+        ["clock"] => {
+            println!("test-child: started at {}", clock.as_millis());
+            ExitCode::FAILURE
         }
         ["run" | "ignore-sigint"] => run_forever(),
         ["graceful-sigint"] => graceful_sigint(&sigint),

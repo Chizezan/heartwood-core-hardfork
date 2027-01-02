@@ -200,6 +200,30 @@ class Rules(unittest.TestCase):
         iv = MS.measure(c, "V", 3)[1]
         self.assertEqual((iv["snapshots"], iv["owed"], iv["voters"]["X"]["expected"]), (2, 500, 250))
 
+    def test_a_resigned_validator_that_holds_a_seat_keeps_the_shares_of_its_voters(self):
+        def snap(round_no, time, status, seated):
+            votes = {"X": [("namev", 10_000)], "Y": [("namev", 5_000), ("nameo", 5_000)]}
+            state = MS.SnapState(10**9, 10_000, 1, {"X": 30, "Y": 20}, votes,
+                                 {"V": ("namev", status, b"v"), "O": ("nameo", 0, b"o")}, {"namev": "V", "nameo": "O"})
+            state.seated = frozenset(seated)
+            return MS.snapshot_of(state, round_no, 2, time)
+
+        blocks = [MS.BlockFact(2, 2 * D + 10, "V", 1000), tip_block(3, 6 * D)]
+        decls = [MS.Decl(0, 2, 0, 5000, 1, "P")]
+        for status in (1, 2):
+            seat = facts(blocks, [MS.Snap(1, 1, 0), snap(2, 2 * D + 5, status, ("V", "O"))], decls=decls)
+            ivs = MS.measure(seat, "V", 3)
+            self.assertEqual({k: v["expected"] for k, v in ivs[1]["voters"].items()}, {"X": 375, "Y": 125})
+            self.assertEqual(MS.payouts(seat, "V", 3, ivs)["weight_days"], 40)
+            # The ranking and what is read from it stay those of the active validators.
+            self.assertEqual((seat.snaps[1].rank, seat.snaps[1].seated), ({"O": 1}, {"O": True}))
+            self.assertEqual(seat.snaps[1].total("V"), 0)
+            self.assertEqual(MS.funding(seat, "V", 3)["vote_weight"], 0)
+            # Without a seat a resigned validator carries nothing: the snapshot is a sample of zero.
+            none = facts(blocks, [MS.Snap(1, 1, 0), snap(2, 2 * D + 5, status, ("O",))], decls=decls)
+            iv = MS.measure(none, "V", 3)[1]
+            self.assertEqual((iv["snapshots"], iv["owed"], iv["expected"]), (1, 500, 0))
+
     def test_window_edges(self):
         snaps = [MS.Snap(1, 1, 0), MS.Snap(2, 2, 2 * D + 5, weights={"V": {"X": 1}})]
         blocks = [MS.BlockFact(2, 2 * D + 10, "V", 1000), tip_block(3, 6 * D)]
@@ -361,6 +385,35 @@ class ScriptedChains(unittest.TestCase):
         self.assertGreater(ivs[2 * D]["expected"], 0)
 
 
+class RoundsBySlot(unittest.TestCase):
+    """A chain that counts its rounds by slot: three seats, hourly slots, and no block in the slots 4 to 8. The blocks
+    are in the slots 0 to 3 (heights 1 to 4) and 9 to 14 (heights 5 to 10); round 3, the slots 6 to 8, has none."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = SC.script("slots", "", 14 * SC.H, [SC.vote(SC.H, "a", ("v0", 10_000))],
+                         down=[{"validator": v, "from": 4 * SC.H, "to": 9 * SC.H} for v in ("v0", "v1", "v2")])
+        cls.b = MC.run(dict(spec, rounds_by_slot=True))
+
+    def test_a_round_takes_its_snapshot_before_the_block_that_opens_it(self):
+        self.assertEqual([(sn.round, sn.height, sn.time) for sn in self.b.chain.snaps],
+                         [(1, 1, 0), (2, 3, 2 * SC.H), (4, 4, 3 * SC.H), (5, 7, 11 * SC.H)])
+
+    def test_a_round_is_seen_from_the_block_that_opens_it_on(self):
+        for height, number in ((3, 1), (4, 2), (5, 4), (7, 4), (8, 5)):
+            self.assertEqual(MS.funding(self.b.chain, "v0", height)["snapshot_round"], number, height)
+
+    def test_a_seat_is_held_from_the_opening_block_to_the_next_one(self):
+        self.assertEqual(MS.seat_periods(self.b.chain, "v0", 10),
+                         [(0, 3 * SC.H), (3 * SC.H, 9 * SC.H), (9 * SC.H, 12 * SC.H), (12 * SC.H, 14 * SC.H)])
+
+    def test_a_missed_slot_belongs_to_the_round_it_lies_in(self):
+        ours = MS.missed_slots(self.b.chain, self.b.chain.tip_height())
+        self.assertEqual([t // SC.H for t, _v in ours], [4, 5, 6, 7, 8])
+        self.assertEqual({v for _t, v in ours[2:]}, {"v0", "v1", "v2"})      # the round that no block opened
+        self.assertEqual(ours, [(t, self.b.shorts[a]) for st in self.b.world.states[1:] for t, a in st.missed])
+
+
 class Corpus(unittest.TestCase):
     def test_the_chains(self):
         self.assertGreaterEqual(len(SC.ALL), 20)
@@ -380,7 +433,7 @@ class Corpus(unittest.TestCase):
                 self.assertEqual(sorted(row["asof"]["validators"]), sorted(meta["reported"]))
 
     def test_a_sample_regenerates(self):
-        for make in (SC.never_paid, SC.no_voters, SC.short_history, SC.funding_timing):
+        for make in (SC.never_paid, SC.no_voters, SC.short_history, SC.funding_timing, SC.rounds_by_slot):
             name, text = CO.render(make)
             with open(os.path.join(CO.OUT_DIR, name + ".jsonl"), encoding="ascii") as f:
                 self.assertEqual(f.read(), text, name)

@@ -23,4 +23,5 @@ Options:
       --network <NETWORK>             The network, such as testnet (from config.json, or the one network this token has a complete chain definition for, when not given)
       --json                          The result as JSON
   -q, --quiet                         Print nothing but errors and questions
+      --exit-code                     Exit with 10 when --check finds a newer release and with 11 when a release was installed; 0 then means there was nothing to do
   -h, --help                          Print help

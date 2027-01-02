@@ -18,6 +18,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use heartwood_crypto::Milestones;
 use heartwood_kernel::Clock;
 use heartwood_p2p::errors::{ProtocolError, SessionError};
 use heartwood_p2p::handshake::{HelloExchange, HelloIdentity, HelloRefusal, LocalHello};
@@ -26,6 +27,7 @@ use heartwood_p2p::node_services::NodeServices;
 use heartwood_p2p::scoring::{Scoring, Violation};
 use heartwood_p2p::sentry::Role;
 use heartwood_p2p::server::ServerOptions;
+use heartwood_p2p::server::ban_hammer::SYNC_GRACE_MS;
 use heartwood_p2p::server::wire::Wire;
 use heartwood_p2p::testing::server::{FakeChain, FakeNode, StubAnswer};
 use heartwood_p2p::tls::{self, AnyNode, NodeId, NodeIdentity, TlsProfile};
@@ -37,9 +39,10 @@ use heartwood_primitives::mldsa::{self, MlDsaSeed};
 use rustls::crypto::aws_lc_rs::{self as awslc, cipher_suite, kx_group};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::{ClientConfig, ServerConfig};
+use serde_json::json;
 use server_support::*;
 use tokio::io::{AsyncReadExt, DuplexStream};
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use zeroize::Zeroizing;
 
 const LIMIT: Duration = Duration::from_secs(10);
@@ -531,6 +534,93 @@ async fn a_newer_session_of_a_node_id_replaces_the_older_once_its_hello_is_accep
     assert_eq!(closed(&bench).len(), 1, "the older session is replaced");
     assert!(status(&older).await.is_err());
     assert_eq!(status(&newer).await, Ok(vec![1, 2, 3]));
+}
+
+/// The tests' chain at `tip`, on protocol 1 and, when `step` is given, on 2 from that height.
+fn chain_at(tip: u32, step: Option<u32>) -> FakeChain {
+    let (_, network) = devnet();
+    let mut entries = vec![json!({
+        "height": 1, "activeValidators": 53, "blockTime": 8,
+        "p2p.minimumVersions": [">=4.3.0"], "protocolVersion": 1,
+    })];
+    entries.extend(step.map(|height| json!({"height": height, "protocolVersion": 2})));
+    let entries = json!({ "milestones": entries }).to_string();
+    let milestones = Milestones::load(&entries, network.hrp).expect("milestones");
+    FakeChain::at(tip, milestones, network).expect("a chain")
+}
+
+/// A session that is closed because the node's protocol changed bans nobody, whether its first
+/// request comes after the change or was under way: the peer has to update, and has done nothing
+/// wrong. For its own doing it is banned after the change as before it.
+#[tokio::test(start_paused = true)]
+async fn a_session_closed_because_the_protocol_changed_bans_nobody() {
+    start();
+    let server = identity(1);
+    let bench = serving(&server, Arc::default(), server.node_id()).await;
+    let node = &bench.fakes.node;
+    node.set_first_synced(Some(START_MS - SYNC_GRACE_MS));
+    // The peers' release does not know the change, so their hellos announce none.
+    let stated = |own: &NodeIdentity| {
+        let own = HelloIdentity::new(own.node_id(), 0, "0.4.2");
+        own.local(&chain_at(10, None)).expect("a hello")
+    };
+    let mut bans = Vec::new();
+    for (last, under_way) in [(2, false), (3, true)] {
+        node.set_chain(chain_at(10, Some(12)));
+        let (own, id) = (identity(last), server.node_id());
+        let session = dial(&bench, &own, &server, peer(last), stated(&own), id).await;
+        let session = session.expect("compatible before the change");
+        let slow = StubAnswer::After(Duration::from_secs(1), vec![1]);
+        bench.fakes.handlers.answer(RouteId::GetStatus, slow);
+        let changes = async {
+            if under_way {
+                sleep(Duration::from_millis(500)).await;
+            }
+            node.set_chain(chain_at(12, Some(12)));
+        };
+        let (answer, ()) = match under_way {
+            true => tokio::join!(status(&session), changes),
+            false => {
+                changes.await;
+                (status(&session).await, ())
+            }
+        };
+        assert_eq!(answer, Err(SessionError::Disconnect));
+        sleep(Duration::from_millis(10)).await;
+        assert!(bench.server.sessions_of(peer(last)).is_empty(), "closed");
+        bans.push(bench.server.ban_reason(peer(last)));
+        bans.push(bench.server.node_ban_reason(own.node_id().0));
+    }
+    assert_eq!(bans, [None, None, None, None]);
+    for (last, sends) in [(4, false), (5, true)] {
+        let (own, id) = (identity(last), server.node_id());
+        node.set_chain(chain_at(10, Some(12)));
+        let dialing = memory_wss(&bench.server, peer(last), client_config(&own, id));
+        let mut wire = dialing(SocketAddr::new(peer(1), 4002)).await.expect("TLS");
+        let (near, mut far) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut far, &mut wire).await;
+        });
+        let mut raw = Raw::open(near).await.expect("an open socket");
+        let payload = stated(&own).to_bytes().expect("a hello");
+        let hello = Message::client_hello(1);
+        raw.send(&Message { payload, ..hello }).await;
+        assert!(matches!(raw.next().await, Sent::Binary(_)), "accepted");
+        node.set_chain(chain_at(12, Some(12)));
+        if sends {
+            raw.frame(0x81, b"text").await;
+            assert_eq!(raw.next().await, Sent::Ended);
+        }
+        drop(raw);
+        sleep(Duration::from_millis(10)).await;
+        let reason = match sends {
+            true => "Invalid message received",
+            false => "Did not make an endpoint request",
+        };
+        assert_eq!(bench.server.ban_reason(peer(last)).as_deref(), Some(reason));
+        let banned = bench.server.node_ban_reason(own.node_id().0);
+        assert_eq!(banned.as_deref(), Some(reason));
+    }
 }
 
 /// The warnings written on this thread while the guard is held.

@@ -7,6 +7,7 @@
 //! with the instance's name), takes the relay's lock (and removes the pid file a relay that died
 //! left, so that `relay stop` meanwhile signals nothing), reads the relay's configuration and crypto
 //! files, and opens the store only when the data directory holds one of the configured network.
+//! The instance whose store it is about is the first line of its output.
 //! It logs the reference's lines through the logger (`<token>-<network>-snapshot` in the log
 //! directory) and exits with 0 when it rolled back, 1 on every refusal. The next start of the
 //! relay replays the chain to the target and writes the next round's rows again. Before the plan
@@ -29,6 +30,7 @@ use std::process::ExitCode;
 use clap::{Args, Subcommand};
 use heartwood_blockchain::{BlockchainOptions, ChainStore};
 use heartwood_blockchain::{milestones, rollback};
+use heartwood_cli::doneln;
 use heartwood_cli::instance::{InstanceFlags, resolve};
 use heartwood_cli::recovery::Confirm;
 use heartwood_cli::supervisor::{run_dir, signals::take_lock};
@@ -90,6 +92,7 @@ fn roll_back(flags: &RollbackFlags, offer: Option<&mut dyn Confirm>) -> Result<b
     if !settings.path.is_file() {
         return Err(format!("there is no store in {}", settings.path.display()));
     }
+    doneln!("instance: {}-{}", instance.token, instance.network);
     run_dir(&instance).map_err(text)?;
     let running = format!("The \"{}\" process is already running", instance.name());
     let _locks = if offer.is_some() {

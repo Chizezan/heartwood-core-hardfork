@@ -149,6 +149,7 @@ pub async fn get_network_state(
         peer_count: None,
         skip_common_blocks: true,
         quorum_only: true,
+        leave_paused: true,
     };
     let (before, started) = (parts.node.chain().last_block().id, Instant::now());
     parts.peers.cleanse(cleanse).await;

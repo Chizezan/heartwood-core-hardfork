@@ -13,8 +13,8 @@
    "sha256": "3cb4ff9e299a02c1b07de94943574dec19e7c0e05bba15aa01e07b47977e627a"
   },
   "I04.jsonl": {
-   "bytes": 4524288,
-   "sha256": "faf97a12f7f83f242bce8a07f9c0307ef05cdd921a289fbfafda5fb3d6179b2e"
+   "bytes": 4524950,
+   "sha256": "c8579cba8419e2ef5badf0c00b3fe58a61367c47e5b63c81ac531a6d2c857863"
   },
   "I05.jsonl": {
    "bytes": 111176,
@@ -286,7 +286,7 @@
    "milestone": "ID-1",
    "op": "header_decode",
    "provisional": [],
-   "records": 41,
+   "records": 42,
    "subject": "heartwood-crypto::blocks::deserialiser"
   },
   {
@@ -710,7 +710,7 @@
    "I01": 136,
    "I02": 108,
    "I03": 132,
-   "I04": 97,
+   "I04": 98,
    "I05": 115,
    "I06": 103,
    "I07": 110,
@@ -728,7 +728,7 @@
    "I19": 92,
    "I20": 45
   },
-  "total": 1659
+  "total": 1660
  },
  "status": {
   "provisional": [

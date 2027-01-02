@@ -136,7 +136,11 @@ impl Reader {
     fn read_only(settings: &Settings) -> Result<(Connection, i64), DatabaseError> {
         // No URI file names: the path is a path.
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let connection = Connection::open_with_flags(&settings.path, flags)?;
+        let named = |error| match settings.path.is_file() {
+            true => crate::connection::open_error(&settings.path, error),
+            false => DatabaseError::from(error),
+        };
+        let connection = Connection::open_with_flags(&settings.path, flags).map_err(named)?;
         connection.busy_timeout(Duration::from_millis(5000))?;
         connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
         connection.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
@@ -145,13 +149,7 @@ impl Reader {
         connection.pragma_update(None, "cache_size", READER_CACHE_KIB)?;
         let version: i64 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(|error| match error.sqlite_error_code() {
-                Some(rusqlite::ErrorCode::NotADatabase) => DatabaseError::SchemaVersion {
-                    found: "none (the file is not an SQLite database)".to_owned(),
-                    expected: SCHEMA_VERSION,
-                },
-                _ => DatabaseError::from(error),
-            })?;
+            .map_err(named)?;
         Ok((connection, version))
     }
 

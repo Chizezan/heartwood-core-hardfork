@@ -3,7 +3,7 @@
 //!
 //! | kind | parameters | passes when |
 //! |---|---|---|
-//! | `nodes-agree` | `within` | every running node's tip is within `within` blocks of the highest, and the nodes hold one block at the lowest tip |
+//! | `nodes-agree` | `within` | every running node answers with a tip within `within` blocks of the highest, and the nodes hold one block at the lowest tip |
 //! | `txgen-ok` | `step` | the generator step exited 0 (for a negative set: every refusal as expected) |
 //! | `chain-has` | `types`, `min`, `from` | node 1's chain from `from` holds at least `min` (default 1) transactions of each operation named |
 //! | `empty-blocks` | `from`, `to` | no block in the range carries a transaction |
@@ -178,17 +178,23 @@ pub fn evaluate(
 }
 
 fn nodes_agree(reads: &mut dyn Reads, within: u32) -> Res<Verdict> {
-    let tips: Vec<(u32, Tip)> = reads
-        .tips()
-        .into_iter()
-        .filter_map(|(n, t)| t.ok().map(|t| (n, t)))
-        .collect();
+    let mut tips: Vec<(u32, Tip)> = Vec::new();
+    let mut silent = Vec::new();
+    for (node, tip) in reads.tips() {
+        match tip {
+            Ok(tip) => tips.push((node, tip)),
+            Err(error) => silent.push(format!("node {node}: {error}")),
+        }
+    }
     let (Some(high), Some(low)) = (
         tips.iter().map(|(_, t)| t.height).max(),
         tips.iter().map(|(_, t)| t.height).min(),
     ) else {
         return Ok(Verdict::fail("no node answered"));
     };
+    if !silent.is_empty() {
+        return Ok(Verdict::fail(format!("no tip from {}", silent.join("; "))));
+    }
     if high - low > within {
         return Ok(Verdict::fail(format!(
             "tips run from {low} to {high}, more than {within} apart"
@@ -640,6 +646,8 @@ mod tests {
         hosted: BTreeMap<u32, Vec<String>>,
         links: usize,
         other_id: Option<(u32, String)>,
+        /// A node that gives no answer.
+        silent: Option<u32>,
         /// How many blocks node 2's tip is above node 1's.
         ahead: u32,
     }
@@ -690,6 +698,7 @@ mod tests {
             hosted: BTreeMap::from([(1, vec!["x".to_owned()]), (2, vec!["y".to_owned()])]),
             links: 11,
             other_id: None,
+            silent: None,
             ahead: 0,
         }
     }
@@ -698,6 +707,9 @@ mod tests {
         fn tips(&mut self) -> Vec<(u32, Res<Tip>)> {
             (1..=2)
                 .map(|n| {
+                    if self.silent == Some(n) {
+                        return (n, Err("no answer".to_owned()));
+                    }
                     (
                         n,
                         Ok(Tip {
@@ -980,6 +992,23 @@ mod tests {
         assert!(run(&mut f, r#"{"kind":"nodes-agree","within":1}"#).ok);
         f.other_id = Some((2, "fork".into()));
         assert!(!run(&mut f, r#"{"kind":"nodes-agree","within":1}"#).ok);
+    }
+
+    #[test]
+    fn a_node_that_gives_no_tip_fails_the_agreement_and_is_named() {
+        for silent in [1, 2] {
+            let mut f = fake();
+            f.silent = Some(silent);
+            let verdict = run(&mut f, r#"{"kind":"nodes-agree","within":1}"#);
+            assert!(!verdict.ok, "node {silent}: {}", verdict.detail);
+            assert!(
+                verdict
+                    .detail
+                    .contains(&format!("node {silent}: no answer")),
+                "{}",
+                verdict.detail
+            );
+        }
     }
 
     #[test]

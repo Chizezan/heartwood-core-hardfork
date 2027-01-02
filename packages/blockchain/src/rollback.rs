@@ -114,9 +114,9 @@ pub enum RollbackRefusal {
         /// The requested height.
         height: i64,
     },
-    /// The height is at or above the stored tip.
-    #[error("Rollback height {height} is not less than the current height {current}")]
-    NotBelowCurrent {
+    /// The height is above the stored tip.
+    #[error("Rollback height {height} is above the current height {current}")]
+    AboveCurrent {
         /// The requested height.
         height: i64,
         /// The stored tip.
@@ -204,7 +204,7 @@ impl RollbackRefusal {
         match self {
             RollbackRefusal::NoRequest => vec![(Level::Error, NO_REQUEST.to_owned())],
             RollbackRefusal::Invalid { .. }
-            | RollbackRefusal::NotBelowCurrent { .. }
+            | RollbackRefusal::AboveCurrent { .. }
             | RollbackRefusal::FirstEntry(_) => refused(self.to_string()),
             RollbackRefusal::BelowAnchor { current, .. }
             | RollbackRefusal::AnchorFile { current, .. }
@@ -368,8 +368,8 @@ pub fn plan(
     if requested <= 0 {
         return Err(RollbackRefusal::Invalid { height: requested });
     }
-    let Some(below) = u32::try_from(requested).ok().filter(|&h| h < current) else {
-        return Err(RollbackRefusal::NotBelowCurrent {
+    let Some(below) = u32::try_from(requested).ok().filter(|&h| h <= current) else {
+        return Err(RollbackRefusal::AboveCurrent {
             height: requested,
             current,
         });

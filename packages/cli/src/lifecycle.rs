@@ -14,7 +14,9 @@
 //!   ([`plan_restart`]). `update --restart` is the exception: it also starts the compatible stopped
 //!   roles, forgers included, as `start all --forger` does (`update_run::chosen`). The running state the plan was made from is read again by each stop: a
 //!   role found already stopped there (stopped by another hand since, such as a forger moved to
-//!   another machine) is not started, and no forger starts after a relay or core left so.
+//!   another machine) is not started, and no forger starts after a relay or core left so. Nor is a
+//!   role whose stop a person asks for later in the run ([`Lifecycle::stop_asked`]). A role that
+//!   another hand has started by then runs, as the run wanted: it is left alone.
 //! - **Relay, core or indexer.** The relay and the roles that hold its lock ([`Role::held_by`]) never
 //!   run together. When more than one has state and none runs, `start all` takes the one that stands
 //!   (it has a unit, or its last run did not end `errored`) when only one does, else the one started
@@ -31,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::errors::{InstanceError, ProcessError};
-use crate::instance::InstanceFlags;
+use crate::instance::{InstanceFlags, instance_options};
 use crate::process::{self, Stopped};
 use crate::seams::{Instance, Role, StatusRow};
 use crate::supervisor::signals::{Held, is_locked};
@@ -155,12 +157,17 @@ impl RunError {
         };
         // Each role is asked once, so that it is named in one of the two lists only.
         let (mut still_starting, mut left_stopped) = (Vec::new(), Vec::new());
+        let mut reason = reason;
         for name in left {
             match of(name).filter(|i| ops.still_starting(i)) {
                 Some(i) => {
-                    let (role, token, network) = (i.role, &i.token, &i.network);
-                    let stop = format!("heartwood {role} stop --token {token} --network {network}");
+                    let options = instance_options(&i.token, &i.network);
+                    let stop = format!("heartwood {} stop{options}", i.role);
                     still_starting.push((ops.how(i), format!("{name} (`{stop}` ends it)")));
+                }
+                // Stopped by a person, not left so by the run: no advice to start it again.
+                None if of(name).is_some_and(|i| ops.stop_asked(i)) => {
+                    reason.push_str(&format!("\n{}", stopped_meanwhile(name)));
                 }
                 None => left_stopped.push(name.clone()),
             }
@@ -208,8 +215,25 @@ pub trait Lifecycle {
     /// Stop `instance` and see both of its locks released.
     fn stop(&self, instance: &Instance) -> Result<Stopped, ProcessError>;
 
+    /// Whether `instance` runs, under a supervisor, a unit or neither. `false` by default.
+    fn running(&self, _instance: &Instance) -> bool {
+        false
+    }
+
+    /// Whether a person has asked for the stop of `instance` (`<role> stop`, `stop all`) since
+    /// this run began ([`crate::process::StopMarks`]): the run then leaves it stopped, also when
+    /// it stopped it itself. `false` by default.
+    fn stop_asked(&self, _instance: &Instance) -> bool {
+        false
+    }
+
     /// Start `instance` as a daemon with the command line it last ran; its row once started.
     fn start(&self, instance: &Instance) -> Result<StatusRow, ProcessError>;
+
+    /// The undo of an update begins: each later start is of a role that this run stopped, and a
+    /// unit's start that its start limit refuses is made once more after a reset
+    /// ([`crate::systemctl::UnitNode::start_again`]). Nothing by default.
+    fn undoing(&self) {}
 
     /// Whether the relay or core `instance` is synced; `Err` when it cannot be read (yet).
     fn synced(&self, instance: &Instance) -> Result<bool, String>;
@@ -230,7 +254,8 @@ pub trait Lifecycle {
     }
 
     /// The failed start of the relay or core `instance` when its supervisor has given up on it
-    /// (the role is `errored`), as [`crate::process::given_up`] says it, or, for a node its unit
+    /// (the role is `errored`) or keeps starting its node again, as
+    /// [`crate::process::given_up`] says it, or, for a node its unit
     /// runs, when the unit has failed or keeps starting its node again
     /// ([`crate::systemctl::UnitNode::failing`]): a wait for its sync then ends at once, with that
     /// reason, and an update is undone. `None` otherwise and by default.
@@ -366,17 +391,8 @@ fn stopped_argv(instance: &Instance) -> Result<Vec<OsString>, ProcessError> {
         // Never started by the supervisor (a role moved from a unit, or known by an old record):
         // the command `heartwood <role> start` runs with no flags, here this program.
         let program = std::env::current_exe().map_err(|e| refused(format!("this program: {e}")))?;
-        let (token, network) = (&instance.token, &instance.network);
-        let run = [
-            role.name(),
-            "run",
-            "--token",
-            token.as_str(),
-            "--network",
-            network.as_str(),
-        ];
         return Ok(std::iter::once(program.into_os_string())
-            .chain(run.map(OsString::from))
+            .chain(process::run_words(instance).map(OsString::from))
             .collect());
     };
     if let Some(program) = argv.first().map(Path::new)
@@ -783,6 +799,47 @@ pub fn execute(
     execute_checked(steps, ops, sync_timeout, say)
 }
 
+/// What [`begin`] did.
+pub(crate) enum Begun {
+    /// It started the role; its row.
+    Started(StatusRow),
+    /// It left the role as it runs, and said so: another hand started it during the run.
+    Running,
+    /// It left the role stopped, and said so: a person asked for its stop during the run.
+    Asked,
+}
+
+/// Start `instance` as a step of a run, unless another hand has started it since the run stopped it
+/// or found it stopped ([`Lifecycle::running`]), or a person has asked for its stop since the run
+/// began ([`Lifecycle::stop_asked`]).
+pub(crate) fn begin(
+    instance: &Instance,
+    ops: &dyn Lifecycle,
+    say: &mut dyn FnMut(String),
+) -> Result<Begun, ProcessError> {
+    if ops.running(instance) {
+        say(started_by_another(&instance.name()));
+        return Ok(Begun::Running);
+    }
+    if ops.stop_asked(instance) {
+        say(stopped_meanwhile(&instance.name()));
+        return Ok(Begun::Asked);
+    }
+    let row = ops.start(instance);
+    // Started by another hand between the look above and this start.
+    if matches!(row, Err(ProcessError::AlreadyRunning { .. })) && ops.running(instance) {
+        say(started_by_another(&instance.name()));
+        return Ok(Begun::Running);
+    }
+    // Asked for while the role started, by a stop that may have found nothing to stop yet.
+    if ops.stop_asked(instance) {
+        ops.stop(instance)?;
+        say(stopped_meanwhile(&instance.name()));
+        return Ok(Begun::Asked);
+    }
+    row.map(Begun::Started)
+}
+
 /// [`execute`] of `steps` that [`check_plan`] has already passed (as part of a larger plan).
 pub fn execute_checked(
     steps: &[Step],
@@ -813,18 +870,20 @@ pub fn execute_checked(
                 say(stopped_by_another(&instance.name()));
             }
             Step::Start(instance) => {
-                let row = ops
-                    .start(instance)
-                    .map_err(|e| fail(e.to_string(), &left))?;
+                let begun = begin(instance, ops, say).map_err(|e| fail(e.to_string(), &left))?;
                 left.retain(|name| *name != instance.name());
-                say(started(&row.name, row.pid, ops.how(instance)));
+                match begun {
+                    Begun::Started(row) => say(started(&row.name, row.pid, ops.how(instance))),
+                    Begun::Running => {}
+                    Begun::Asked => not_ours.push(instance.name()),
+                }
             }
             Step::WaitSynced(instance) => {
                 let forger = steps_after(steps, step)
                     .iter()
                     .any(|name| !not_ours.contains(name));
                 let waited = match not_ours.contains(&instance.name()) {
-                    true => Err(not_started_no_forger(&instance.name(), forger)),
+                    true => Err(not_started_no_forger(instance, ops, forger)),
                     false => wait_synced(instance, ops, sync_timeout, forger),
                 };
                 let waited = waited.map_err(|why| {
@@ -951,14 +1010,29 @@ pub fn stopped_by_another(name: &str) -> String {
     format!("not started: {name} was stopped before this run stopped it")
 }
 
-/// The failed sync wait of the relay or core `name` that a run found already stopped; `forger`
-/// when a forger starts after it.
-pub fn not_started_no_forger(name: &str, forger: bool) -> String {
+/// What a run that comes to start `name` says when it runs by then.
+pub fn started_by_another(name: &str) -> String {
+    format!("left running: {name} was started by another hand during this run")
+}
+
+/// What a run says of `name`, whose stop a person asked for during the run, instead of starting
+/// it.
+pub fn stopped_meanwhile(name: &str) -> String {
+    format!("not started: a stop of {name} was asked for during this run")
+}
+
+/// The failed sync wait of the relay or core `instance` that a run found already stopped, or left
+/// so because a person asked for its stop; `forger` when a forger starts after it.
+pub fn not_started_no_forger(instance: &Instance, ops: &dyn Lifecycle, forger: bool) -> String {
+    let name = &instance.name();
     let after = if forger {
         ": no forger was started"
     } else {
         ""
     };
+    if ops.stop_asked(instance) {
+        return format!("{}{after}", stopped_meanwhile(name));
+    }
     format!("{name} was stopped before this run stopped it and is not started{after}")
 }
 

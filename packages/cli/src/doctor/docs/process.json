@@ -16,17 +16,18 @@
       ],
       "rules": {
         "pass": "A role that runs here is online under its supervisor.",
-        "warn": "A role is starting or stopping, runs without a supervisor, or has restarted 3 or more times and has run for less than 10 minutes.",
+        "warn": "A role is starting or stopping, runs with no supervisor that the doctor knows (a unit that `heartwood service install` did not write is not known to it), or has restarted 3 or more times and has run for less than 10 minutes.",
         "fail": "A role that runs here is stopped, or its supervisor gave up on it.",
         "unknown": "The roles, or a role's process row, could not be read, or no role that the run looks at is set up on this host."
       },
       "advice": {
         "running": "The {role} runs.",
         "not-running": "The {role} is not running. Start it with `heartwood {role} start`, then read its error log with `heartwood {role} log --error`. See https://docs.iceroot.com/validators/doctor/#process-roles.",
+        "not-running-forger": "The forger is not running. If its validators forge on another machine now, do not start it here. Otherwise start it with `heartwood forger start`, then read its error log with `heartwood forger log --error`. See https://docs.iceroot.com/validators/doctor/#process-roles.",
         "errored": "The supervisor gave up restarting the {role}. Read its error log with `heartwood {role} log --error`, fix the cause, then start it with `heartwood {role} start`. See https://docs.iceroot.com/validators/doctor/#process-roles.",
         "changing": "The {role} is starting or stopping. Run the doctor again in a minute.",
-        "unsupervised": "The {role} runs without a supervisor and stops when this terminal closes. Start it with `heartwood {role} start --daemon` or as a service. See https://docs.iceroot.com/validators/doctor/#process-roles.",
-        "unsupervised-forger": "The forger runs without a supervisor and stops when this terminal closes. Start it with `heartwood forger start --daemon` or as a service. Before switching to systemd, check the validator's signing record and whether it has ever signed on this chain, including blocks that did not reach the chain. Use `heartwood service install --role forger --never-signed ADDRESS` only for a validator that has never signed on this chain. See the first-start guide at https://docs.iceroot.com/network/validators/#go-online.",
+        "unsupervised": "The {role} runs, but no supervisor of Heartwood is on record for it, so the doctor cannot tell whether anything restarts it. Under a service of your own that is fine. Started in a terminal, it stops when that terminal closes: stop it with `heartwood {role} stop`, then start it with `heartwood {role} start --daemon` or as a service. See https://docs.iceroot.com/validators/doctor/#process-roles.",
+        "unsupervised-forger": "The forger runs, but no supervisor of Heartwood is on record for it, so the doctor cannot tell whether anything restarts it. Under a service of your own that is fine. Started in a terminal, it stops when that terminal closes: stop it with `heartwood forger stop`, then start it with `heartwood forger start --daemon` or as a service. Before switching to systemd, check the validator's signing record and whether it has ever signed on this chain, including blocks that did not reach the chain. Use `heartwood service install --role forger --never-signed ADDRESS` only for a validator that has never signed on this chain. See the first-start guide at https://docs.iceroot.com/network/validators/#go-online.",
         "restarting": "The {role} restarted {restarts} times and has run for {minutes} minutes. Read its error log with `heartwood {role} log --error`. See https://docs.iceroot.com/validators/doctor/#process-roles."
       },
       "docs": "https://docs.iceroot.com/validators/doctor/#process-roles"
@@ -78,6 +79,28 @@
         "other": "The relay stopped at start with an error the doctor does not sort. Read its error log with `heartwood relay log --error`. See https://docs.iceroot.com/validators/doctor/#relay-start-errors."
       },
       "docs": "https://docs.iceroot.com/validators/doctor/#relay-start-errors"
+    },
+    {
+      "id": "relay.pool-busy",
+      "title": "Pool calls with no room",
+      "area": "process",
+      "subjects": [
+        "relay"
+      ],
+      "sources": [
+        "the relay's log"
+      ],
+      "rules": {
+        "pass": "The relay's log shows no call that the pool had no room for.",
+        "warn": "It shows some: the pool had more work waiting than it takes.",
+        "unknown": "The relay's log could not be read, or its level hides the lines needed.",
+        "skipped": "This host does not run a relay."
+      },
+      "advice": {
+        "none": "The pool had room for every call in the window.",
+        "busy": "The pool had more work waiting than it takes: it had no room for {posts} post(s) and {requests} request(s) of peers and {forger} request(s) of the forger. The relay writes this at most once a minute, with the calls since the line before. A short burst needs nothing: a peer asks again, and no peer is banned for it. If it goes on, look at the host's load (host.resources), and keep the relay that a forger uses behind sentries: a block for which the forger's request found no room holds no transactions. See https://docs.iceroot.com/validators/doctor/#relay-pool-busy."
+      },
+      "docs": "https://docs.iceroot.com/validators/doctor/#relay-pool-busy"
     }
   ]
 }

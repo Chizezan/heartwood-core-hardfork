@@ -7,7 +7,7 @@
 //! and the sources over a local HTTP listener.
 //!
 //! The blocks the fake client hands over carry a height and the peer they came from; the monitor
-//! reads nothing else of them, so they are built without a signature and nothing here verifies
+//! reads only their size besides, so they are built without a signature and nothing here verifies
 //! one. The monitor against the real communicator, connector and production servers is
 //! `client_sync.rs`.
 
@@ -41,8 +41,9 @@ use heartwood_p2p::{
     ProcessorParts,
 };
 use heartwood_p2p_wire::RouteId;
-use heartwood_p2p_wire::codecs::blocks::ListedBlock;
+use heartwood_p2p_wire::codecs::blocks::{ListedBlock, cut_to_limit};
 use heartwood_p2p_wire::errors::ReplyRefused;
+use heartwood_p2p_wire::limits::block_reply_limit;
 use heartwood_p2p_wire::messages::blocks::PostBlockResponse;
 use heartwood_p2p_wire::messages::peer::{GetCommonBlocksResponse, Peer as ListedPeer};
 use heartwood_p2p_wire::replies::{CommonBlock, DiscoveryCandidate, PeerAddress, UnconfirmedReply};
@@ -276,6 +277,11 @@ struct Answers {
     /// timeout (30 s when it has none) times out instead, answering nothing as the communicator
     /// does. A reply records its time on the peer, as the communicator does.
     delays: HashMap<IpAddr, Duration>,
+    /// The bytes of the block at a height, when they matter: a getBlocks reply is then cut at its
+    /// byte limit as the server cuts it.
+    sizes: Option<fn(u32) -> usize>,
+    /// How many blocks the getBlocks replies held.
+    served: usize,
 }
 
 struct Client {
@@ -387,7 +393,7 @@ impl PeerClient for Client {
             sleep(delay).await;
             peer.with(|p| p.latency = Some(u32::try_from(delay.as_millis()).unwrap()));
         }
-        let answers = self.answers();
+        let mut answers = self.answers();
         if answers.failing.contains(&(peer.ip(), request.from_height)) {
             return Err(DownloadError::NotChained {
                 height: request.from_height + 1,
@@ -397,9 +403,21 @@ impl PeerClient for Client {
         let last = top.min(request.from_height + request.block_limit);
         let late = u32::from(answers.late.contains(&peer.ip()));
         let heights = (request.from_height + 1 + late)..=last;
-        Ok(heights
+        let mut blocks: Vec<DownloadedBlock> = heights
             .map(|height| stub_block(height, peer.ip()))
-            .collect())
+            .collect();
+        if let Some(size) = answers.sizes {
+            let listed = blocks.iter().map(|block| ListedBlock {
+                block: vec![0; size(block.height())],
+            });
+            let sent = cut_to_limit(listed, block_reply_limit(0));
+            blocks.truncate(sent.len());
+            for (block, sent) in blocks.iter_mut().zip(sent) {
+                block.block.bytes = sent.block;
+            }
+        }
+        answers.served += blocks.len();
+        Ok(blocks)
     }
 
     async fn get_unconfirmed_transactions(
@@ -1517,6 +1535,21 @@ async fn a_lost_seed_brings_the_next_network_status_in_60_s_with_enough_peers() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_seed_replaced_by_its_node_at_another_address_brings_the_next_network_status_in_60_s() {
+    use heartwood_p2p::tls::NodeId;
+    let net = net_with_enough_peers().await;
+    let seed: IpAddr = address(5).ip.parse().unwrap();
+    net.repository.identify(seed, NodeId([5; 32]));
+    net.repository.identify(ip(10), NodeId([5; 32]));
+    assert!(!net.repository.has(seed));
+    settle().await;
+    tick(59).await;
+    assert!(net.acceptor.accepted().is_empty());
+    tick(1).await;
+    assert_eq!(accepted_seeds(&net), [(5, true)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn with_every_seed_held_the_network_status_stays_at_600_s() {
     let net = net_with_seeds_held(1, 6).await;
     assert_eq!(net.repository.len(), 5);
@@ -1897,6 +1930,7 @@ fn verified(common: u32) -> Option<Verification> {
         my_height: 120,
         their_height: 130,
         highest_common_height: common,
+        tip_checked: true,
     })
 }
 
@@ -3291,6 +3325,71 @@ async fn the_reference_s_download_follows_a_caller_s_parallelism_above_10_and_a_
     assert_eq!(chunks(&node), 10);
 }
 
+/// Downloads one after another from block 0, as a node that catches up makes them: for each, the
+/// blocks taken, the blocks the peers sent for it, and the size of the next one's chunks.
+async fn taken_and_sent(net: &Net, downloads: usize) -> Vec<(usize, usize, u32)> {
+    let (mut from, mut seen) = (0, Vec::new());
+    for _ in 0..downloads {
+        let before = net.answers().served;
+        let blocks = download(net, from).await;
+        assert!(
+            heights(&blocks)
+                .into_iter()
+                .eq((from + 1..).take(blocks.len()))
+        );
+        from = blocks.last().map_or(from, DownloadedBlock::height);
+        let sent = net.answers().served - before;
+        seen.push((blocks.len(), sent, net.monitor.chunk_size()));
+    }
+    seen
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_s_next_chunks_are_no_larger_than_a_reply_of_the_blocks_that_came() {
+    // A reply holds 160 blocks of 130,000 bytes: the chunk above the first cut one is of no use,
+    // and the next chunks ask for as many as fit nine tenths of a reply.
+    let node = node_serving(2, 4_000);
+    node.answers().sizes = Some(|_| 130_000);
+    let seen = taken_and_sent(&node, 2).await;
+    assert_eq!(seen, [(160, 320, 144), (288, 288, 144)]);
+    // The reference's download asks for 400 whatever their size.
+    let reference = serving(2, 4_000);
+    reference.answers().sizes = Some(|_| 130_000);
+    let seen = taken_and_sent(&reference, 2).await;
+    assert_eq!(seen, [(160, 320, 400), (160, 320, 400)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_s_chunks_follow_the_size_of_the_blocks_between_one_and_the_policy_s_chunk() {
+    // Up to 448 large blocks, small ones after them: the chunks are whole again once those came.
+    let node = node_serving(2, 4_000);
+    node.answers().sizes = Some(|height| if height <= 448 { 130_000 } else { 1_000 });
+    let seen = taken_and_sent(&node, 4).await;
+    let expected = [(160, 560, 144), (288, 288, 144), (288, 288, 400)];
+    assert_eq!(seen, [&expected[..], &[(800, 800, 400)]].concat());
+    // Large blocks at the end of a download count, though most of it was small.
+    let node = node_serving(3, 4_000);
+    node.answers().sizes = Some(|height| if height <= 800 { 1_000 } else { 130_000 });
+    let seen = taken_and_sent(&node, 2).await;
+    assert_eq!(seen[1], (432, 432, 144));
+    // A block that fills a reply is asked for alone.
+    let node = node_serving(2, 4_000);
+    node.answers().sizes = Some(|_| 20_000_000);
+    let seen = taken_and_sent(&node, 2).await;
+    assert_eq!(seen, [(1, 2, 1), (2, 2, 1)]);
+    // Never more than the policy's own chunk.
+    let policy = DownloadPolicy {
+        chunk: 50,
+        ..DownloadPolicy::NODE
+    };
+    let sampler = Sampler::from_os().unwrap();
+    let node = net_by(P2pOptions::default(), sampler, false, 10, Some(policy));
+    node.add(1, Some(4_000));
+    node.answers().tops.insert(ip(1), 4_000);
+    node.answers().sizes = Some(|_| 1_000);
+    assert_eq!(taken_and_sent(&node, 2).await, [(50, 50, 50); 2]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_node_asks_the_peers_at_the_network_height_first_then_the_fastest() {
     let set = |net: &Net, last: u8, height: Option<u32>, latency: Option<u32>| {
@@ -3473,6 +3572,100 @@ async fn a_last_chunk_s_slow_first_peer_costs_four_times_the_download_s_quickest
         (1..=1_200).collect::<Vec<_>>()
     );
     assert_eq!(started.elapsed(), s(20));
+}
+
+/// `stopped` quick peers that serve up to height 400, `silent` ones that never answer, then two
+/// slower ones that serve up to 2,000; every known height is 400, as before the blocks above it.
+fn node_beside(stopped: u8, silent: u8) -> Net {
+    let net = node_serving(stopped + silent + 2, 400);
+    for last in 1..=stopped + silent + 2 {
+        let (top, delay) = match last {
+            last if last <= stopped => (400, 5),
+            last if last <= stopped + silent => (400, 60_000),
+            _ => (2_000, 50),
+        };
+        net.answers().tops.insert(ip(last), top);
+        let delay = Duration::from_millis(delay);
+        net.answers().delays.insert(ip(last), delay);
+    }
+    net
+}
+
+/// Downloads after `from` as a node that catches up makes them, a second apart, until one gives
+/// blocks: the whole seconds it took, if one of the first 60 does.
+async fn seconds_until_blocks(net: &Net, from: u32) -> Option<u64> {
+    let started = Instant::now();
+    for _ in 0..60 {
+        if !download(net, from).await.is_empty() {
+            return Some(started.elapsed().as_secs());
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+    None
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_catches_up_asks_the_other_peers_after_one_that_has_no_block_for_it() {
+    // The stopped peers, the silent ones, and within how many seconds the blocks are there: one
+    // for each stopped peer, and one timeout of 30 s for each silent one.
+    let cases = [(1, 0, 2), (3, 0, 4), (8, 0, 9), (1, 1, 33), (3, 2, 66)];
+    let mut took = Vec::new();
+    for (stopped, silent, _) in cases {
+        took.push(seconds_until_blocks(&node_beside(stopped, silent), 400).await);
+    }
+    let within =
+        (took.iter().zip(cases)).all(|(took, (_, _, most))| took.is_some_and(|s| s <= most));
+    assert!(within, "seconds until the blocks: {took:?}, for {cases:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_had_no_block_is_asked_after_the_others_for_a_minute_and_is_not_scored() {
+    let net = node_beside(1, 0);
+    let mut from = 400;
+    for _ in 0..6 {
+        let blocks = download(&net, from).await;
+        from = blocks.last().map_or(from, DownloadedBlock::height);
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(from, 2_000);
+    // Asked once: the next downloads go on with the peers that have the blocks.
+    let to_first = |net: &Net| {
+        let calls = net.client.blocks_calls();
+        calls.iter().filter(|(peer, ..)| *peer == ip(1)).count()
+    };
+    assert_eq!(to_first(&net), 1);
+    // The polls of a node that does not catch up ask by the replies alone, as ever: the quickest.
+    for n in 1..=3 {
+        net.answers().tops.insert(ip(n), 4_000);
+    }
+    let since = net.client.calls().len();
+    let two = Some(Duration::from_secs(2));
+    let polled = net
+        .monitor
+        .download_blocks_from_height(2_000, 1, true, two, true);
+    assert_eq!(polled.await.len(), 400);
+    assert_eq!(chunks_since(&net, since), [ip(1)]);
+    // It gave blocks: it has its place again.
+    let since = net.client.calls().len();
+    assert_eq!(download(&net, 2_400).await.len(), 400);
+    assert_eq!(chunks_since(&net, since), [ip(1)]);
+    // And without giving any, after a minute.
+    let net = node_beside(1, 0);
+    let height = seconds_until_blocks(&net, 400).await.map(|_| 440);
+    net.answers().tops.insert(ip(1), 4_000);
+    let since = net.client.calls().len();
+    assert!(!download(&net, height.expect("blocks")).await.is_empty());
+    assert_ne!(chunks_since(&net, since), [ip(1)]);
+    sleep(Duration::from_secs(61)).await;
+    let since = net.client.calls().len();
+    assert!(!download(&net, 840).await.is_empty());
+    assert_eq!(chunks_since(&net, since), [ip(1)]);
+    // No fault, no error and no removal.
+    let peer = net.repository.get(ip(1)).expect("still a peer");
+    let now = EPOCH_MS + 3_600_000;
+    assert!(!peer.with(|p| p.has_violation(now)));
+    assert_eq!(peer.with(|p| p.sequential_errors), 0);
+    assert_eq!(net.client.count(|call| matches!(call, Call::Removed(_))), 0);
 }
 
 #[tokio::test(start_paused = true)]
