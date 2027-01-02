@@ -1401,7 +1401,8 @@ CHECKS=(
     # And to 20,650 for the doctor's key files, refused options and commands; it measures 20,583.
     # From there to 20,800 for what a command does whose output is closed or full, and for the variables that a node is
     # started with; it measures 20,713.
-    "heartwood-cli:packages/cli/src !packages/cli/src/bin:20800"
+    # And to 20,850 for a key file that no command writes over and for names that begin with a dash; it measures 20,806.
+    "heartwood-cli:packages/cli/src !packages/cli/src/bin:20850"
     "heartwood-cli supervisor, commands and network generate:packages/cli/src/argv.rs packages/cli/src/instance.rs packages/cli/src/supervisor packages/cli/src/process.rs packages/cli/src/process_table.rs packages/cli/src/network.rs packages/cli/src/lifecycle.rs:"
     "heartwood-cli devnet:packages/cli/src/devnet packages/cli/src/http.rs:"
     "heartwood-cli recovery commands:packages/cli/src/recovery.rs:"
