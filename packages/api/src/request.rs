@@ -10,11 +10,15 @@
 //! [`Fields::shape`] is the first two judgements; the dispatcher runs it before a controller sees
 //! the request.
 
+use std::fmt;
 use std::sync::Arc;
 
 use heartwood_database::StoredBlock;
 use heartwood_primitives::Address;
 use heartwood_state::machine::Tip;
+use serde::de::{
+    self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor,
+};
 use serde_json::{Map, Value};
 
 use crate::context::ApiContext;
@@ -26,12 +30,141 @@ pub const OFFSET_MAX: u64 = 1_000_000;
 /// The default and the largest `limit` of a list route.
 pub const LIMIT_MAX: u64 = 100;
 
+const DUPLICATE_FIELD_PREFIX: &str = "\u{1f}duplicate_field:";
+const DUPLICATE_FIELD_SUFFIX: &str = "\u{1f}";
+
 /// The fields of a request object, or of an object inside it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fields {
     map: Map<String, Value>,
     /// The dotted path of this object inside the request, empty at the top.
     path: String,
+}
+
+struct CheckedValue(Value);
+
+impl<'de> Deserialize<'de> for CheckedValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(CheckedVisitor {
+            path: String::new(),
+        })
+    }
+}
+
+struct CheckedSeed {
+    path: String,
+}
+
+impl<'de> DeserializeSeed<'de> for CheckedSeed {
+    type Value = CheckedValue;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(CheckedVisitor { path: self.path })
+    }
+}
+
+struct CheckedVisitor {
+    path: String,
+}
+
+fn child_key_path(parent: &str, key: &str) -> String {
+    if parent.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
+fn child_index_path(parent: &str, index: usize) -> String {
+    format!("{parent}[{index}]")
+}
+
+fn duplicate_field_path(error: &serde_json::Error) -> Option<String> {
+    let message = error.to_string();
+    let (_, rest) = message.split_once(DUPLICATE_FIELD_PREFIX)?;
+    let (field, _) = rest.split_once(DUPLICATE_FIELD_SUFFIX)?;
+    Some(field.to_owned())
+}
+
+impl<'de> Visitor<'de> for CheckedVisitor {
+    type Value = CheckedValue;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(CheckedValue(Value::Bool(value)))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(CheckedValue(Value::from(value)))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(CheckedValue(Value::from(value)))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(CheckedValue(Value::from(value)))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(CheckedValue(Value::String(value.to_owned())))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(CheckedValue(Value::String(value)))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(CheckedValue(Value::Null))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(CheckedValue(Value::Null))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        let mut index = 0usize;
+        while let Some(CheckedValue(item)) = seq.next_element_seed(CheckedSeed {
+            path: child_index_path(&self.path, index),
+        })? {
+            items.push(item);
+            index += 1;
+        }
+        Ok(CheckedValue(Value::Array(items)))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut out = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if out.contains_key(&key) {
+                let field = child_key_path(&self.path, &key);
+                return Err(de::Error::custom(format!(
+                    "{DUPLICATE_FIELD_PREFIX}{field}{DUPLICATE_FIELD_SUFFIX}"
+                )));
+            }
+            let value = map.next_value_seed(CheckedSeed {
+                path: child_key_path(&self.path, &key),
+            })?;
+            out.insert(key, value.0);
+        }
+        Ok(CheckedValue(Value::Object(out)))
+    }
 }
 
 impl Fields {
@@ -44,10 +177,20 @@ impl Fields {
     }
 
     /// The object of the request body `bytes`: one JSON object in UTF-8.
+    ///
+    /// A field name that appears more than once in the same object, at any depth of the body,
+    /// is refused with `invalid_request` and refusal `duplicate_field`, naming the first
+    /// repeated field's path.
     pub fn from_body(bytes: &[u8]) -> Result<Fields, ApiError> {
-        match serde_json::from_slice::<Value>(bytes) {
-            Ok(value) => Fields::from_value(value),
-            Err(_) => Err(ApiError::invalid("bad_json", None)),
+        match serde_json::from_slice::<CheckedValue>(bytes) {
+            Ok(CheckedValue(value)) => Fields::from_value(value),
+            Err(error) => {
+                if let Some(field) = duplicate_field_path(&error) {
+                    Err(ApiError::invalid("duplicate_field", Some(field.as_str())))
+                } else {
+                    Err(ApiError::invalid("bad_json", None))
+                }
+            }
         }
     }
 
@@ -515,6 +658,40 @@ mod tests {
         let short = fields(json!({ "block_identifier": { "hash": "ab" } }));
         let error = PartialBlock::read(&short, "block_identifier").unwrap_err();
         assert_eq!(refusal(&error), ("bad_length", "block_identifier.hash"));
+    }
+
+    #[test]
+    fn a_repeated_field_is_refused_with_its_path() {
+        let top = Fields::from_body(
+            br#"{"network_identifier":{"blockchain":"iceroot","network":"testnet"},"network_identifier":{"blockchain":"iceroot","network":"mainnet"}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(refusal(&top), ("duplicate_field", "network_identifier"));
+
+        let nested = Fields::from_body(
+            br#"{"network_identifier":{"blockchain":"iceroot","blockchain":"solar","network":"testnet"}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            refusal(&nested),
+            ("duplicate_field", "network_identifier.blockchain")
+        );
+
+        let paging = Fields::from_body(br#"{"limit":5,"limit":500}"#).unwrap_err();
+        assert_eq!(refusal(&paging), ("duplicate_field", "limit"));
+
+        let in_array =
+            Fields::from_body(br#"{"outputs":[{"address":"a","address":"b"}]}"#).unwrap_err();
+        assert_eq!(
+            refusal(&in_array),
+            ("duplicate_field", "outputs[0].address")
+        );
+
+        let valid = Fields::from_body(br#"{"limit":5,"offset":0}"#).unwrap();
+        assert_eq!(valid.number("limit", 1, 100).unwrap(), Some(5));
+
+        let bad = Fields::from_body(br#"{"limit":5"#).unwrap_err();
+        assert_eq!(refusal(&bad), ("bad_json", ""));
     }
 
     use crate::testkit::{NETWORK, context};
