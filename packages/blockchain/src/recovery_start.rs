@@ -89,7 +89,11 @@ fn first_height_at(
                 high = middle.saturating_sub(1);
             }
             Some(_) => low = middle.saturating_add(1),
-            None => break,
+            None => {
+                return Err(StartError::Store(StoreError::Corrupt(format!(
+                    "the store holds no block at height {middle} at or below its tip {tip}"
+                ))));
+            }
         }
     }
     Ok(found)
